@@ -189,7 +189,10 @@ impl Glyph {
     }
 
     pub fn renderable<'gc>(&self, context: &mut RenderContext<'_, 'gc>) -> bool {
-        self.glyph_render_data(context.renderer).is_some()
+        // Let render try the size-specific shape first. Uploading the original
+        // outline here costs a second mesh per device glyph even when unused.
+        matches!(&self.shape, GlyphShape::Drawing(_, Some(_)))
+            || self.glyph_render_data(context.renderer).is_some()
     }
 
     pub fn render<'gc>(&self, context: &mut RenderContext<'_, 'gc>) {
