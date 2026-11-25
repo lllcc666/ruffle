@@ -1,4 +1,5 @@
 mod atlas;
+mod device_hint;
 mod font_descriptor;
 mod font_face;
 mod font_like;
@@ -328,7 +329,11 @@ impl<'gc> Font<'gc> {
         font_index: u32,
         font_type: FontType,
     ) -> Result<Font<'gc>, ttf_parser::FaceParsingError> {
-        let face = FontFace::new(data, font_index)?;
+        let face = FontFace::new(
+            data,
+            font_index,
+            cfg!(target_arch = "wasm32") && font_type == FontType::Device,
+        )?;
         let metrics = face.metrics();
 
         Ok(Font(Gc::new(

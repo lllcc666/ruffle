@@ -2,7 +2,9 @@ use crate::drawing::Drawing;
 use crate::font::{FontMetrics, Glyph};
 use ruffle_render::shape_utils::{DrawCommand, FillRule};
 
+use super::device_hint::DeviceFontHints;
 use std::cell::OnceCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use swf::{Color, FillStyle, Point, Twips};
 
@@ -46,6 +48,7 @@ impl ttf_parser::OutlineBuilder for GlyphToDrawing<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct FontFileData(Arc<dyn AsRef<[u8]>>);
 
 impl FontFileData {
@@ -88,6 +91,7 @@ impl std::fmt::Debug for FontFileData {
 pub struct FontFace {
     data: FontFileData,
     glyphs: Vec<OnceCell<Option<Glyph>>>,
+    hints: Option<Rc<DeviceFontHints>>,
     font_index: u32,
 
     ascender: i32,
@@ -98,7 +102,11 @@ pub struct FontFace {
 }
 
 impl FontFace {
-    pub fn new(data: FontFileData, font_index: u32) -> Result<Self, ttf_parser::FaceParsingError> {
+    pub fn new(
+        data: FontFileData,
+        font_index: u32,
+        hint_device_font: bool,
+    ) -> Result<Self, ttf_parser::FaceParsingError> {
         // TODO: Support font collections
 
         // We validate that the font is good here, so we can just `.expect()` it later
@@ -122,10 +130,13 @@ impl FontFace {
             })
             .unwrap_or_default();
 
+        let hints = (hint_device_font && face.tables().glyf.is_some())
+            .then(|| Rc::new(DeviceFontHints::new(data.clone(), font_index, scale)));
         Ok(Self {
             data,
             font_index,
             glyphs,
+            hints,
             ascender,
             descender,
             leading,
@@ -171,7 +182,12 @@ impl FontFace {
                             || drawing.self_bounds(true).width(),
                             |a| Twips::new(a as i32),
                         );
-                        Some(Glyph::from_drawing(character, advance, drawing))
+                        Some(Glyph::from_drawing(
+                            character,
+                            advance,
+                            drawing,
+                            self.hints.as_ref().map(|hints| (Rc::clone(hints), glyph_id.0)),
+                        ))
                     } else {
                         let advance = Twips::new(face.glyph_hor_advance(glyph_id)? as i32);
                         // If we have advance, then this is either an image, SVG or simply missing (ie whitespace)

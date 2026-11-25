@@ -1,3 +1,4 @@
+use super::device_hint::DeviceFontHints;
 use crate::context::RenderContext;
 use crate::drawing::Drawing;
 use crate::font::FontAtlasGlyph;
@@ -6,6 +7,7 @@ use ruffle_render::backend::{RenderBackend, ShapeHandle};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::Transform;
 use std::cell::{Ref, RefCell};
+use std::rc::Rc;
 use swf::{Point, Twips};
 
 #[derive(Debug, Clone)]
@@ -56,7 +58,7 @@ impl GlyphRenderData {
 #[derive(Debug, Clone)]
 enum GlyphShape {
     Swf(Box<RefCell<SwfGlyphOrShape>>),
-    Drawing(Box<Drawing>),
+    Drawing(Box<Drawing>, Option<(Rc<DeviceFontHints>, u16)>),
     AtlasGlyph(FontAtlasGlyph),
     None,
 }
@@ -70,7 +72,7 @@ impl GlyphShape {
                 shape.shape_bounds.contains(point)
                     && ruffle_render::shape_utils::shape_hit_test(shape, point, local_matrix)
             }
-            GlyphShape::Drawing(drawing) => drawing.hit_test(point, local_matrix),
+            GlyphShape::Drawing(drawing, _) => drawing.hit_test(point, local_matrix),
             GlyphShape::AtlasGlyph(_) => {
                 // TODO Implement this.
                 true
@@ -89,7 +91,7 @@ impl GlyphShape {
                 });
                 handle.clone().map(GlyphRenderData::from_shape)
             }
-            GlyphShape::Drawing(drawing) => drawing
+            GlyphShape::Drawing(drawing, _) => drawing
                 .register_or_replace(renderer)
                 .map(GlyphRenderData::from_shape),
             GlyphShape::AtlasGlyph(atlas_glyph) => atlas_glyph
@@ -128,9 +130,14 @@ impl Glyph {
         }
     }
 
-    pub fn from_drawing(character: char, advance: Twips, drawing: Drawing) -> Self {
+    pub(super) fn from_drawing(
+        character: char,
+        advance: Twips,
+        drawing: Drawing,
+        hints: Option<(Rc<DeviceFontHints>, u16)>,
+    ) -> Self {
         Self {
-            shape: GlyphShape::Drawing(Box::new(drawing)),
+            shape: GlyphShape::Drawing(Box::new(drawing), hints),
             advance,
             character,
         }
@@ -175,7 +182,7 @@ impl Glyph {
     pub fn rendered_at_baseline(&self) -> bool {
         match self.shape {
             GlyphShape::Swf(_) => true,
-            GlyphShape::Drawing(_) => true,
+            GlyphShape::Drawing(..) => true,
             GlyphShape::AtlasGlyph(_) => false,
             GlyphShape::None => false,
         }
@@ -187,6 +194,19 @@ impl Glyph {
 
     pub fn render<'gc>(&self, context: &mut RenderContext<'_, 'gc>) {
         use ruffle_render::commands::CommandHandler;
+
+        if let GlyphShape::Drawing(_, Some((hints, glyph_id))) = &self.shape {
+            let mut transform = context.transform_stack.transform();
+            if transform.tz == 0.0
+                && transform.perspective_projection.is_none()
+                && let Some(handle) = hints.shape(*glyph_id, transform.matrix, context.renderer)
+            {
+                transform.matrix.tx = transform.matrix.tx.round_to_pixel_ties_even();
+                transform.matrix.ty = transform.matrix.ty.round_to_pixel_ties_even();
+                context.commands.render_shape(handle, transform);
+                return;
+            }
+        }
 
         let Some(render_data) = self.glyph_render_data(context.renderer) else {
             return;
