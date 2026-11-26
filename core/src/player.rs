@@ -567,7 +567,8 @@ impl Player {
         while frame < max_frames_per_tick && self.frame_accumulator >= frame_duration {
             let timer = Instant::now();
             self.run_frame();
-            let elapsed = timer.elapsed().as_millis() as f64;
+            // Keep fractional milliseconds when estimating the catch-up budget.
+            let elapsed = FloatDuration::from_std(timer.elapsed()).as_millis();
 
             self.add_frame_timing(elapsed);
 

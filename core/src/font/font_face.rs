@@ -3,7 +3,8 @@ use crate::font::{FontMetrics, Glyph};
 use ruffle_render::shape_utils::{DrawCommand, FillRule};
 
 use super::device_hint::DeviceFontHints;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use swf::{Color, FillStyle, Point, Twips};
@@ -78,8 +79,8 @@ impl std::fmt::Debug for FontFileData {
 
 /// Represents a raw font file (ie .ttf).
 ///
-/// This should be shared and reused where possible, and it's reparsed every
-/// time a new glyph is required.
+/// Glyphs are reused across layout and drawing. A bounded character cache
+/// avoids reopening the face and searching its cmap on repeated lookups.
 ///
 /// Parsing of a font is near-free (according to [ttf_parser::Face::parse]),
 /// but the storage isn't.
@@ -91,6 +92,7 @@ impl std::fmt::Debug for FontFileData {
 pub struct FontFace {
     data: FontFileData,
     glyphs: Vec<OnceCell<Option<Glyph>>>,
+    char_glyphs: RefCell<HashMap<char, Option<ttf_parser::GlyphId>>>,
     hints: Option<Rc<DeviceFontHints>>,
     font_index: u32,
 
@@ -130,12 +132,20 @@ impl FontFace {
             })
             .unwrap_or_default();
 
-        let hints = (hint_device_font && face.tables().glyf.is_some())
-            .then(|| Rc::new(DeviceFontHints::new(data.clone(), font_index, scale)));
+        let tables = face.tables();
+        let hints = (hint_device_font && tables.glyf.is_some()).then(|| {
+            Rc::new(DeviceFontHints::new(
+                data.clone(),
+                font_index,
+                scale,
+                tables.ebdt.is_some() || tables.bdat.is_some(),
+            ))
+        });
         Ok(Self {
             data,
             font_index,
             glyphs,
+            char_glyphs: RefCell::default(),
             hints,
             ascender,
             descender,
@@ -163,9 +173,19 @@ impl FontFace {
     }
 
     pub fn get_glyph(&self, character: char) -> Option<&Glyph> {
+        const MAX_CACHED_CHARACTERS: usize = 4096;
+        if let Some(cached) = self.char_glyphs.borrow().get(&character).copied() {
+            return self.glyphs[cached?.0 as usize].get()?.as_ref();
+        }
         let face = ttf_parser::Face::parse(&self.data, self.font_index)
             .expect("Font was already checked to be valid");
-        if let Some(glyph_id) = face.glyph_index(character) {
+        let glyph_id = face.glyph_index(character);
+        let mut cache = self.char_glyphs.borrow_mut();
+        if cache.len() < MAX_CACHED_CHARACTERS {
+            cache.insert(character, glyph_id);
+        }
+        drop(cache);
+        if let Some(glyph_id) = glyph_id {
             return self.glyphs[glyph_id.0 as usize]
                 .get_or_init(|| {
                     let mut drawing = Drawing::new();

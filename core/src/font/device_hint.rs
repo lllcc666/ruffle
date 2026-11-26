@@ -17,10 +17,17 @@ use super::FontFileData;
 const MIN_PPEM: f32 = 8.0;
 const MAX_PPEM: f32 = 18.0;
 const PPEM_STEPS: u8 = 8;
+const MAX_STRIKE_DISTANCE: f32 = 0.375;
 const MAX_INSTANCES_PER_FACE: usize = 16;
 const MAX_SHAPES_PER_FACE: usize = 1024;
 
-type GlyphKey = (u16, u8);
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum GlyphSize {
+    Strike(u8),
+    Outline(u8),
+}
+
+type GlyphKey = (u16, GlyphSize);
 
 #[derive(Default)]
 struct HintCache {
@@ -36,6 +43,7 @@ pub(super) struct DeviceFontHints {
     data: FontFileData,
     font_index: u32,
     units_per_em: f32,
+    has_bitmap_strikes: bool,
     cache: RefCell<HintCache>,
 }
 
@@ -48,11 +56,17 @@ impl fmt::Debug for DeviceFontHints {
 }
 
 impl DeviceFontHints {
-    pub(super) fn new(data: FontFileData, font_index: u32, units_per_em: f32) -> Self {
+    pub(super) fn new(
+        data: FontFileData,
+        font_index: u32,
+        units_per_em: f32,
+        has_bitmap_strikes: bool,
+    ) -> Self {
         Self {
             data,
             font_index,
             units_per_em,
+            has_bitmap_strikes,
             cache: RefCell::default(),
         }
     }
@@ -60,7 +74,7 @@ impl DeviceFontHints {
     pub(super) fn shape(
         &self,
         glyph_id: u16,
-        matrix: Matrix,
+        matrix: &mut Matrix,
         renderer: &mut dyn RenderBackend,
     ) -> Option<ShapeHandle> {
         // The stack already includes stage/viewport scaling. Leave rotated or
@@ -73,16 +87,38 @@ impl DeviceFontHints {
         {
             return None;
         }
+        let strike = actual_ppem.round();
+        if self.has_bitmap_strikes
+            && (actual_ppem - strike).abs() <= MAX_STRIKE_DISTANCE
+            && let Some(handle) = self.cached_shape(
+                (glyph_id, GlyphSize::Strike(strike as u8)),
+                renderer,
+                |_| self.draw_strike(glyph_id, strike as u16),
+            )
+        {
+            // The strike geometry is in screen twips. Keep the glyph origin,
+            // not its fractional outline scale; otherwise pixel edges blur.
+            *matrix = Matrix::translate(matrix.tx, matrix.ty);
+            return Some(handle);
+        }
         let bucket = (actual_ppem * f32::from(PPEM_STEPS)).round() as u8;
-        let key = (glyph_id, bucket);
+        self.cached_shape((glyph_id, GlyphSize::Outline(bucket)), renderer, |cache| {
+            self.draw(glyph_id, bucket, cache)
+        })
+    }
+
+    fn cached_shape(
+        &self,
+        key: GlyphKey,
+        renderer: &mut dyn RenderBackend,
+        draw: impl FnOnce(&mut HintCache) -> Option<Drawing>,
+    ) -> Option<ShapeHandle> {
         let mut cache = self.cache.borrow_mut();
         if let Some(handle) = cache.shapes.get(&key) {
             return handle.clone();
         }
 
-        let handle = self
-            .draw(glyph_id, bucket, &mut cache)
-            .and_then(|drawing| drawing.register_or_replace(renderer));
+        let handle = draw(&mut cache).and_then(|drawing| drawing.register_or_replace(renderer));
         if cache.shapes.len() >= MAX_SHAPES_PER_FACE
             && let Some(old_key) = cache.order.pop_front()
         {
@@ -95,13 +131,6 @@ impl DeviceFontHints {
 
     fn draw(&self, glyph_id: u16, bucket: u8, cache: &mut HintCache) -> Option<Drawing> {
         let ppem = f32::from(bucket) / f32::from(PPEM_STEPS);
-        // Prefer the font's hand-tuned monochrome strikes at native pixel sizes.
-        // Falling back for nonmatching sizes avoids scaling a bitmap strike.
-        if bucket.is_multiple_of(PPEM_STEPS)
-            && let Some(drawing) = self.draw_strike(glyph_id, u16::from(bucket / PPEM_STEPS))
-        {
-            return Some(drawing);
-        }
         let font = FontRef::from_index(&self.data, self.font_index).ok()?;
         let outlines = OutlineGlyphCollection::with_format(&font, OutlineGlyphFormat::Glyf)?;
         let glyph = outlines.get(GlyphId::new(u32::from(glyph_id)))?;
@@ -123,7 +152,7 @@ impl DeviceFontHints {
             .ok()
             .filter(HintingInstance::is_enabled)
         });
-        let mut pen = self.pen(ppem);
+        let mut pen = Self::pen(self.units_per_em / ppem);
         glyph
             .draw(DrawSettings::hinted(instance.as_ref()?, true), &mut pen)
             .ok()?;
@@ -135,7 +164,8 @@ impl DeviceFontHints {
 
         let face = ttf_parser::Face::parse(&self.data, self.font_index).ok()?;
         let image = face.glyph_raster_image(ttf_parser::GlyphId(glyph_id), ppem)?;
-        if image.pixels_per_em != ppem || !(1..=32).contains(&image.width)
+        if image.pixels_per_em != ppem
+            || !(1..=32).contains(&image.width)
             || !(1..=32).contains(&image.height)
         {
             return None;
@@ -154,7 +184,7 @@ impl DeviceFontHints {
             let bit = y * stride + x;
             image.data[bit / 8] & (0x80u8 >> (bit % 8)) != 0
         };
-        let mut pen = self.pen(f32::from(ppem));
+        let mut pen = Self::pen(Twips::TWIPS_PER_PIXEL as f32);
         let left = f32::from(image.x);
         // ttf-parser supplies the bottom bearing in a y-up coordinate system.
         let top = f32::from(image.y) + f32::from(image.height);
@@ -182,7 +212,7 @@ impl DeviceFontHints {
         has_ink.then_some(pen.drawing)
     }
 
-    fn pen(&self, ppem: f32) -> HintPen {
+    fn pen(units_per_pixel: f32) -> HintPen {
         let mut drawing = Drawing::new();
         drawing.new_fill(
             Some(FillStyle::Color(Color::WHITE)),
@@ -190,7 +220,7 @@ impl DeviceFontHints {
         );
         HintPen {
             drawing,
-            units_per_pixel: self.units_per_em / ppem,
+            units_per_pixel,
         }
     }
 }

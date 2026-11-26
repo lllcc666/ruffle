@@ -202,7 +202,7 @@ impl Glyph {
             let mut transform = context.transform_stack.transform();
             if transform.tz == 0.0
                 && transform.perspective_projection.is_none()
-                && let Some(handle) = hints.shape(*glyph_id, transform.matrix, context.renderer)
+                && let Some(handle) = hints.shape(*glyph_id, &mut transform.matrix, context.renderer)
             {
                 transform.matrix.tx = transform.matrix.tx.round_to_pixel_ties_even();
                 transform.matrix.ty = transform.matrix.ty.round_to_pixel_ties_even();
