@@ -1,0 +1,62 @@
+name: Build MoleHero native Ruffle (compile only)
+
+on:
+  push:
+    branches: [molehero]
+    paths:
+      - .github/workflows/build-ruffle-native.yml
+      - tools/build-ruffle-native.ps1
+      - 'docs/ruffle-*.patch'
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows:
+    if: ${{ github.repository == 'lllcc666/ruffle' && github.ref == 'refs/heads/molehero' }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      # Keep the checked-out patch bytes identical to their recipe Git blobs on Windows.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+    steps:
+      - name: Check out the exact build recipe
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          repository: lllcc666/ruffle
+          ref: ${{ github.sha }}
+          path: native-recipe
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/workflows/build-ruffle-native.yml
+            /tools/build-ruffle-native.ps1
+            /docs/ruffle-avm2-cn-gb.patch
+            /docs/ruffle-blank-bitmap-upload.patch
+            /docs/ruffle-chat-device-font-fallback.patch
+            /docs/ruffle-frame-budget.patch
+            /docs/ruffle-movieclip-label-cache.patch
+            /docs/ruffle-simsun-strikes.patch
+            /docs/ruffle-urlloader-semantics.patch
+
+      - name: Compile the patched Windows x64 runtime without launching it
+        shell: pwsh
+        working-directory: native-recipe
+        env:
+          MOLEHERO_PRIVATE_ARTIFACTS: ${{ github.event.repository.private == true && 'true' || 'false' }}
+        run: ./tools/build-ruffle-native.ps1
+
+      # Public-repo artifacts are downloadable by signed-in readers. Public runs publish provenance only.
+      - name: Upload the stage files only on private-repository runs
+        if: ${{ github.event.repository.private == true }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: molehero-ruffle-native-v0.8.0-win64-compile-only
+          path: |
+            ${{ runner.temp }}/molehero-ruffle-native-artifact/ruffle-molehero-native-v0.8.0-win64.exe
+            ${{ runner.temp }}/molehero-ruffle-native-artifact/native-build-provenance.txt
+          if-no-files-found: error
+          retention-days: 14
