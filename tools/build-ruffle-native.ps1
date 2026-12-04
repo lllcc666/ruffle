@@ -23,6 +23,7 @@ $requiredPatches = @(
     'docs/ruffle-chat-device-font-fallback.patch'
     'docs/ruffle-dictionary-weak-keys.patch'
     'docs/ruffle-frame-budget.patch'
+    'docs/ruffle-loader-stop-display-content.patch'
     'docs/ruffle-movieclip-label-cache.patch'
     'docs/ruffle-simsun-strikes.patch'
     'docs/ruffle-urlloader-semantics.patch'
