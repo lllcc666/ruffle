@@ -37,6 +37,7 @@ jobs:
             /docs/ruffle-avm2-cn-gb.patch
             /docs/ruffle-blank-bitmap-upload.patch
             /docs/ruffle-chat-device-font-fallback.patch
+            /docs/ruffle-dictionary-weak-keys.patch
             /docs/ruffle-frame-budget.patch
             /docs/ruffle-movieclip-label-cache.patch
             /docs/ruffle-simsun-strikes.patch
