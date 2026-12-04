@@ -48,12 +48,11 @@ jobs:
         shell: pwsh
         working-directory: native-recipe
         env:
-          MOLEHERO_PRIVATE_ARTIFACTS: ${{ github.event.repository.private == true && 'true' || 'false' }}
+          MOLEHERO_INSTALL_ARTIFACTS: 'true'
         run: ./tools/build-ruffle-native.ps1
 
-      # Public-repo artifacts are downloadable by signed-in readers. Public runs publish provenance only.
-      - name: Upload the stage files only on private-repository runs
-        if: ${{ github.event.repository.private == true }}
+      # Short-lived project-install artifact, not a Release. No game files or workspace data.
+      - name: Upload the Windows executable and its compile provenance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: molehero-ruffle-native-v0.8.0-win64-compile-only
@@ -61,4 +60,4 @@ jobs:
             ${{ runner.temp }}/molehero-ruffle-native-artifact/ruffle-molehero-native-v0.8.0-win64.exe
             ${{ runner.temp }}/molehero-ruffle-native-artifact/native-build-provenance.txt
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7

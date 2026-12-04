@@ -30,7 +30,7 @@ $requiredPatches = @(
 )
 $exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'
 $stage = Join-Path $env:RUNNER_TEMP 'molehero-ruffle-native-artifact'
-$stageArtifact = $env:MOLEHERO_PRIVATE_ARTIFACTS -ceq 'true'
+$stageArtifact = $env:MOLEHERO_INSTALL_ARTIFACTS -ceq 'true'
 
 function Invoke-Native([string]$Command, [string[]]$Arguments) {
     & $Command @Arguments
@@ -172,7 +172,7 @@ try {
         [IO.File]::Copy($exe, (Join-Path $stage $exeName), $false)
         $provenance | Set-Content -LiteralPath (Join-Path $stage 'native-build-provenance.txt') -Encoding utf8NoBOM
     } else {
-        Write-Output '::notice::No build artifact uploaded: the repository is not private. See the run summary for compile provenance.'
+        Write-Output '::notice::This recipe invocation is provenance only. See the run summary.'
     }
     $summary = @('### MoleHero native Ruffle (compile only)', '', '```text') + $provenance + @('```')
     $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8NoBOM
