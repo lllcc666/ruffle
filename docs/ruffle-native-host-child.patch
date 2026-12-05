@@ -65,7 +65,7 @@
          self.gui.window().set_visible(true);
  
          let viewport_scale_factor = self.gui.window().scale_factor();
-@@ -501,13 +526,27 @@
+@@ -501,13 +526,33 @@
              let preferred_width = self.preferences.cli.width;
              let preferred_height = self.preferences.cli.height;
              let start_fullscreen = self.preferences.cli.fullscreen;
@@ -91,11 +91,36 @@
 +                    .with_title("")
 +                    .with_window_icon(None)
 +                    .with_decorations(false);
++                // A hosted movie can only be changed through the shell.
++                #[cfg(target_os = "windows")]
++                {
++                    use winit::platform::windows::WindowAttributesExtWindows;
++                    window_attributes = window_attributes.with_drag_and_drop(false);
++                }
 +            }
  
              #[cfg(target_os = "linux")]
              {
-@@ -579,6 +618,7 @@
+@@ -539,6 +584,7 @@
+                 &font_database,
+                 movie_url.clone(),
+                 no_gui,
++                embedded,
+             )
+             .expect("GUI controller should be created");
+ 
+@@ -570,6 +616,10 @@
+                 // No SWF provided on command line; show window with dummy movie immediately.
+                 window.set_visible(true);
+                 loaded = LoadingState::Loaded;
++            } else if embedded {
++                // Surface loading errors even when no movie metadata arrives.
++                // The movie stays in Loading until the regular metadata event.
++                window.set_visible(true);
+             }
+ 
+             self.main_window = Some(MainWindow {
+@@ -579,6 +629,7 @@
                  min_window_size,
                  max_window_size,
                  no_gui,
@@ -125,3 +150,89 @@
      CALLSTACK.with(|callstack| {
          if let Some(callstack) = &*callstack.borrow() {
              callstack.avm2(|callstack| println!("AVM2 stack trace: {callstack}"))
+--- a/desktop/src/gui/controller.rs
++++ b/desktop/src/gui/controller.rs
+@@ -60,6 +60,7 @@
+         font_database: &Database,
+         initial_movie_url: Option<Url>,
+         no_gui: bool,
++        embedded: bool,
+     ) -> anyhow::Result<Self> {
+         let (instance, backend) =
+             select_wgpu_backend(preferences.graphics_backends().into(), &window)?;
+@@ -159,6 +160,7 @@
+             }),
+             LaunchOptions::from(&preferences),
+             preferences.clone(),
++            embedded,
+         );
+         let system_fonts = load_system_fonts(font_database, preferences.language());
+         egui_winit.egui_ctx().set_fonts(system_fonts);
+--- a/desktop/src/gui.rs
++++ b/desktop/src/gui.rs
+@@ -45,6 +45,7 @@
+     context_menu: Option<ContextMenu>,
+     dialogs: Dialogs,
+     menu_bar: MenuBar,
++    allow_menu_shortcuts: bool,
+ 
+     was_suspended_before_debug: bool,
+     preferences: GlobalPreferences,
+@@ -57,8 +58,10 @@
+         default_content: Option<ContentDescriptor>,
+         default_launch_options: LaunchOptions,
+         preferences: GlobalPreferences,
++        embedded: bool,
+     ) -> Self {
+         Self {
++            allow_menu_shortcuts: !embedded,
+             was_suspended_before_debug: false,
+ 
+             context_menu: None,
+@@ -91,8 +94,10 @@
+     ) {
+         let locale = self.preferences.language();
+ 
+-        self.menu_bar
+-            .consume_shortcuts(egui_ctx, &mut self.dialogs, player.as_deref_mut());
++        if self.allow_menu_shortcuts {
++            self.menu_bar
++                .consume_shortcuts(egui_ctx, &mut self.dialogs, player.as_deref_mut());
++        }
+         if show_menu {
+             self.menu_bar
+                 .show(&locale, egui_ui, &mut self.dialogs, player.as_deref_mut());
+--- a/desktop/src/backends/ui.rs
++++ b/desktop/src/backends/ui.rs
+@@ -154,6 +154,7 @@
+ 
+     event_loop: EventLoopProxy<RuffleEvent>,
+     cursor_visible: bool,
++    dialog_title: &'static str,
+     preferences: GlobalPreferences,
+     preferred_cursor: MouseCursor,
+     font_database: Rc<fontdb::Database>,
+@@ -183,6 +184,14 @@
+             window,
+             event_loop,
+             cursor_visible: true,
++            // A host value can only reach this point after App validated its HWND.
++            dialog_title: if cfg!(target_os = "windows")
++                && std::env::var_os("MOLEHERO_PARENT_HWND").is_some()
++            {
++                "摩尔勇士"
++            } else {
++                "Ruffle"
++            },
+             clipboard,
+             preferred_cursor: MouseCursor::Arrow,
+             font_database,
+@@ -271,7 +280,7 @@
+             .event_loop
+             .send_event(RuffleEvent::OpenDialog(DialogDescriptor::ShowMessage(
+                 MessageDialogConfiguration::new(
+-                    LocalizableText::NonLocalizedText("Ruffle".into()),
++                    LocalizableText::NonLocalizedText(self.dialog_title.into()),
+                     LocalizableText::NonLocalizedText(message.to_string().into()),
+                 ),
+             )));
