@@ -1,0 +1,40 @@
+diff --git a/desktop/src/backends/ui.rs b/desktop/src/backends/ui.rs
+index fdabc45..dc65156 100644
+--- a/desktop/src/backends/ui.rs
++++ b/desktop/src/backends/ui.rs
+@@ -419,6 +419,8 @@ impl UiBackend for DesktopUiBackend {
+ 
+             match load_fontdb_font(
+                 name.to_string(),
++                is_bold,
++                is_italic,
+                 face,
+                 self.device_font_renderer,
+                 &self.font_atlases,
+@@ -556,14 +558,24 @@ fn load_font_from_file(
+     }
+ }
+ 
++/// Keeps the style the content asked for rather than the style of the face fontdb happened
++/// to settle on.
++///
++/// The core library looks a device font up again by the exact (name, bold, italic) it asked
++/// for and only then gives up. Reporting the face's own weight here made that lookup miss for
++/// every family without a bold face - the field log shows
++/// `Unknown device font "宋体" (bold: true)` for SimSun, which ships a single regular face -
++/// and text drawn with that font had no glyphs at all, the toolbar tooltips among it. Flash
++/// synthesises bold and italic from the face it picked, which is what Ruffle does with the
++/// font once it is registered under the style that was requested.
+ fn load_fontdb_font(
+     name: String,
++    is_bold: bool,
++    is_italic: bool,
+     face: &FaceInfo,
+     device_font_renderer: DeviceFontRenderer,
+     atlases: &FontAtlases,
+ ) -> Result<FontDefinition<'static>> {
+-    let is_bold = face.weight > fontdb::Weight::NORMAL;
+-    let is_italic = face.style != fontdb::Style::Normal;
+ 
+     match &face.source {
+         fontdb::Source::File(path) => load_font_from_file(
