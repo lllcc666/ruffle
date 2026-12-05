@@ -87,8 +87,8 @@ diff --git a/core/src/font/font_face.rs b/core/src/font/font_face.rs
 -    pub fn font_index(&self) -> u32 {
 +    #[cfg(target_os = "windows")]
 +    pub(super) fn with_simsun_strikes(mut self) -> Self {
-+        self.simsun_strikes =
-+            SimSunStrikes::new(self.data.clone(), self.font_index, self.scale).map(Rc::new);
++        let data = FontFileData::new_shared(Arc::clone(&self.data.0));
++        self.simsun_strikes = SimSunStrikes::new(data, self.font_index, self.scale).map(Rc::new);
 +        self
 +    }
 +
