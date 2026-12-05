@@ -1,6 +1,21 @@
+diff --git a/desktop/Cargo.toml b/desktop/Cargo.toml
+index 367359c..224b931 100644
+--- a/desktop/Cargo.toml
++++ b/desktop/Cargo.toml
+@@ -64,7 +64,7 @@ fontconfig = { version = "0.11.0", optional = true }
+ ashpd = { version = "0.14.0", features = ["settings", "game_mode"] }
+ 
+ [target.'cfg(windows)'.dependencies]
+-windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Storage_FileSystem"] }
++windows-sys = { version = "0.61.2", features = ["Win32_System_Console", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
+ 
+ [build-dependencies]
+ vergen = { version = "10.0.3", features = ["build", "cargo"] }
+diff --git a/desktop/src/app.rs b/desktop/src/app.rs
+index a8bcdf4..6e582c4 100644
 --- a/desktop/src/app.rs
 +++ b/desktop/src/app.rs
-@@ -23,6 +23,48 @@
+@@ -23,6 +23,48 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
  use winit::keyboard::{Key, NamedKey};
  use winit::window::{Fullscreen, Icon, WindowAttributes, WindowId};
  
@@ -49,7 +64,7 @@
  struct MainWindow {
      preferences: GlobalPreferences,
      gui: GuiController,
-@@ -42,6 +84,7 @@
+@@ -42,6 +84,7 @@ struct MainWindow {
      min_window_size: LogicalSize<u32>,
      max_window_size: PhysicalSize<u32>,
      no_gui: bool,
@@ -57,7 +72,7 @@
      preferred_width: Option<f64>,
      preferred_height: Option<f64>,
      start_fullscreen: bool,
-@@ -53,6 +96,20 @@
+@@ -53,6 +96,20 @@ struct MainWindow {
  
  impl MainWindow {
      pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
@@ -78,7 +93,7 @@
          if matches!(event, WindowEvent::RedrawRequested) {
              // Don't render when nobody can see the result: while minimized, the
              // surface also keeps the size it had before, as `GuiController::resize`
-@@ -272,7 +329,7 @@
+@@ -272,7 +329,7 @@ impl MainWindow {
  
          // To prevent issues like waiting on resize indefinitely (#11364) or desyncing the window state on Windows,
          // do not resize while window is maximized.
@@ -87,7 +102,7 @@
  
          let (viewport_size, state) = if should_resize {
              let movie_width = swf_header.stage_size().width().to_pixels();
-@@ -342,11 +399,13 @@
+@@ -342,11 +399,13 @@ impl MainWindow {
  
          self.loaded = state;
  
@@ -106,25 +121,71 @@
          self.gui.window().set_visible(true);
  
          let viewport_scale_factor = self.gui.window().scale_factor();
-@@ -501,13 +560,33 @@
+@@ -454,7 +513,45 @@ macro_rules! enter_runtime {
+ 
+ impl App {
+     pub fn new(preferences: GlobalPreferences) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
+-        let event_loop = EventLoop::with_user_event().build()?;
++        let mut builder = EventLoop::with_user_event();
++        #[cfg(target_os = "windows")]
++        if let Some(winit::raw_window_handle::RawWindowHandle::Win32(parent)) =
++            molehero_parent_window()
++        {
++            use windows_sys::Win32::UI::WindowsAndMessaging::{
++                GetParent, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_APP,
++            };
++            use winit::platform::windows::EventLoopBuilderExtWindows;
++
++            let parent = parent.hwnd.get();
++            builder.with_msg_hook(move |message| {
++                // Match the host's posted resize request and apply it on the
++                // window-owning thread. Host UI never waits for this dispatch.
++                let message = unsafe { &*message.cast::<MSG>() };
++                if message.message != WM_APP + 0x431
++                    || message.wParam == 0
++                    || message.wParam > u16::MAX as usize
++                    || message.lParam <= 0
++                    || message.lParam > u16::MAX as isize
++                    || unsafe { GetParent(message.hwnd) } as isize != parent
++                {
++                    return false;
++                }
++                unsafe {
++                    SetWindowPos(
++                        message.hwnd,
++                        std::ptr::null_mut(),
++                        0,
++                        0,
++                        message.wParam as i32,
++                        message.lParam as i32,
++                        SWP_NOACTIVATE | SWP_NOZORDER,
++                    );
++                }
++                true
++            });
++        }
++        let event_loop = builder.build()?;
+ 
+         let mut font_database = fontdb::Database::default();
+         font_database.load_system_fonts();
+@@ -501,14 +598,34 @@ impl ApplicationHandler<RuffleEvent> for App {
              let preferred_width = self.preferences.cli.width;
              let preferred_height = self.preferences.cli.height;
              let start_fullscreen = self.preferences.cli.fullscreen;
--
--            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
 +            #[cfg(target_os = "windows")]
 +            let host_parent = if std::env::var_os("MOLEHERO_PARENT_HWND").is_some() { Some(molehero_parent_window().expect("Invalid MoleHero host window")) } else { None };
 +            #[cfg(not(target_os = "windows"))]
 +            let host_parent: Option<winit::raw_window_handle::RawWindowHandle> = None;
 +            let embedded = host_parent.is_some();
-+
+ 
+-            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
 +            #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_mut))]
              let mut window_attributes = WindowAttributes::default()
                  .with_visible(false)
                  .with_title("Ruffle")
                  .with_window_icon(Some(icon))
                  .with_min_inner_size(min_window_size);
-+
+ 
 +            if let Some(parent) = host_parent {
 +                // SAFETY: the host supplied a valid HWND and keeps it alive
 +                // while this child process runs.
@@ -139,10 +200,11 @@
 +                    window_attributes = window_attributes.with_drag_and_drop(false);
 +                }
 +            }
- 
++
              #[cfg(target_os = "linux")]
              {
-@@ -539,6 +618,7 @@
+                 use winit::platform::startup_notify::{
+@@ -539,6 +656,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                  &font_database,
                  movie_url.clone(),
                  no_gui,
@@ -150,7 +212,7 @@
              )
              .expect("GUI controller should be created");
  
-@@ -570,6 +650,10 @@
+@@ -570,6 +688,10 @@ impl ApplicationHandler<RuffleEvent> for App {
                  // No SWF provided on command line; show window with dummy movie immediately.
                  window.set_visible(true);
                  loaded = LoadingState::Loaded;
@@ -161,7 +223,7 @@
              }
  
              self.main_window = Some(MainWindow {
-@@ -579,6 +663,7 @@
+@@ -579,6 +701,7 @@ impl ApplicationHandler<RuffleEvent> for App {
                  min_window_size,
                  max_window_size,
                  no_gui,
@@ -169,83 +231,11 @@
                  preferred_width,
                  preferred_height,
                  start_fullscreen,
---- a/desktop/src/main.rs
-+++ b/desktop/src/main.rs
-@@ -77,6 +77,19 @@
- }
- 
- fn panic_hook(info: &PanicHookInfo) {
-+    // The custom host owns the visible application identity. Keep crash
-+    // details in the normal log/diagnostic stream and show a neutral message.
-+    #[cfg(target_os = "windows")]
-+    if std::env::var_os("MOLEHERO_PARENT_HWND").is_some() {
-+        let _ = rfd::MessageDialog::new()
-+            .set_level(rfd::MessageLevel::Error)
-+            .set_title("摩尔勇士")
-+            .set_description("游戏运行组件发生异常，请关闭后重新启动。可以检查运行日志。")
-+            .set_buttons(rfd::MessageButtons::Ok)
-+            .show();
-+        return;
-+    }
-+
-     CALLSTACK.with(|callstack| {
-         if let Some(callstack) = &*callstack.borrow() {
-             callstack.avm2(|callstack| println!("AVM2 stack trace: {callstack}"))
---- a/desktop/src/gui/controller.rs
-+++ b/desktop/src/gui/controller.rs
-@@ -60,6 +60,7 @@
-         font_database: &Database,
-         initial_movie_url: Option<Url>,
-         no_gui: bool,
-+        embedded: bool,
-     ) -> anyhow::Result<Self> {
-         let (instance, backend) =
-             select_wgpu_backend(preferences.graphics_backends().into(), &window)?;
-@@ -159,6 +160,7 @@
-             }),
-             LaunchOptions::from(&preferences),
-             preferences.clone(),
-+            embedded,
-         );
-         let system_fonts = load_system_fonts(font_database, preferences.language());
-         egui_winit.egui_ctx().set_fonts(system_fonts);
---- a/desktop/src/gui.rs
-+++ b/desktop/src/gui.rs
-@@ -45,6 +45,7 @@
-     context_menu: Option<ContextMenu>,
-     dialogs: Dialogs,
-     menu_bar: MenuBar,
-+    allow_menu_shortcuts: bool,
- 
-     was_suspended_before_debug: bool,
-     preferences: GlobalPreferences,
-@@ -57,8 +58,10 @@
-         default_content: Option<ContentDescriptor>,
-         default_launch_options: LaunchOptions,
-         preferences: GlobalPreferences,
-+        embedded: bool,
-     ) -> Self {
-         Self {
-+            allow_menu_shortcuts: !embedded,
-             was_suspended_before_debug: false,
- 
-             context_menu: None,
-@@ -91,8 +94,10 @@
-     ) {
-         let locale = self.preferences.language();
- 
--        self.menu_bar
--            .consume_shortcuts(egui_ctx, &mut self.dialogs, player.as_deref_mut());
-+        if self.allow_menu_shortcuts {
-+            self.menu_bar
-+                .consume_shortcuts(egui_ctx, &mut self.dialogs, player.as_deref_mut());
-+        }
-         if show_menu {
-             self.menu_bar
-                 .show(&locale, egui_ui, &mut self.dialogs, player.as_deref_mut());
+diff --git a/desktop/src/backends/ui.rs b/desktop/src/backends/ui.rs
+index b1967b8..d5c5a71 100644
 --- a/desktop/src/backends/ui.rs
 +++ b/desktop/src/backends/ui.rs
-@@ -154,6 +154,7 @@
+@@ -154,6 +154,7 @@ pub struct DesktopUiBackend {
  
      event_loop: EventLoopProxy<RuffleEvent>,
      cursor_visible: bool,
@@ -253,7 +243,7 @@
      preferences: GlobalPreferences,
      preferred_cursor: MouseCursor,
      font_database: Rc<fontdb::Database>,
-@@ -183,6 +184,14 @@
+@@ -183,6 +184,14 @@ impl DesktopUiBackend {
              window,
              event_loop,
              cursor_visible: true,
@@ -268,7 +258,7 @@
              clipboard,
              preferred_cursor: MouseCursor::Arrow,
              font_database,
-@@ -271,7 +280,7 @@
+@@ -271,7 +280,7 @@ impl UiBackend for DesktopUiBackend {
              .event_loop
              .send_event(RuffleEvent::OpenDialog(DialogDescriptor::ShowMessage(
                  MessageDialogConfiguration::new(
@@ -277,3 +267,95 @@
                      LocalizableText::NonLocalizedText(message.to_string().into()),
                  ),
              )));
+diff --git a/desktop/src/gui.rs b/desktop/src/gui.rs
+index df77233..79db6b5 100644
+--- a/desktop/src/gui.rs
++++ b/desktop/src/gui.rs
+@@ -45,6 +45,7 @@ pub struct RuffleGui {
+     context_menu: Option<ContextMenu>,
+     dialogs: Dialogs,
+     menu_bar: MenuBar,
++    allow_menu_shortcuts: bool,
+ 
+     was_suspended_before_debug: bool,
+     preferences: GlobalPreferences,
+@@ -57,8 +58,10 @@ impl RuffleGui {
+         default_content: Option<ContentDescriptor>,
+         default_launch_options: LaunchOptions,
+         preferences: GlobalPreferences,
++        embedded: bool,
+     ) -> Self {
+         Self {
++            allow_menu_shortcuts: !embedded,
+             was_suspended_before_debug: false,
+ 
+             context_menu: None,
+@@ -91,8 +94,10 @@ impl RuffleGui {
+     ) {
+         let locale = self.preferences.language();
+ 
+-        self.menu_bar
+-            .consume_shortcuts(egui_ctx, &mut self.dialogs, player.as_deref_mut());
++        if self.allow_menu_shortcuts {
++            self.menu_bar
++                .consume_shortcuts(egui_ctx, &mut self.dialogs, player.as_deref_mut());
++        }
+         if show_menu {
+             self.menu_bar
+                 .show(&locale, egui_ui, &mut self.dialogs, player.as_deref_mut());
+diff --git a/desktop/src/gui/controller.rs b/desktop/src/gui/controller.rs
+index c9cefab..4c6c312 100644
+--- a/desktop/src/gui/controller.rs
++++ b/desktop/src/gui/controller.rs
+@@ -60,6 +60,7 @@ impl GuiController {
+         font_database: &Database,
+         initial_movie_url: Option<Url>,
+         no_gui: bool,
++        embedded: bool,
+     ) -> anyhow::Result<Self> {
+         let (instance, backend) =
+             select_wgpu_backend(preferences.graphics_backends().into(), &window)?;
+@@ -159,6 +160,7 @@ impl GuiController {
+             }),
+             LaunchOptions::from(&preferences),
+             preferences.clone(),
++            embedded,
+         );
+         let system_fonts = load_system_fonts(font_database, preferences.language());
+         egui_winit.egui_ctx().set_fonts(system_fonts);
+diff --git a/desktop/src/main.rs b/desktop/src/main.rs
+index 2265dc2..4a89f2a 100644
+--- a/desktop/src/main.rs
++++ b/desktop/src/main.rs
+@@ -141,9 +141,31 @@ fn panic_hook(info: &PanicHookInfo) {
+     }
+ }
+ 
++#[cfg(target_os = "windows")]
++fn embedded_panic(info: &PanicHookInfo) -> ! {
++    use std::io::Write;
++
++    // Write synchronously because the normal tracing writer is asynchronous.
++    // Avoid ActionScript traces, arbitrary panic payloads and modal dialogs.
++    if let Some(path) = env::var_os("MOLEHERO_PANIC_LOG")
++        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
++    {
++        let _ = writeln!(file, "Game process {} panicked at {:?}", std::process::id(), info.location());
++        if let Some(error) = info.payload_as_str().filter(|text| text.starts_with("wgpu error:")) {
++            let _ = writeln!(file, "{}", truncate_to_line_boundary(error.to_owned(), 8192));
++        }
++        let _ = file.flush();
++    }
++    std::process::exit(101);
++}
++
+ fn main() -> Result<(), Error> {
+     let prev_hook = std::panic::take_hook();
+     std::panic::set_hook(Box::new(move |info| {
++        #[cfg(target_os = "windows")]
++        if env::var_os("MOLEHERO_PARENT_HWND").is_some() {
++            embedded_panic(info);
++        }
+         prev_hook(info);
+         panic_hook(info);
+     }));
