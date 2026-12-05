@@ -127,9 +127,14 @@ try {
     $cl = (Get-Command cl.exe -CommandType Application).Path
     $link = (Get-Command link.exe -CommandType Application).Path
     $rc = (Get-Command rc.exe -CommandType Application).Path
-    if ($cl -ine (Join-Path $msvcBin 'cl.exe') -or $link -ine (Join-Path $msvcBin 'link.exe') -or
-        $rc -ine (Join-Path $env:WindowsSdkDir "bin\$sdkVersion\x64\rc.exe")) {
-        throw 'Compiler, linker tools, or resource compiler resolve outside the selected x64 MSVC/SDK toolchain.'
+    $expectedCl = Join-Path $msvcBin 'cl.exe'
+    $expectedLink = Join-Path $msvcBin 'link.exe'
+    $expectedRc = Join-Path $env:WindowsSdkDir "bin\$sdkVersion\x64\rc.exe"
+    if ($cl -ine $expectedCl -or $link -ine $expectedLink -or $rc -ine $expectedRc) {
+        throw ("Compiler, linker, or resource compiler resolves outside the selected x64 toolchain.`n" +
+            "cl.exe: actual=[$cl] expected=[$expectedCl]`n" +
+            "link.exe: actual=[$link] expected=[$expectedLink]`n" +
+            "rc.exe: actual=[$rc] expected=[$expectedRc]")
     }
     Invoke-Native 'rustup.exe' @('toolchain', 'install', $toolchain, '--profile', 'minimal')
 
