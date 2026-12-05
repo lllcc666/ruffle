@@ -1,0 +1,213 @@
+diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
+index 5263921..b7c66dd 100644
+--- a/render/wgpu/src/backend.rs
++++ b/render/wgpu/src/backend.rs
+@@ -2,7 +2,7 @@ use crate::buffer_builder::BufferBuilder;
+ use crate::buffer_pool::{BufferPool, TexturePool};
+ use crate::context3d::WgpuContext3D;
+ use crate::filters::FilterSource;
+-use crate::mesh::{CommonGradient, Mesh, PendingDraw};
++use crate::mesh::{CommonGradient, DrawType, Mesh, PendingDraw, as_mesh};
+ use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
+ use crate::surface::buffers::ChunkBuffers;
+ use crate::surface::{LayerRef, Surface};
+@@ -21,7 +21,7 @@ use ruffle_render::backend::{RenderBackend, ShapeHandle, ViewportDimensions};
+ use ruffle_render::bitmap::{
+     Bitmap, BitmapFormat, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle,
+ };
+-use ruffle_render::commands::CommandList;
++use ruffle_render::commands::{Command, CommandList};
+ use ruffle_render::error::Error as BitmapError;
+ use ruffle_render::filters::Filter;
+ use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
+@@ -808,17 +808,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             depth_or_array_layers: 1,
+         };
+ 
+-        let mut target = TextureTarget {
++        let target = TextureTarget {
+             size: extent,
+             texture: texture.texture.clone(),
+             format: wgpu::TextureFormat::Rgba8Unorm,
+             buffer: None,
+         };
+ 
+-        let frame_output = target
+-            .get_next_texture()
+-            .expect("TextureTargetFrame.get_next_texture is infallible");
+-
+         let surface = Surface::new(
+             &self.descriptors,
+             quality,
+@@ -826,20 +822,53 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             texture.texture.height(),
+             wgpu::TextureFormat::Rgba8Unorm,
+         );
+-        surface.draw_commands_and_copy_to(
+-            frame_output.view(),
+-            RenderTargetMode::FreshWithTexture(target.get_texture()),
+-            &self.descriptors,
+-            &mut self.active_frame.staging_belt,
+-            &mut self.chunk_buffers,
+-            &mut self
+-                .profiler
+-                .scope("Offscreen commands", &mut self.active_frame.command_encoder),
+-            &self.meshes,
+-            commands,
+-            LayerRef::Current,
+-            &mut self.offscreen_texture_pool,
+-        );
++        // A plain draw can render straight into the destination texture instead of a
++        // full-size temporary buffer that is copied in and out again. Reject nested
++        // blend/mask commands and any source alias of the target.
++        let direct = commands.commands.iter().all(|command| {
++            match command {
++                Command::RenderBitmap { bitmap, .. } => bitmap != &handle,
++                Command::RenderShape { shape, .. } => as_mesh(shape).draws.iter().all(|draw| {
++                    !matches!(&draw.draw_type, DrawType::Bitmap { texture: source, .. }
++                        if source == &texture.texture)
++                }),
++                Command::DrawRect { .. } | Command::DrawLine { .. } | Command::DrawLineRect { .. } => true,
++                _ => false,
++            }
++        });
++        let mode = if direct {
++            RenderTargetMode::ExistingWithTexture(target.get_texture())
++        } else {
++            RenderTargetMode::FreshWithTexture(target.get_texture())
++        };
++        let mut encoder = self.profiler.scope("Offscreen commands", &mut self.active_frame.command_encoder);
++        if direct {
++            let _target = surface.draw_commands(
++                mode,
++                &self.descriptors,
++                &self.meshes,
++                commands,
++                &mut self.active_frame.staging_belt,
++                &mut self.chunk_buffers,
++                &mut encoder,
++                LayerRef::Current,
++                &mut self.offscreen_texture_pool,
++            );
++        } else {
++            surface.draw_commands_and_copy_to(
++                &target.texture.create_view(&Default::default()),
++                mode,
++                &self.descriptors,
++                &mut self.active_frame.staging_belt,
++                &mut self.chunk_buffers,
++                &mut encoder,
++                &self.meshes,
++                commands,
++                LayerRef::Current,
++                &mut self.offscreen_texture_pool,
++            );
++        }
++        drop(encoder);
+ 
+         self.active_frame.maybe_flush(&self.descriptors);
+         Some(self.make_queue_sync_handle(target, None, handle, bounds))
+@@ -1267,6 +1296,8 @@ pub enum RenderTargetMode {
+     FreshWithTexture(wgpu::Texture),
+     // Use the provided texture as our frame buffer, and clear it with the given color.
+     ExistingWithColor(wgpu::Texture, wgpu::Color),
++    // Preserve the provided texture and draw directly into it.
++    ExistingWithTexture(wgpu::Texture),
+ }
+ 
+ impl RenderTargetMode {
+@@ -1275,6 +1306,7 @@ impl RenderTargetMode {
+             RenderTargetMode::FreshWithColor(color) => Some(*color),
+             RenderTargetMode::FreshWithTexture(_) => None,
+             RenderTargetMode::ExistingWithColor(_, color) => Some(*color),
++            RenderTargetMode::ExistingWithTexture(_) => None,
+         }
+     }
+ }
+diff --git a/render/wgpu/src/mesh.rs b/render/wgpu/src/mesh.rs
+index bb2058f..76bf94d 100644
+--- a/render/wgpu/src/mesh.rs
++++ b/render/wgpu/src/mesh.rs
+@@ -141,6 +141,7 @@ pub enum PendingDrawType {
+     },
+     Bitmap {
+         binds: BitmapBinds,
++        texture: wgpu::Texture,
+     },
+ }
+ 
+@@ -189,6 +190,7 @@ impl PendingDrawType {
+ 
+         Some(PendingDrawType::Bitmap {
+             binds: binds.clone(),
++            texture: texture.texture.clone(),
+         })
+     }
+ 
+@@ -235,7 +237,7 @@ impl PendingDrawType {
+                     });
+                 DrawType::Gradient { bind_group }
+             }
+-            PendingDrawType::Bitmap { binds } => DrawType::Bitmap { binds },
++            PendingDrawType::Bitmap { binds, texture } => DrawType::Bitmap { binds, texture },
+         }
+     }
+ }
+@@ -244,7 +246,7 @@ impl PendingDrawType {
+ pub enum DrawType {
+     Color,
+     Gradient { bind_group: wgpu::BindGroup },
+-    Bitmap { binds: BitmapBinds },
++    Bitmap { binds: BitmapBinds, texture: wgpu::Texture },
+ }
+ 
+ #[derive(Debug)]
+diff --git a/render/wgpu/src/surface/commands.rs b/render/wgpu/src/surface/commands.rs
+index 334384e..bf5e0ea 100644
+--- a/render/wgpu/src/surface/commands.rs
++++ b/render/wgpu/src/surface/commands.rs
+@@ -453,7 +453,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+                         }
+                     });
+                 }
+-                DrawType::Bitmap { binds } => {
++                DrawType::Bitmap { binds, .. } => {
+                     self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
+                         DrawCommand::RenderTexture {
+                             _texture: None,
+diff --git a/render/wgpu/src/surface/target.rs b/render/wgpu/src/surface/target.rs
+index 5082d73..05e5870 100644
+--- a/render/wgpu/src/surface/target.rs
++++ b/render/wgpu/src/surface/target.rs
+@@ -233,7 +233,8 @@ impl CommandTarget {
+         };
+ 
+         let (frame_buffer, resolve_buffer) =
+-            if let RenderTargetMode::ExistingWithColor(texture, _) = &render_target_mode {
++            if let RenderTargetMode::ExistingWithColor(texture, _)
++            | RenderTargetMode::ExistingWithTexture(texture) = &render_target_mode {
+                 if sample_count > 1 {
+                     (
+                         make_pooled_frame_buffer(),
+@@ -292,6 +293,21 @@ impl CommandTarget {
+                     size,
+                 );
+             }
++        } else if let RenderTargetMode::ExistingWithTexture(texture) = &render_target_mode {
++            if sample_count > 1 {
++                // The multisampled frame buffer has to start out as a copy of the
++                // existing texture, so that the resolve finishing each pass keeps the
++                // pixels this draw does not touch. The texture is the resolve target
++                // itself, so there is no separate resolve buffer and no copy back.
++                run_copy_pipeline(
++                    descriptors,
++                    format,
++                    frame_buffer.texture.view(),
++                    &texture.create_view(&Default::default()),
++                    sample_count,
++                    encoder,
++                );
++            }
+         }
+ 
+         Self {
