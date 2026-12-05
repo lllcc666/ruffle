@@ -1,8 +1,121 @@
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 53420e5..12bcc3b 100644
+index 53420e5..997bd41 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
-@@ -619,6 +619,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -10,8 +10,8 @@ use crate::target::{MaybeOwnedBuffer, TextureTarget};
+ use crate::target::{RenderTargetFrame, TextureBufferInfo};
+ use crate::utils::{BufferDimensions, run_copy_pipeline};
+ use crate::{
+-    Descriptors, Error, QueueSyncHandle, RenderTarget, SwapChainTarget, Texture, as_texture,
+-    format_list, get_backend_names,
++    Descriptors, Error, QueueSyncHandle, RenderTarget, SwapChainTarget, Texture, TextureRecycler,
++    as_texture, format_list, get_backend_names,
+ };
+ use image::imageops::FilterType;
+ use ruffle_render::backend::{
+@@ -32,8 +32,10 @@ use ruffle_render::tessellator::ShapeTessellator;
+ use std::any::Any;
+ use std::borrow::Cow;
+ use std::cell::Cell;
++use std::mem::ManuallyDrop;
+ use std::num::NonZeroU32;
+-use std::sync::Arc;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex};
+ use swf::Color;
+ use tracing::instrument;
+ use wgpu::SubmissionIndex;
+@@ -83,6 +85,37 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
+     chunk_buffers: ChunkBuffers,
+     active_frame: ActiveFrame,
+     profiler: GpuProfiler,
++    /// Bitmap textures the game has released, kept for the next bitmap of the same size.
++    bitmap_recycler: Arc<Mutex<TextureRecycler>>,
++    bitmap_stats: BitmapTextureStats,
++}
++
++/// Counts bitmap texture allocations so a play session leaves numbers behind instead of an
++/// impression of whether the map load still stutters.
++#[derive(Debug, Default)]
++pub struct BitmapTextureStats {
++    created: AtomicU64,
++    reused: AtomicU64,
++    bytes_created: AtomicU64,
++    frames: AtomicU32,
++}
++
++impl BitmapTextureStats {
++    /// Frames between reports; at the game's 25 fps this is roughly half a minute.
++    const REPORT_INTERVAL: u32 = 600;
++
++    fn note_frame(&self) {
++        let frames = self.frames.fetch_add(1, Ordering::Relaxed) + 1;
++        if frames % Self::REPORT_INTERVAL != 0 {
++            return;
++        }
++        let created = self.created.load(Ordering::Relaxed);
++        let reused = self.reused.load(Ordering::Relaxed);
++        let mib = self.bytes_created.load(Ordering::Relaxed) / (1024 * 1024);
++        tracing::info!(
++            "Bitmap textures after {frames} frames: {created} created ({mib} MiB), {reused} reused from the recycler"
++        );
++    }
+ }
+ 
+ impl WgpuRenderBackend<SwapChainTarget> {
+@@ -280,6 +313,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+             chunk_buffers,
+             active_frame,
+             profiler,
++            bitmap_recycler: Arc::new(Mutex::new(TextureRecycler::default())),
++            bitmap_stats: BitmapTextureStats::default(),
+         })
+     }
+ 
+@@ -551,6 +586,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+         commands: CommandList,
+         cache_entries: Vec<BitmapCacheEntry>,
+     ) {
++        // A frame that takes seconds leaves no trace in the log without a number. The field
++        // report is "entering a map is very slow, and so is battle", and the only way to tell
++        // whether that time is spent here or in the AVM is to measure it in this backend.
++        let frame_started = std::time::Instant::now();
++        let command_count = commands.commands.len();
++        let cache_entry_count = cache_entries.len();
++
+         let Some(frame_output) = self.target.get_next_texture() else {
+             // Attempt to recreate the swap chain in this case.
+             self.target.resize(
+@@ -561,6 +603,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             return;
+         };
+ 
++        // Split the frame into the three things it does, because "slow frame" on its own does
++        // not say whether the time went into re-rasterising bitmap caches, into the main
++        // draw, or into waiting for the queue.
++        let before_caches = std::time::Instant::now();
+         for entry in cache_entries {
+             let texture = as_texture(&entry.handle);
+             let surface = Surface::new(
+@@ -573,7 +619,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             if entry.filters.is_empty() {
+                 surface.draw_commands(
+                     RenderTargetMode::ExistingWithColor(
+-                        texture.texture.clone(),
++                        (*texture.texture).clone(),
+                         wgpu::Color {
+                             r: f64::from(entry.clear.r) / 255.0,
+                             g: f64::from(entry.clear.g) / 255.0,
+@@ -602,7 +648,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                 // letting us safely copy back to it later.
+                 let mut target = surface.draw_commands(
+                     RenderTargetMode::ExistingWithColor(
+-                        texture.texture.clone(),
++                        (*texture.texture).clone(),
+                         wgpu::Color {
+                             r: f64::from(entry.clear.r) / 255.0,
+                             g: f64::from(entry.clear.g) / 255.0,
+@@ -619,6 +665,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                      LayerRef::None,
                      &mut self.offscreen_texture_pool,
                  );
@@ -10,7 +123,7 @@ index 53420e5..12bcc3b 100644
                  for filter in entry.filters {
                      target = self.descriptors.filters.apply(
                          &self.descriptors,
-@@ -629,14 +630,20 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -629,20 +676,28 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                          filter,
                      );
                  }
@@ -39,3 +152,498 @@ index 53420e5..12bcc3b 100644
              }
              // Periodically flush GPU work to prevent OOM when many cache entries
              // accumulate (e.g. when a large container's cacheAsBitmap is skipped
+             // but its hundreds of children each have their own bitmap caches).
+             self.active_frame.maybe_flush(&self.descriptors);
+         }
++        let caches_elapsed = before_caches.elapsed();
++        let after_caches = std::time::Instant::now();
+ 
+         self.surface.draw_commands_and_copy_to(
+             frame_output.view(),
+@@ -663,18 +718,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             LayerRef::None,
+             &mut self.texture_pool,
+         );
++        let draw_elapsed = after_caches.elapsed();
++        let after_draw = std::time::Instant::now();
+         self.profiler
+             .resolve_queries(&mut self.active_frame.command_encoder);
+         self.active_frame.staging_belt.finish();
+ 
+         self.active_frame
+             .submit_for_target(&self.descriptors, &self.target, frame_output);
+-        self.offscreen_texture_pool = TexturePool::new();
++        // The offscreen pool used to be replaced here on every frame, which threw away the
++        // render targets the map caches had just paid for and left the pool useless for the
++        // one workload it exists for. Its byte budget in `buffer_pool.rs` keeps it bounded.
++        self.bitmap_stats.note_frame();
+         self.profiler
+             .end_frame()
+             .expect("Frame should end successfully");
+         let timestamp_period = self.descriptors.queue.get_timestamp_period();
+         self.profiler.process_finished_frame(timestamp_period);
++
++        let frame_elapsed = frame_started.elapsed();
++        let submit_elapsed = after_draw.elapsed();
++        if frame_elapsed >= std::time::Duration::from_millis(80) {
++            tracing::warn!(
++                "Slow frame: {frame_elapsed:?} total = {caches_elapsed:?} bitmap caches + {draw_elapsed:?} draw + {submit_elapsed:?} submit, {command_count} commands, {cache_entry_count} caches"
++            );
++        }
+     }
+ 
+     #[instrument(level = "debug", skip_all)]
+@@ -689,26 +757,54 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             depth_or_array_layers: 1,
+         };
+ 
+-        let texture_label = create_debug_label!("Bitmap");
+-        let texture = self
+-            .descriptors
+-            .device
+-            .create_texture(&wgpu::TextureDescriptor {
+-                label: texture_label.as_deref(),
+-                size: extent,
+-                mip_level_count: 1,
+-                sample_count: 1,
+-                dimension: wgpu::TextureDimension::D2,
+-                format: wgpu::TextureFormat::Rgba8Unorm,
+-                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+-                usage: wgpu::TextureUsages::TEXTURE_BINDING
+-                    | wgpu::TextureUsages::COPY_DST
+-                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+-                    | wgpu::TextureUsages::COPY_SRC,
+-            });
++        // Reuse a released texture of the same size before asking the driver for another
++        // allocation. The game creates whole-map bitmap caches in bursts - one field log
++        // recorded 391 of them at 3200x2240 inside half a second - and every one of those
++        // used to be a fresh D3D12 committed resource that the driver then had to tear down.
++        let recycler = self.bitmap_recycler.clone();
++        let recycled = recycler
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner())
++            .take(extent.width, extent.height);
++        let (texture, view, was_recycled) = match recycled {
++            Some((texture, view)) => {
++                self.bitmap_stats.reused.fetch_add(1, Ordering::Relaxed);
++                (texture, view, true)
++            }
++            None => {
++                let texture_label = create_debug_label!("Bitmap");
++                let texture = self
++                    .descriptors
++                    .device
++                    .create_texture(&wgpu::TextureDescriptor {
++                        label: texture_label.as_deref(),
++                        size: extent,
++                        mip_level_count: 1,
++                        sample_count: 1,
++                        dimension: wgpu::TextureDimension::D2,
++                        format: wgpu::TextureFormat::Rgba8Unorm,
++                        view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
++                        usage: wgpu::TextureUsages::TEXTURE_BINDING
++                            | wgpu::TextureUsages::COPY_DST
++                            | wgpu::TextureUsages::RENDER_ATTACHMENT
++                            | wgpu::TextureUsages::COPY_SRC,
++                    });
++                let view = texture.create_view(&Default::default());
++                self.bitmap_stats.created.fetch_add(1, Ordering::Relaxed);
++                self.bitmap_stats.bytes_created.fetch_add(
++                    u64::from(extent.width) * u64::from(extent.height) * 4,
++                    Ordering::Relaxed,
++                );
++                (texture, view, false)
++            }
++        };
+ 
+-        // wgpu zero-initializes new textures before use; skip a redundant blank upload.
+-        if bitmap.data().iter().any(|&byte| byte != 0) {
++        // wgpu zero-initializes textures it creates itself, so a blank bitmap needs no
++        // upload. That does not hold for a recycled texture: it still holds the pixels of
++        // the cache it came from. Clear it on the GPU rather than pushing 29 MB of zeros
++        // through the staging belt for every cache the game throws away.
++        let blank = !bitmap.data().iter().any(|&byte| byte != 0);
++        if !blank {
+             self.descriptors.queue.write_texture(
+                 wgpu::TexelCopyTextureInfo {
+                     texture: &texture,
+@@ -724,16 +820,34 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                 },
+                 extent,
+             );
++        } else if was_recycled {
++            self.active_frame
++                .command_encoder
++                .begin_render_pass(&wgpu::RenderPassDescriptor {
++                    label: create_debug_label!("Clear recycled bitmap").as_deref(),
++                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                        view: &view,
++                        resolve_target: None,
++                        ops: wgpu::Operations {
++                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
++                            store: wgpu::StoreOp::Store,
++                        },
++                        depth_slice: None,
++                    })],
++                    ..Default::default()
++                });
++            self.active_frame.submit_direct(&self.descriptors);
+         }
+ 
+         let handle = BitmapHandle(Arc::new(Texture {
+-            view: texture.create_view(&Default::default()),
+-            texture,
++            view: ManuallyDrop::new(view),
++            texture: ManuallyDrop::new(texture),
+             repeating_linear: Default::default(),
+             repeating_nearest: Default::default(),
+             clamped_linear: Default::default(),
+             clamped_nearest: Default::default(),
+             copy_count: Cell::new(0),
++            recycler: Some(recycler),
+         }));
+ 
+         Ok(handle)
+@@ -800,6 +914,25 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+         quality: StageQuality,
+         bounds: PixelRegion,
+     ) -> Option<Box<dyn SyncHandle>> {
++        // Timing probe: a map-sized `cacheAsBitmap` is the single most expensive draw this
++        // game asks for, and a slow one leaves no trace in the log without a number. The
++        // guard fires on every return path of the function.
++        struct OffscreenProbe(std::time::Instant, usize);
++
++        impl Drop for OffscreenProbe {
++            fn drop(&mut self) {
++                let elapsed = self.0.elapsed();
++                if elapsed >= std::time::Duration::from_millis(40) {
++                    tracing::warn!(
++                        "Slow offscreen draw: {} commands took {elapsed:?} in the renderer",
++                        self.1
++                    );
++                }
++            }
++        }
++
++        let _probe = OffscreenProbe(std::time::Instant::now(), commands.commands.len());
++
+         let texture = as_texture(&handle);
+ 
+         let extent = wgpu::Extent3d {
+@@ -833,7 +966,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+ 
+         let target = TextureTarget {
+             size: extent,
+-            texture: texture.texture.clone(),
++            texture: (*texture.texture).clone(),
+             format: wgpu::TextureFormat::Rgba8Unorm,
+             buffer: None,
+         };
+@@ -853,7 +986,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                 Command::RenderBitmap { bitmap, .. } => bitmap != &handle,
+                 Command::RenderShape { shape, .. } => as_mesh(shape).draws.iter().all(|draw| {
+                     !matches!(&draw.draw_type, DrawType::Bitmap { texture: source, .. }
+-                        if source == &texture.texture)
++                        if source == &*texture.texture)
+                 }),
+                 Command::DrawRect { .. } | Command::DrawLine { .. } | Command::DrawLineRect { .. } => true,
+                 _ => false,
+@@ -937,7 +1070,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                 height: dest_texture.texture.height(),
+                 depth_or_array_layers: 1,
+             },
+-            texture: dest_texture.texture.clone(),
++            texture: (*dest_texture.texture).clone(),
+             format: wgpu::TextureFormat::Rgba8Unorm,
+             buffer: None,
+         };
+@@ -1057,13 +1190,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                             | wgpu::TextureUsages::COPY_SRC,
+                     });
+                 BitmapHandle(Arc::new(Texture {
+-                    view: texture.create_view(&Default::default()),
+-                    texture,
++                    view: ManuallyDrop::new(texture.create_view(&Default::default())),
++                    texture: ManuallyDrop::new(texture),
+                     repeating_linear: Default::default(),
+                     repeating_nearest: Default::default(),
+                     clamped_linear: Default::default(),
+                     clamped_nearest: Default::default(),
+                     copy_count: Cell::new(0),
++                    recycler: None,
+                 }))
+             }
+         };
+@@ -1095,7 +1229,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+ 
+         let mut texture_target = TextureTarget {
+             size: extent,
+-            texture: target_texture.texture.clone(),
++            texture: (*target_texture.texture).clone(),
+             format: target_texture.texture.format(),
+             buffer: buffer_info,
+         };
+@@ -1209,13 +1343,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                     | wgpu::TextureUsages::COPY_SRC,
+             });
+         Ok(BitmapHandle(Arc::new(Texture {
+-            view: texture.create_view(&Default::default()),
+-            texture,
++            view: ManuallyDrop::new(texture.create_view(&Default::default())),
++            texture: ManuallyDrop::new(texture),
+             repeating_linear: Default::default(),
+             repeating_nearest: Default::default(),
+             clamped_linear: Default::default(),
+             clamped_nearest: Default::default(),
+             copy_count: Cell::new(0),
++            recycler: None,
+         })))
+     }
+ 
+diff --git a/render/wgpu/src/context3d/mod.rs b/render/wgpu/src/context3d/mod.rs
+index 63acceb..22e9c6c 100644
+--- a/render/wgpu/src/context3d/mod.rs
++++ b/render/wgpu/src/context3d/mod.rs
+@@ -115,9 +115,10 @@ impl WgpuContext3D {
+                 repeating_nearest: Default::default(),
+                 clamped_linear: Default::default(),
+                 clamped_nearest: Default::default(),
+-                view: dummy_texture.create_view(&Default::default()),
+-                texture: dummy_texture,
++                view: std::mem::ManuallyDrop::new(dummy_texture.create_view(&Default::default())),
++                texture: std::mem::ManuallyDrop::new(dummy_texture),
+                 copy_count: Cell::new(0),
++                recycler: None,
+             }))
+         };
+ 
+@@ -657,44 +658,48 @@ impl Context3D for WgpuContext3D {
+                     // which is what the Stage rendering code expects. In multisample mode,
+                     // this is our resolve texture.
+                     self.back_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
+-                        view: self.back_buffer_resolve_texture_view.clone().unwrap(),
+-                        texture: back_buffer_resolve_texture.unwrap(),
++                        view: std::mem::ManuallyDrop::new(self.back_buffer_resolve_texture_view.clone().unwrap()),
++                        texture: std::mem::ManuallyDrop::new(back_buffer_resolve_texture.unwrap()),
+                         repeating_linear: Default::default(),
+                         repeating_nearest: Default::default(),
+                         clamped_linear: Default::default(),
+                         clamped_nearest: Default::default(),
+                         copy_count: Cell::new(0),
++                        recycler: None,
+                     }));
+                     self.front_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
+-                        view: self.front_buffer_resolve_texture_view.clone().unwrap(),
+-                        texture: front_buffer_resolve_texture.unwrap(),
++                        view: std::mem::ManuallyDrop::new(self.front_buffer_resolve_texture_view.clone().unwrap()),
++                        texture: std::mem::ManuallyDrop::new(front_buffer_resolve_texture.unwrap()),
+                         repeating_linear: Default::default(),
+                         repeating_nearest: Default::default(),
+                         clamped_linear: Default::default(),
+                         clamped_nearest: Default::default(),
+                         copy_count: Cell::new(0),
++                        recycler: None,
+                     }));
+                 } else {
+                     // In non-multisample mode, we don't have a separate resolve buffer,
+                     // so our main texture gets used as the raw texture handle.
+ 
+                     self.back_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
+-                        view: self.back_buffer_texture_view.clone().unwrap(),
+-                        texture: back_buffer_texture,
++                        view: std::mem::ManuallyDrop::new(self.back_buffer_texture_view.clone().unwrap()),
++                        texture: std::mem::ManuallyDrop::new(back_buffer_texture),
+                         repeating_linear: Default::default(),
+                         repeating_nearest: Default::default(),
+                         clamped_linear: Default::default(),
+                         clamped_nearest: Default::default(),
+                         copy_count: Cell::new(0),
++                        recycler: None,
+                     }));
+                     self.front_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
+-                        view: self.front_buffer_texture_view.clone().unwrap(),
+-                        texture: front_buffer_texture,
++                        view: std::mem::ManuallyDrop::new(self.front_buffer_texture_view.clone().unwrap()),
++                        texture: std::mem::ManuallyDrop::new(front_buffer_texture),
+                         repeating_linear: Default::default(),
+                         repeating_nearest: Default::default(),
+                         clamped_linear: Default::default(),
+                         clamped_nearest: Default::default(),
+                         copy_count: Cell::new(0),
++                        recycler: None,
+                     }));
+                     self.current_texture_resolve_view = None;
+                 }
+diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
+index b6fc744..88d57ea 100644
+--- a/render/wgpu/src/lib.rs
++++ b/render/wgpu/src/lib.rs
+@@ -15,8 +15,10 @@ use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl, PixelRegion, SyncHan
+ use ruffle_render::shape_utils::GradientType;
+ use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex};
+ use std::any::Any;
++use fnv::FnvHashMap;
+ use std::cell::{Cell, OnceCell};
+-use std::sync::Arc;
++use std::mem::ManuallyDrop;
++use std::sync::{Arc, Mutex};
+ use swf::GradientSpread;
+ pub use wgpu;
+ pub use wgpu_profiler;
+@@ -257,13 +259,83 @@ impl QueueSyncHandle {
+ 
+ #[derive(Debug)]
+ pub struct Texture {
+-    pub(crate) texture: wgpu::Texture,
+-    view: wgpu::TextureView,
++    pub(crate) texture: ManuallyDrop<wgpu::Texture>,
++    view: ManuallyDrop<wgpu::TextureView>,
+     repeating_linear: OnceCell<BitmapBinds>,
+     repeating_nearest: OnceCell<BitmapBinds>,
+     clamped_linear: OnceCell<BitmapBinds>,
+     clamped_nearest: OnceCell<BitmapBinds>,
+     copy_count: Cell<u8>,
++    /// The recycler that takes this texture's driver allocation back once the last
++    /// reference to it goes away, or `None` for textures this renderer does not own.
++    recycler: Option<Arc<Mutex<TextureRecycler>>>,
++}
++
++/// Parks released bitmap textures so the next bitmap of the same size can reuse the driver
++/// allocation instead of creating another one.
++///
++/// A bitmap cache at the game's 2x map resolution is 3200x2240, roughly 29 MB of D3D12
++/// committed resource, and a field log recorded 391 of them created inside half a second
++/// while a map loaded - more than 11 GB of allocations in one burst. Those sizes repeat
++/// between maps and battles, so keeping them alive costs nothing extra to the driver and
++/// removes almost every one of those allocations.
++#[derive(Debug, Default)]
++pub struct TextureRecycler {
++    entries: FnvHashMap<(u32, u32), Vec<(wgpu::Texture, wgpu::TextureView)>>,
++    bytes: u64,
++}
++
++impl TextureRecycler {
++    /// Upper bound on the device memory parked here: enough for the map-sized caches the
++    /// game keeps re-creating, bounded for a machine with a few GB of video memory.
++    const MAX_BYTES: u64 = 384 * 1024 * 1024;
++
++    fn size_of(texture: &wgpu::Texture) -> u64 {
++        u64::from(texture.width()) * u64::from(texture.height()) * 4
++    }
++
++    /// Takes a parked texture of exactly this size, if there is one.
++    pub fn take(&mut self, width: u32, height: u32) -> Option<(wgpu::Texture, wgpu::TextureView)> {
++        let key = (width, height);
++        let recycled = self.entries.get_mut(&key).and_then(|entry| entry.pop());
++        if let Some((texture, _)) = &recycled {
++            self.bytes = self.bytes.saturating_sub(Self::size_of(texture));
++            if self.entries.get(&key).is_some_and(|entry| entry.is_empty()) {
++                self.entries.remove(&key);
++            }
++        }
++        recycled
++    }
++
++    /// Parks a texture for reuse, or returns `false` to let it be released.
++    pub fn recycle(&mut self, texture: wgpu::Texture, view: wgpu::TextureView) -> bool {
++        let bytes = Self::size_of(&texture);
++        if self.bytes.saturating_add(bytes) > Self::MAX_BYTES {
++            return false;
++        }
++        self.bytes = self.bytes.saturating_add(bytes);
++        self.entries
++            .entry((texture.width(), texture.height()))
++            .or_default()
++            .push((texture, view));
++        true
++    }
++}
++
++impl Drop for Texture {
++    fn drop(&mut self) {
++        // SAFETY: `ManuallyDrop` keeps these handles from being dropped automatically and
++        // this is the only place that moves them out; they are never read again.
++        let texture = unsafe { ManuallyDrop::take(&mut self.texture) };
++        let view = unsafe { ManuallyDrop::take(&mut self.view) };
++        if let Some(recycler) = self.recycler.take() {
++            let mut recycler = recycler
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
++            // A full recycler drops the handles here, releasing the allocation.
++            let _ = recycler.recycle(texture, view);
++        }
++    }
+ }
+ 
+ impl Texture {
+@@ -287,7 +359,7 @@ impl Texture {
+                 device,
+                 layout,
+                 samplers.get_sampler(repeating, smoothed),
+-                self.view.clone(),
++                (*self.view).clone(),
+                 create_debug_label!("Bitmap {:?} bind group (smoothed: {})", handle.0, smoothed),
+             )
+         })
+diff --git a/render/wgpu/src/mesh.rs b/render/wgpu/src/mesh.rs
+index 76bf94d..558287d 100644
+--- a/render/wgpu/src/mesh.rs
++++ b/render/wgpu/src/mesh.rs
+@@ -190,7 +190,7 @@ impl PendingDrawType {
+ 
+         Some(PendingDrawType::Bitmap {
+             binds: binds.clone(),
+-            texture: texture.texture.clone(),
++            texture: (*texture.texture).clone(),
+         })
+     }
+ 
+diff --git a/render/wgpu/src/pixel_bender.rs b/render/wgpu/src/pixel_bender.rs
+index 614b97e..45fb877 100644
+--- a/render/wgpu/src/pixel_bender.rs
++++ b/render/wgpu/src/pixel_bender.rs
+@@ -482,13 +482,16 @@ pub(super) fn run_pixelbender_shader_impl(
+                         );
+ 
+                         BitmapHandle(Arc::new(Texture {
+-                            view: fresh_texture.create_view(&Default::default()),
+-                            texture: fresh_texture,
++                            view: std::mem::ManuallyDrop::new(
++                                fresh_texture.create_view(&Default::default()),
++                            ),
++                            texture: std::mem::ManuallyDrop::new(fresh_texture),
+                             repeating_linear: Default::default(),
+                             repeating_nearest: Default::default(),
+                             clamped_linear: Default::default(),
+                             clamped_nearest: Default::default(),
+                             copy_count: Cell::new(0),
++                            recycler: None,
+                         }))
+                     });
+                     *texture = Some(cached_fresh_handle.clone().into());
+diff --git a/render/wgpu/src/surface/commands.rs b/render/wgpu/src/surface/commands.rs
+index bf5e0ea..f16e49f 100644
+--- a/render/wgpu/src/surface/commands.rs
++++ b/render/wgpu/src/surface/commands.rs
+@@ -336,8 +336,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+ 
+         let command_builder = |draw_offsets| DrawCommand::RenderTexture {
+             _texture: Some(PoolOrArcTexture::Manual((
+-                texture.texture.clone(),
+-                texture.view.clone(),
++                (*texture.texture).clone(),
++                (*texture.view).clone(),
+             ))),
+             binds: binds.bind_group.clone(),
+             draw_offsets,
+@@ -406,8 +406,8 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+             DrawVertices::PosUvQuad,
+             |draw_offsets| DrawCommand::RenderTexture {
+                 _texture: Some(PoolOrArcTexture::Manual((
+-                    texture.texture.clone(),
+-                    texture.view.clone(),
++                    (*texture.texture).clone(),
++                    (*texture.view).clone(),
+                 ))),
+                 draw_offsets,
+                 blend_mode: TrivialBlend::Normal,
