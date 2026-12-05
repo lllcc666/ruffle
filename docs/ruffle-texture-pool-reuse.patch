@@ -1,8 +1,8 @@
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 6a3437f..4d8e953 100644
+index 3846b637..f4137890 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
-@@ -669,7 +669,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -669,7 +669,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
          self.active_frame
              .submit_for_target(&self.descriptors, &self.target, frame_output);
@@ -10,29 +10,44 @@ index 6a3437f..4d8e953 100644
 +        // The offscreen pool is deliberately not dropped here. The game renders into the
 +        // same offscreen sizes frame after frame, and re-creating those textures asked the
 +        // driver for a fresh multi-megabyte allocation on every draw: one 34-second stretch
-+        // produced 18,849 allocations of a 1366x1028 target, kept roughly 2.4 GB of
-+        // GPU-backed memory resident, and pushed the Vulkan backend into
-+        // `Device::create_texture: Out of Memory`. TexturePool::get_texture caps how many
-+        // distinct sizes it caches, so the allocations stay reusable and bounded.
++        // produced 18,849 allocations of a 1366x1028 target and kept roughly 2.4 GB of
++        // GPU-backed memory resident. TexturePool::get_texture bounds what the pool caches,
++        // so the allocations stay reusable without growing without limit.
          self.profiler
              .end_frame()
              .expect("Frame should end successfully");
 diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
-index 4239845..5722478 100644
+index 42398450..acf2ca77 100644
 --- a/render/wgpu/src/buffer_pool.rs
 +++ b/render/wgpu/src/buffer_pool.rs
-@@ -33,6 +33,15 @@ impl TexturePool {
+@@ -12,6 +12,8 @@ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) ->
+ pub struct TexturePool {
+     pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
+     globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
++    /// Approximate bytes held by the cached sizes, used to bound the pool.
++    cached_bytes: u64,
+ }
+ 
+ impl TexturePool {
+@@ -33,6 +35,22 @@ impl TexturePool {
              format,
              sample_count,
          };
-+        // A game renders into offscreen targets of many different sizes during play.
-+        // Keeping a pooled texture for every size that ever appeared would grow this
-+        // map, and the memory it pins, without bound, so cap the number of distinct
-+        // sizes and drop the cached allocations once the cap is exceeded. The sizes
-+        // that repeat every frame stay well below the cap and keep their allocations.
-+        const MAX_POOLED_SIZES: usize = 48;
-+        if self.pools.len() >= MAX_POOLED_SIZES && !self.pools.contains_key(&key) {
-+            self.pools.clear();
++        // The game renders into offscreen targets of hundreds of distinct sizes: large map
++        // caches (3200x2240, about 29 MB each) mixed with small icon targets (roughly
++        // 90x116). Bounding the pool by the *number* of distinct sizes let the icons evict
++        // the map caches, so every map draw asked the driver for another 29 MB - 393 such
++        // allocations were recorded in six minutes of play. Budget by bytes instead, so the
++        // large targets that repeat every map survive alongside the small ones.
++        const MAX_CACHED_BYTES: u64 = 320 * 1024 * 1024;
++        if !self.pools.contains_key(&key) {
++            let bytes =
++                u64::from(size.width) * u64::from(size.height) * 4 * u64::from(sample_count);
++            if self.cached_bytes.saturating_add(bytes) > MAX_CACHED_BYTES {
++                self.pools.clear();
++                self.cached_bytes = 0;
++            }
++            self.cached_bytes = self.cached_bytes.saturating_add(bytes);
 +        }
          let pool = self.pools.entry(key).or_insert_with(|| {
              let label = if cfg!(feature = "render_debug_labels") {
