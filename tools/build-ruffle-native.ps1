@@ -124,12 +124,14 @@ try {
     }
     $msvcBin = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64'
     $sdkVersion = $env:WindowsSDKVersion -replace '[\\/]+$', ''
-    $cl = (Get-Command cl.exe -CommandType Application).Path
-    $link = (Get-Command link.exe -CommandType Application).Path
-    $rc = (Get-Command rc.exe -CommandType Application).Path
-    $expectedCl = Join-Path $msvcBin 'cl.exe'
-    $expectedLink = Join-Path $msvcBin 'link.exe'
-    $expectedRc = Join-Path $env:WindowsSdkDir "bin\$sdkVersion\x64\rc.exe"
+    # Get-Command can return several applications with the same name; the first
+    # follows PATH resolution. Normalize equivalent Windows path spellings.
+    $cl = [IO.Path]::GetFullPath((Get-Command cl.exe -CommandType Application | Select-Object -First 1).Path)
+    $link = [IO.Path]::GetFullPath((Get-Command link.exe -CommandType Application | Select-Object -First 1).Path)
+    $rc = [IO.Path]::GetFullPath((Get-Command rc.exe -CommandType Application | Select-Object -First 1).Path)
+    $expectedCl = [IO.Path]::GetFullPath((Join-Path $msvcBin 'cl.exe'))
+    $expectedLink = [IO.Path]::GetFullPath((Join-Path $msvcBin 'link.exe'))
+    $expectedRc = [IO.Path]::GetFullPath((Join-Path $env:WindowsSdkDir "bin\$sdkVersion\x64\rc.exe"))
     if ($cl -ine $expectedCl -or $link -ine $expectedLink -or $rc -ine $expectedRc) {
         throw ("Compiler, linker, or resource compiler resolves outside the selected x64 toolchain.`n" +
             "cl.exe: actual=[$cl] expected=[$expectedCl]`n" +
