@@ -55,6 +55,8 @@ jobs:
             /docs/ruffle-bitmap-readback-copy.patch
             /docs/ruffle-blank-scan-fast.patch
             /docs/ruffle-gpu-error-diagnostics.patch
+            /docs/ruffle-event-dispatch-compact.patch
+            /docs/ruffle-readback-pool-budget.patch
 
       - name: Compile the patched Windows x64 runtime without launching it
         shell: pwsh
