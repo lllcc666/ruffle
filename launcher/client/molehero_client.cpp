@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <windowsx.h>
 #include <bcrypt.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "client_embedded.h"
+#include "shell_navigation.h"
 
 namespace fs = std::filesystem;
 
@@ -30,6 +32,8 @@ namespace {
 constexpr wchar_t kTitle[] = L"摩尔勇士";
 constexpr wchar_t kWindowClass[] = L"MoleHero.WebViewDesktop";
 constexpr UINT_PTR kTimer = 1;
+constexpr UINT kInitialNavigationRejected = WM_APP + 1;
+constexpr UINT kResizeRuntime = WM_APP + 0x431;
 
 class Handle {
 public:
@@ -188,19 +192,22 @@ std::wstring QuoteArgument(std::wstring_view argument) {
     return result;
 }
 
-std::vector<wchar_t> ChildEnvironment(HWND parent) {
+std::vector<wchar_t> ChildEnvironment(HWND parent, const fs::path& panicLog) {
     std::vector<std::wstring> entries;
     LPWCH block = GetEnvironmentStringsW();
     if (!block) return {};
     for (const wchar_t* p = block; *p; p += wcslen(p) + 1) {
         std::wstring entry(p);
         constexpr wchar_t key[] = L"MOLEHERO_PARENT_HWND=";
+        constexpr wchar_t panicKey[] = L"MOLEHERO_PANIC_LOG=";
         constexpr wchar_t logKey[] = L"RUST_LOG=";
         if (_wcsnicmp(entry.c_str(), key, std::size(key) - 1) != 0 &&
+            _wcsnicmp(entry.c_str(), panicKey, std::size(panicKey) - 1) != 0 &&
             _wcsnicmp(entry.c_str(), logKey, std::size(logKey) - 1) != 0) entries.push_back(std::move(entry));
     }
     FreeEnvironmentStringsW(block);
     entries.push_back(L"MOLEHERO_PARENT_HWND=" + std::to_wstring(reinterpret_cast<intptr_t>(parent)));
+    entries.push_back(L"MOLEHERO_PANIC_LOG=" + panicLog.wstring());
     // The game's SWF can trace login packet bytes. Keep host/runtime diagnostics,
     // but do not record ActionScript trace output by default.
     entries.push_back(L"RUST_LOG=warn,ruffle=info,avm_trace=off");
@@ -411,6 +418,7 @@ private:
     Handle process_;
     Handle job_;
     DWORD processId_ = 0;
+    ShellNavigationGuard shellNavigation_;
     bool navigationReady_ = false;
     bool viewportReady_ = false;
     bool stopping_ = false;
@@ -419,6 +427,9 @@ private:
     bool launchAttempted_ = false;
     ULONGLONG stopTime_ = 0;
     RECT viewportRect_{};
+    RECT webBounds_{};
+    RECT placedViewport_{};
+    SIZE requestedRuntimeSize_{};
     std::wstring statusState_ = L"loading";
     std::wstring statusMessage_ = L"正在准备客户端";
     ComPtr<ICoreWebView2Environment> environment_;
@@ -435,7 +446,18 @@ private:
         }
         return app ? app->OnMessage(message, wParam, lParam) : DefWindowProcW(window, message, wParam, lParam);
     }
-    int Scale(int value) const { return MulDiv(value, static_cast<int>(GetDpiForWindow(window_)), 96); }
+    int Scale(int value) const {
+        const UINT dpi = GetDpiForWindow(window_);
+        return MulDiv(value, dpi ? static_cast<int>(dpi) : 96, 96);
+    }
+
+    void SendWindowState() {
+        if (webview_ && navigationReady_) {
+            webview_->PostWebMessageAsJson(IsZoomed(window_) ?
+                LR"({"type":"windowState","maximized":true})" :
+                LR"({"type":"windowState","maximized":false})");
+        }
+    }
 
     void FatalWebView(const wchar_t* text) {
         if (!IsWindow(window_)) return;
@@ -480,6 +502,11 @@ private:
             FatalWebView(L"无法配置桌面界面。");
             return;
         }
+        ComPtr<ICoreWebView2Settings9> settings9;
+        if (FAILED(settings.As(&settings9)) || FAILED(settings9->put_IsNonClientRegionSupportEnabled(TRUE))) {
+            FatalWebView(L"当前 WebView2 Runtime 无法支持自定义标题栏。");
+            return;
+        }
 
         EventRegistrationToken token{};
         auto messages = Callback<ICoreWebView2WebMessageReceivedEventHandler>(
@@ -488,13 +515,9 @@ private:
                 return S_OK;
             });
         auto navigation = Callback<ICoreWebView2NavigationStartingEventHandler>(
-            [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
-                LPWSTR raw = nullptr;
-                if (SUCCEEDED(args->get_Uri(&raw)) && raw) {
-                    const bool allowed = _wcsicmp(raw, L"about:blank") == 0;
-                    CoTaskMemFree(raw);
-                    if (!allowed) args->put_Cancel(TRUE);
-                } else args->put_Cancel(TRUE);
+            [weak = weak_from_this()](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                if (auto app = weak.lock()) app->OnNavigationStarting(args);
+                else if (args) args->put_Cancel(TRUE);
                 return S_OK;
             });
         auto completed = Callback<ICoreWebView2NavigationCompletedEventHandler>(
@@ -523,29 +546,60 @@ private:
         }
         // This sibling must be created after the WebView controller, and kept
         // above it, so the game receives mouse and keyboard events directly.
-        viewport_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_BLACKRECT,
+        viewport_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | SS_WHITERECT,
             0, 0, 1, 1, window_, nullptr, GetModuleHandleW(nullptr), nullptr);
         if (!viewport_) { FatalWebView(L"无法创建游戏画面区域。"); return; }
         ResizeWebView();
         const std::wstring html = ResourceText(1003);
-        if (html.empty() || FAILED(webview_->NavigateToString(html.c_str()))) {
+        if (html.empty()) {
             FatalWebView(L"桌面界面资源无效。请重新获取客户端。");
+            return;
+        }
+        shellNavigation_.Arm();
+        if (FAILED(webview_->NavigateToString(html.c_str()))) {
+            shellNavigation_.Abort();
+            FatalWebView(L"无法启动桌面界面加载。");
         }
     }
 
+    void OnNavigationStarting(ICoreWebView2NavigationStartingEventArgs* args) {
+        const auto decision = shellNavigation_.Starting(args);
+        if (decision == ShellNavigationGuard::Decision::Allow) return;
+        const bool cancelled = args && SUCCEEDED(args->put_Cancel(TRUE));
+        if (!cancelled) shellNavigation_.Abort();
+        if ((!cancelled || decision == ShellNavigationGuard::Decision::RejectInitial) && IsWindow(window_)) {
+            // Avoid showing a modal dialog inside the WebView navigation callback.
+            PostMessageW(window_, kInitialNavigationRejected, cancelled ? 0 : 1, 0);
+        }
+    }
     void OnNavigationCompleted(ICoreWebView2NavigationCompletedEventArgs* args) {
-        BOOL success = FALSE;
-        if (!args || FAILED(args->get_IsSuccess(&success)) || !success) {
-            FatalWebView(L"无法加载桌面界面。");
+        const auto completion = shellNavigation_.ClassifyCompletion(args);
+        if (completion == ShellNavigationGuard::Completion::Other) return;
+        if (completion == ShellNavigationGuard::Completion::QueryFailed) {
+            shellNavigation_.Finish(false);
+            FatalWebView(L"无法确认桌面界面的加载状态。");
             return;
         }
+        BOOL success = FALSE;
+        if (FAILED(args->get_IsSuccess(&success)) || !success) {
+            shellNavigation_.Finish(false);
+            COREWEBVIEW2_WEB_ERROR_STATUS status{};
+            std::wstring text = L"无法加载桌面界面。";
+            if (SUCCEEDED(args->get_WebErrorStatus(&status))) {
+                text += L"\n错误状态：" + std::to_wstring(static_cast<int>(status));
+            }
+            FatalWebView(text.c_str());
+            return;
+        }
+        shellNavigation_.Finish(true);
         navigationReady_ = true;
         SendStatus();
+        SendWindowState();
         RequestViewport();
         MaybeStart();
     }
     void OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* args) {
-        if (!args || closing_) return;
+        if (!args || closing_ || !shellNavigation_.AllowsMessages()) return;
         LPWSTR rawSource = nullptr;
         if (FAILED(args->get_Source(&rawSource)) || !rawSource) return;
         const bool fromShell = _wcsicmp(rawSource, L"about:blank") == 0;
@@ -567,13 +621,11 @@ private:
             if (!input.eof() || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) ||
                 !std::isfinite(height) || !std::isfinite(dpr) || x < 0 || y < 0 || width < 16 || height < 16 ||
                 dpr < 0.5 || dpr > 8 || x > 10000 || y > 10000 || width > 10000 || height > 10000) return;
-            RECT client{};
-            GetClientRect(window_, &client);
             const auto coordinate = [](double value) { return static_cast<LONG>(std::lround(value)); };
-            const LONG left = std::clamp(coordinate(x * dpr), 0L, client.right);
-            const LONG top = std::clamp(coordinate(y * dpr), 0L, client.bottom);
-            const LONG right = std::clamp(coordinate((x + width) * dpr), left, client.right);
-            const LONG bottom = std::clamp(coordinate((y + height) * dpr), top, client.bottom);
+            const LONG left = std::clamp(webBounds_.left + coordinate(x * dpr), webBounds_.left, webBounds_.right);
+            const LONG top = std::clamp(webBounds_.top + coordinate(y * dpr), webBounds_.top, webBounds_.bottom);
+            const LONG right = std::clamp(webBounds_.left + coordinate((x + width) * dpr), left, webBounds_.right);
+            const LONG bottom = std::clamp(webBounds_.top + coordinate((y + height) * dpr), top, webBounds_.bottom);
             if (right - left < 16 || bottom - top < 16) return;
             viewportRect_ = RECT{left, top, right, bottom};
             viewportReady_ = true;
@@ -589,6 +641,9 @@ private:
                 else { launchAttempted_ = false; MaybeStart(); }
             } else if (command == L"logs") ShowLogs();
             else if (command == L"licenses") ShowLicenses();
+            else if (command == L"minimize") PostMessageW(window_, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            else if (command == L"maximize") PostMessageW(window_, WM_SYSCOMMAND, IsZoomed(window_) ? SC_RESTORE : SC_MAXIMIZE, 0);
+            else if (command == L"close") PostMessageW(window_, WM_CLOSE, 0, 0);
         }
     }
     void PostStatus(std::wstring state, std::wstring message) {
@@ -607,25 +662,34 @@ private:
     }
     void ResizeWebView() {
         if (!controller_) return;
-        RECT bounds{};
-        GetClientRect(window_, &bounds);
-        controller_->put_Bounds(bounds);
-        LayoutViewport();
+        if (IsIconic(window_)) return;
+        GetClientRect(window_, &webBounds_);
+        if (!IsZoomed(window_)) InflateRect(&webBounds_, -Scale(6), -Scale(6));
+        if (webBounds_.right <= webBounds_.left || webBounds_.bottom <= webBounds_.top) return;
+        controller_->put_Bounds(webBounds_);
+        SendWindowState();
         RequestViewport();
     }
     void LayoutViewport() {
         if (!viewport_ || !viewportReady_) return;
-        SetWindowPos(viewport_, HWND_TOP, viewportRect_.left, viewportRect_.top,
-            viewportRect_.right - viewportRect_.left, viewportRect_.bottom - viewportRect_.top,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | (process_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-        ResizeChild();
+        if (!process_) {
+            ShowWindow(viewport_, SW_HIDE);
+            SetRectEmpty(&placedViewport_);
+        } else if (!EqualRect(&placedViewport_, &viewportRect_) &&
+            SetWindowPos(viewport_, HWND_TOP, viewportRect_.left, viewportRect_.top,
+                viewportRect_.right - viewportRect_.left, viewportRect_.bottom - viewportRect_.top,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING | SWP_SHOWWINDOW)) {
+            placedViewport_ = viewportRect_;
+        }
     }
     void ResizeChild() {
         if (!child_ || !IsWindow(child_) || !viewport_) return;
-        RECT rect{};
-        GetClientRect(viewport_, &rect);
-        SetWindowPos(child_, nullptr, 0, 0, std::max(1L, rect.right), std::max(1L, rect.bottom),
-                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
+        const long width = placedViewport_.right - placedViewport_.left;
+        const long height = placedViewport_.bottom - placedViewport_.top;
+        if (width <= 0 || height <= 0 || (width == requestedRuntimeSize_.cx && height == requestedRuntimeSize_.cy)) return;
+        if (PostMessageW(child_, kResizeRuntime, static_cast<WPARAM>(width), static_cast<LPARAM>(height))) {
+            requestedRuntimeSize_ = SIZE{width, height};
+        }
     }
     void MaybeStart() {
         if (!navigationReady_ || !viewportReady_ || launchAttempted_ || process_ || closing_) return;
@@ -666,7 +730,7 @@ private:
         const fs::path config = state_ / L"config";
         const fs::path cache = state_ / L"cache";
         if (!ExtractResource(1001, runtime, kRuntimeSha, error) || !PreparePreferences(config, error) ||
-            !EnsureDirectory(cache, error) || !EnsureDirectory(saves_, error)) {
+            !EnsureDirectory(cache / L"log", error) || !EnsureDirectory(saves_, error)) {
             PostStatus(L"error", error);
             return;
         }
@@ -681,7 +745,7 @@ private:
             QuoteArgument(config.wstring()) + L" --cache-directory " + QuoteArgument(cache.wstring()) +
             L" --save-directory " + QuoteArgument(saves_.wstring()) +
             L" --tcp-connections allow --filesystem-access-mode deny " + QuoteArgument(movie_.wstring());
-        auto environment = ChildEnvironment(viewport_);
+        auto environment = ChildEnvironment(viewport_, cache / L"log" / L"runtime-panic.log");
         if (environment.empty()) { PostStatus(L"error", L"无法准备游戏运行环境。"); return; }
         STARTUPINFOW startup{sizeof(startup)};
         PROCESS_INFORMATION info{};
@@ -708,6 +772,7 @@ private:
         job_.reset(job.release());
         processId_ = info.dwProcessId;
         child_ = nullptr;
+        requestedRuntimeSize_ = {};
         stopping_ = false;
         if (!SetTimer(window_, kTimer, 100, nullptr)) {
             TerminateJobObject(job_.get(), 1);
@@ -751,6 +816,7 @@ private:
                 MaybeStart();
             } else {
                 if (stopping_ || exitCode == 0) PostStatus(L"stopped", L"游戏画面已关闭");
+                else if (exitCode == 101) PostStatus(L"error", L"游戏组件发生异常，可重新加载或查看日志。");
                 else PostStatus(L"error", L"游戏组件已退出（代码 " + std::to_wstring(exitCode) + L"），可查看日志。");
                 stopping_ = false;
             }
@@ -761,15 +827,38 @@ private:
             EnumChildWindows(viewport_, FindRuntimeChild, reinterpret_cast<LPARAM>(&search));
             if (search.found) {
                 child_ = search.found;
-                ResizeChild();
                 if (stopping_) PostMessageW(child_, WM_CLOSE, 0, 0);
-                else PostStatus(L"running", L"游戏组件已启动");
+                else PostStatus(L"running", L"游戏画面已打开");
             }
         }
-        if (stopping_ && GetTickCount64() - stopTime_ > 5000) TerminateJobObject(job_.get(), 1);
+        if (!stopping_ && !IsIconic(window_)) ResizeChild();
+        if (stopping_ && GetTickCount64() - stopTime_ > 1000) TerminateJobObject(job_.get(), 1);
     }
     LRESULT OnMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         switch (message) {
+        case WM_NCCALCSIZE:
+            if (wParam && IsZoomed(window_)) {
+                auto* bounds = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+                MONITORINFO monitor{sizeof(monitor)};
+                // Keep the maximized client within the monitor work area.
+                if (GetMonitorInfoW(MonitorFromRect(&bounds->rgrc[0], MONITOR_DEFAULTTONEAREST), &monitor)) {
+                    IntersectRect(&bounds->rgrc[0], &bounds->rgrc[0], &monitor.rcWork);
+                }
+            }
+            return 0;
+        case WM_NCHITTEST: {
+            if (IsZoomed(window_)) return HTCLIENT;
+            POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(window_, &point);
+            RECT bounds{};
+            GetClientRect(window_, &bounds);
+            const int border = Scale(6);
+            const bool left = point.x < border;
+            const bool right = point.x >= bounds.right - border;
+            if (point.y < border) return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+            if (point.y >= bounds.bottom - border) return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+            return left ? HTLEFT : right ? HTRIGHT : HTCLIENT;
+        }
         case WM_SIZE: ResizeWebView(); return 0;
         case WM_MOVE:
             if (controller_) controller_->NotifyParentWindowPositionChanged();
@@ -787,6 +876,10 @@ private:
             return 0;
         }
         case WM_TIMER: if (wParam == kTimer) { PollProcess(); return 0; } break;
+        case kInitialNavigationRejected:
+            if (!closing_) FatalWebView(wParam ? L"无法阻止桌面界面的意外导航。" :
+                                                 L"无法加载桌面界面：首屏导航未通过校验。");
+            return 0;
         case WM_CLOSE: restart_ = false; StopMovie(true); return 0;
         case WM_DESTROY:
             closing_ = true;
