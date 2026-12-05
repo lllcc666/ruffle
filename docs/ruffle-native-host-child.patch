@@ -141,7 +141,7 @@
 +        let _ = rfd::MessageDialog::new()
 +            .set_level(rfd::MessageLevel::Error)
 +            .set_title("摩尔勇士")
-+            .set_description("游戏运行组件发生异常，请关闭后重新启动。详细信息可在运行日志中查看。")
++            .set_description("游戏运行组件发生异常，请关闭后重新启动。可以检查运行日志。")
 +            .set_buttons(rfd::MessageButtons::Ok)
 +            .show();
 +        return;
