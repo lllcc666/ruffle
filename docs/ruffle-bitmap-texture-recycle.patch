@@ -655,9 +655,9 @@ index b6fc744..88d57ea 100644
 +}
 +
 +impl TextureRecycler {
-+    /// Upper bound on the device memory parked here: enough for the map-sized caches the
-+    /// game keeps re-creating, bounded for a machine with a few GB of video memory.
-+    const MAX_BYTES: u64 = 384 * 1024 * 1024;
++    /// Upper bound on the device memory parked here. The measured hit rate is 5 of 444 lookups,
++    /// because every map build asks for a slightly different size, so this is kept small.
++    const MAX_BYTES: u64 = 64 * 1024 * 1024;
 +
 +    fn size_of(texture: &wgpu::Texture) -> u64 {
 +        u64::from(texture.width()) * u64::from(texture.height()) * 4
