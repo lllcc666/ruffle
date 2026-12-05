@@ -30,7 +30,7 @@ index aa26b9b..c3f0d7b 100644
              context: &mut dyn LayoutContext<'gc>,
              span: &TextSpan,
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 53420e5..5a2b1f0 100644
+index 53420e5..1171874 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
 @@ -10,8 +10,8 @@ use crate::target::{MaybeOwnedBuffer, TextureTarget};
@@ -144,7 +144,7 @@ index 53420e5..5a2b1f0 100644
          let Some(frame_output) = self.target.get_next_texture() else {
              // Attempt to recreate the swap chain in this case.
              self.target.resize(
-@@ -561,6 +630,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -561,11 +630,22 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              return;
          };
  
@@ -154,8 +154,21 @@ index 53420e5..5a2b1f0 100644
 +        let before_caches = std::time::Instant::now();
          for entry in cache_entries {
              let texture = as_texture(&entry.handle);
++            // Bitmap caches are render targets the game already supersamples itself, and
++            // they are written once and then sampled many times. Multisampling them costs a
++            // full-size resolve attachment per cache entry - thirteen entries of 3200x2240 at
++            // 4x is about 1.5 GB of attachments for a single frame - while buying almost
++            // nothing that the main pass does not already provide. The offscreen path already
++            // applies the same rule through MULTISAMPLED_PIXEL_BUDGET; this is the same
++            // decision for the cache path.
              let surface = Surface::new(
-@@ -573,7 +646,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                 &self.descriptors,
+-                self.surface.quality(),
++                StageQuality::Low,
+                 texture.texture.width(),
+                 texture.texture.height(),
+                 wgpu::TextureFormat::Rgba8Unorm,
+@@ -573,7 +653,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              if entry.filters.is_empty() {
                  surface.draw_commands(
                      RenderTargetMode::ExistingWithColor(
@@ -164,7 +177,7 @@ index 53420e5..5a2b1f0 100644
                          wgpu::Color {
                              r: f64::from(entry.clear.r) / 255.0,
                              g: f64::from(entry.clear.g) / 255.0,
-@@ -602,7 +675,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -602,7 +682,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                  // letting us safely copy back to it later.
                  let mut target = surface.draw_commands(
                      RenderTargetMode::ExistingWithColor(
@@ -173,7 +186,7 @@ index 53420e5..5a2b1f0 100644
                          wgpu::Color {
                              r: f64::from(entry.clear.r) / 255.0,
                              g: f64::from(entry.clear.g) / 255.0,
-@@ -619,6 +692,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -619,6 +699,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                      LayerRef::None,
                      &mut self.offscreen_texture_pool,
                  );
@@ -181,7 +194,7 @@ index 53420e5..5a2b1f0 100644
                  for filter in entry.filters {
                      target = self.descriptors.filters.apply(
                          &self.descriptors,
-@@ -629,20 +703,28 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -629,20 +710,28 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                          filter,
                      );
                  }
@@ -218,7 +231,7 @@ index 53420e5..5a2b1f0 100644
  
          self.surface.draw_commands_and_copy_to(
              frame_output.view(),
-@@ -663,18 +745,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -663,18 +752,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              LayerRef::None,
              &mut self.texture_pool,
          );
@@ -251,7 +264,7 @@ index 53420e5..5a2b1f0 100644
      }
  
      #[instrument(level = "debug", skip_all)]
-@@ -689,26 +784,54 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -689,26 +791,54 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              depth_or_array_layers: 1,
          };
  
@@ -325,7 +338,7 @@ index 53420e5..5a2b1f0 100644
              self.descriptors.queue.write_texture(
                  wgpu::TexelCopyTextureInfo {
                      texture: &texture,
-@@ -724,16 +847,34 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -724,16 +854,34 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                  },
                  extent,
              );
@@ -362,7 +375,7 @@ index 53420e5..5a2b1f0 100644
          }));
  
          Ok(handle)
-@@ -800,6 +941,25 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -800,6 +948,25 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          quality: StageQuality,
          bounds: PixelRegion,
      ) -> Option<Box<dyn SyncHandle>> {
@@ -388,7 +401,7 @@ index 53420e5..5a2b1f0 100644
          let texture = as_texture(&handle);
  
          let extent = wgpu::Extent3d {
-@@ -833,7 +993,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -833,7 +1000,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
          let target = TextureTarget {
              size: extent,
@@ -397,7 +410,7 @@ index 53420e5..5a2b1f0 100644
              format: wgpu::TextureFormat::Rgba8Unorm,
              buffer: None,
          };
-@@ -853,7 +1013,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -853,7 +1020,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                  Command::RenderBitmap { bitmap, .. } => bitmap != &handle,
                  Command::RenderShape { shape, .. } => as_mesh(shape).draws.iter().all(|draw| {
                      !matches!(&draw.draw_type, DrawType::Bitmap { texture: source, .. }
@@ -406,7 +419,7 @@ index 53420e5..5a2b1f0 100644
                  }),
                  Command::DrawRect { .. } | Command::DrawLine { .. } | Command::DrawLineRect { .. } => true,
                  _ => false,
-@@ -937,7 +1097,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -937,7 +1104,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                  height: dest_texture.texture.height(),
                  depth_or_array_layers: 1,
              },
@@ -415,7 +428,7 @@ index 53420e5..5a2b1f0 100644
              format: wgpu::TextureFormat::Rgba8Unorm,
              buffer: None,
          };
-@@ -1057,13 +1217,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -1057,13 +1224,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                              | wgpu::TextureUsages::COPY_SRC,
                      });
                  BitmapHandle(Arc::new(Texture {
@@ -432,7 +445,7 @@ index 53420e5..5a2b1f0 100644
                  }))
              }
          };
-@@ -1095,7 +1256,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -1095,7 +1263,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
          let mut texture_target = TextureTarget {
              size: extent,
@@ -441,7 +454,7 @@ index 53420e5..5a2b1f0 100644
              format: target_texture.texture.format(),
              buffer: buffer_info,
          };
-@@ -1209,13 +1370,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -1209,13 +1377,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                      | wgpu::TextureUsages::COPY_SRC,
              });
          Ok(BitmapHandle(Arc::new(Texture {
