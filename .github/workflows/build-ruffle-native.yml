@@ -47,7 +47,6 @@ jobs:
             /docs/ruffle-offscreen-direct.patch
             /docs/ruffle-offscreen-sample-count.patch
             /docs/ruffle-texture-pool-reuse.patch
-            /docs/ruffle-device-font-fallback.patch
 
       - name: Compile the patched Windows x64 runtime without launching it
         shell: pwsh
