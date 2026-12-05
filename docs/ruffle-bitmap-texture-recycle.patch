@@ -1,26 +1,34 @@
 diff --git a/core/src/html/layout.rs b/core/src/html/layout.rs
-index aa26b9b..db00a1c 100644
+index aa26b9b..c3f0d7b 100644
 --- a/core/src/html/layout.rs
 +++ b/core/src/html/layout.rs
-@@ -642,6 +642,18 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
-                 ));
-             }
+@@ -508,7 +508,26 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
          }
-+        // Which font the fallback path actually chose, and how many faces it found. The
-+        // log otherwise only says a font loaded, not whether the text that needed it got
-+        // any glyphs. Capped so a chatty UI cannot flood the log.
+     }
+ 
++    /// Records what font a span actually asked for, then defers to the real resolver.
++    /// The resolver has four different success paths and only one of them used to be
++    /// logged, so the wrapper reports the request itself.
+     fn resolve_font(&mut self, span: &TextSpan) -> FontSet<'gc> {
++        let requested = span.font.face.to_utf8_lossy().into_owned();
++        let bold = span.style.bold;
++        let italic = span.style.italic;
++        let font_set = self.resolve_font_inner(span);
 +        static FONT_PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 +        if self.font_type == FontType::Device
-+            && FONT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40
++            && FONT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60
 +        {
 +            tracing::warn!(
-+                "Device font resolution: requested {font_name:?} (is_font_list={is_font_list}) -> default {default_font:?}, {} face(s) available",
-+                fonts.len()
++                "Font resolution: requested {requested:?} (bold={bold}, italic={italic})"
 +            );
 +        }
-         if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
-             font_sort
-         } else {
++        font_set
++    }
++
++    fn resolve_font_inner(&mut self, span: &TextSpan) -> FontSet<'gc> {
+         fn new_empty_font<'gc>(
+             context: &mut dyn LayoutContext<'gc>,
+             span: &TextSpan,
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
 index 53420e5..5a2b1f0 100644
 --- a/render/wgpu/src/backend.rs
