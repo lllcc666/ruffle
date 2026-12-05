@@ -1,23 +1,5 @@
-diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 3846b637..f4137890 100644
---- a/render/wgpu/src/backend.rs
-+++ b/render/wgpu/src/backend.rs
-@@ -669,7 +669,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
- 
-         self.active_frame
-             .submit_for_target(&self.descriptors, &self.target, frame_output);
--        self.offscreen_texture_pool = TexturePool::new();
-+        // The offscreen pool is deliberately not dropped here. The game renders into the
-+        // same offscreen sizes frame after frame, and re-creating those textures asked the
-+        // driver for a fresh multi-megabyte allocation on every draw: one 34-second stretch
-+        // produced 18,849 allocations of a 1366x1028 target and kept roughly 2.4 GB of
-+        // GPU-backed memory resident. TexturePool::get_texture bounds what the pool caches,
-+        // so the allocations stay reusable without growing without limit.
-         self.profiler
-             .end_frame()
-             .expect("Frame should end successfully");
 diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
-index 42398450..acf2ca77 100644
+index 42398450..8eb0cea5 100644
 --- a/render/wgpu/src/buffer_pool.rs
 +++ b/render/wgpu/src/buffer_pool.rs
 @@ -12,6 +12,8 @@ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) ->
@@ -29,17 +11,18 @@ index 42398450..acf2ca77 100644
  }
  
  impl TexturePool {
-@@ -33,6 +35,22 @@ impl TexturePool {
+@@ -33,6 +35,23 @@ impl TexturePool {
              format,
              sample_count,
          };
-+        // The game renders into offscreen targets of hundreds of distinct sizes: large map
-+        // caches (3200x2240, about 29 MB each) mixed with small icon targets (roughly
-+        // 90x116). Bounding the pool by the *number* of distinct sizes let the icons evict
-+        // the map caches, so every map draw asked the driver for another 29 MB - 393 such
-+        // allocations were recorded in six minutes of play. Budget by bytes instead, so the
-+        // large targets that repeat every map survive alongside the small ones.
-+        const MAX_CACHED_BYTES: u64 = 320 * 1024 * 1024;
++        // The game renders into offscreen targets of many distinct sizes, and a single map
++        // transition allocates 133 targets of 3200x2240 (about 29 MB each) inside one
++        // second. Those sizes repeat for every map and every battle, so the pool has to be
++        // able to hold all of them at once. An earlier 320 MiB budget was topped out by just
++        // the handful of large map sizes, which cleared the whole pool and made each
++        // transition allocate from scratch again. Keep the budget high enough that ordinary
++        // play never triggers the reset; it only exists to stop unbounded growth.
++        const MAX_CACHED_BYTES: u64 = 1536 * 1024 * 1024;
 +        if !self.pools.contains_key(&key) {
 +            let bytes =
 +                u64::from(size.width) * u64::from(size.height) * 4 * u64::from(sample_count);
