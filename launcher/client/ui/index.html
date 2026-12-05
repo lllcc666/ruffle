@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+  <title>摩尔勇士</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+      font-size: 13px;
+      color: #23334a;
+      background: #f4f7fb;
+    }
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    button { font: inherit; }
+    button:focus-visible { outline: 2px solid #1986e8; outline-offset: 2px; }
+    button:disabled { cursor: default; opacity: .48; }
+    .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
+    .icon { display: block; width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+    .app { display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; }
+
+    .topbar {
+      display: flex; align-items: center; flex: 0 0 50px; min-width: 0;
+      padding: 0 16px; background: #fff; border-bottom: 1px solid #e4eaf1;
+    }
+    .brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .brand-mark {
+      display: grid; place-items: center; width: 30px; height: 30px; flex: none;
+      color: #fff; background: linear-gradient(145deg, #1599ef, #1476da);
+      border: 1px solid #0d7bd7; border-radius: 9px; box-shadow: 0 2px 5px #1689dc25;
+    }
+    .brand-mark .icon { width: 19px; height: 19px; stroke-width: 1.8; }
+    .brand-copy { display: flex; align-items: baseline; gap: 9px; white-space: nowrap; }
+    .brand-title { color: #1c2e46; font-size: 15px; font-weight: 700; letter-spacing: .03em; }
+    .brand-subtitle { color: #8a98aa; font-size: 11px; }
+    .top-spacer { flex: 1; min-width: 12px; }
+    .connection {
+      display: inline-flex; align-items: center; gap: 7px; max-width: min(31vw, 300px);
+      padding: 5px 9px; color: #6b7d91; background: #f4f7fa; border: 1px solid #e8edf3;
+      border-radius: 999px; white-space: nowrap;
+    }
+    .connection .text { overflow: hidden; text-overflow: ellipsis; }
+    .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: #99aabc; }
+    [data-state="loading"] .dot { background: #e8ad50; box-shadow: 0 0 0 3px #fbefdc; }
+    [data-state="ready"] .dot { background: #41bb8b; box-shadow: 0 0 0 3px #e4f6ee; }
+    [data-state="error"] .dot { background: #e27676; box-shadow: 0 0 0 3px #fbe9e9; }
+    .top-actions { display: flex; align-items: center; gap: 5px; margin-left: 12px; }
+    .icon-button, .quiet-button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      min-height: 30px; padding: 0 9px; color: #53667b; background: transparent;
+      border: 1px solid transparent; border-radius: 6px; cursor: pointer; white-space: nowrap;
+    }
+    .icon-button:hover, .quiet-button:hover { color: #167ad4; background: #f0f7fe; border-color: #d9eafa; }
+    .icon-button:active, .quiet-button:active { background: #e6f2fd; }
+    .primary-action { color: #1479d3; background: #eef7ff; border-color: #d9ebfa; }
+
+    .game-area { display: flex; flex: 1 1 auto; min-height: 100px; padding: 10px 12px 0; }
+    .game-frame {
+      display: flex; width: 100%; min-height: 0; padding: 1px; overflow: hidden;
+      border: 1px solid #b8c6d4; border-radius: 5px; background: #d6e0e9;
+      box-shadow: 0 1px 4px #253d5910;
+    }
+    #game-viewport {
+      position: relative; display: grid; place-items: center; width: 100%; height: 100%; min-width: 0; min-height: 0;
+      overflow: hidden; background: #172536; color: #b5c3d0;
+    }
+    .placeholder { display: flex; flex-direction: column; align-items: center; gap: 9px; padding: 20px; text-align: center; }
+    .placeholder-icon { display: grid; place-items: center; width: 37px; height: 37px; color: #7993a9; background: #24384b; border: 1px solid #344e64; border-radius: 11px; }
+    .placeholder-icon .icon { width: 20px; height: 20px; }
+    .placeholder-title { color: #d0dce6; font-size: 13px; font-weight: 600; }
+    .placeholder-copy { max-width: 360px; color: #8299ac; font-size: 11px; line-height: 1.6; }
+
+    .workspace {
+      display: flex; flex: 0 0 clamp(152px, 24vh, 196px); flex-direction: column; min-height: 0;
+      margin: 10px 12px 0; overflow: hidden; background: #fff;
+      border: 1px solid #dde6ee; border-radius: 6px 6px 0 0;
+      box-shadow: 0 2px 8px #34587e08;
+    }
+    .workspace-bar { display: flex; flex: 0 0 39px; align-items: stretch; min-width: 0; border-bottom: 1px solid #e7edf3; }
+    .tabs { display: flex; align-items: stretch; min-width: 0; padding-left: 10px; }
+    .tab {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px; position: relative;
+      min-width: 83px; padding: 0 10px; color: #75869a; background: transparent;
+      border: 0; cursor: pointer; white-space: nowrap;
+    }
+    .tab .icon { width: 15px; height: 15px; }
+    .tab:hover { color: #147ed8; }
+    .tab[aria-selected="true"] { color: #137ed9; font-weight: 600; }
+    .tab[aria-selected="true"]::after { position: absolute; right: 8px; bottom: 0; left: 8px; height: 2px; background: #168be8; content: ""; }
+    .workspace-actions { display: flex; align-items: center; gap: 3px; margin-left: auto; padding: 0 9px; }
+    .workspace-actions .quiet-button { min-height: 27px; padding: 0 7px; font-size: 12px; }
+
+    .panels { flex: 1; min-height: 0; }
+    .panel { height: 100%; }
+    .panel[hidden] { display: none !important; }
+    .overview { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(150px, 1fr) minmax(180px, .9fr); }
+    .pane { position: relative; min-width: 0; padding: 11px 15px; }
+    .pane + .pane::before { position: absolute; top: 12px; bottom: 12px; left: 0; width: 1px; background: #ebf0f5; content: ""; }
+    .pane-heading { display: flex; align-items: center; gap: 7px; color: #34475e; font-size: 12px; font-weight: 650; }
+    .pane-heading::before { width: 3px; height: 12px; border-radius: 3px; background: #1a92ea; content: ""; }
+    .pane-heading .hint { margin-left: auto; color: #a3afbd; font-size: 11px; font-weight: 400; }
+    .pane-main { display: flex; align-items: center; gap: 9px; min-width: 0; margin-top: 17px; }
+    .pane-icon { display: grid; place-items: center; width: 32px; height: 32px; flex: none; color: #4190d2; background: #edf7ff; border-radius: 9px; }
+    .pane-icon .icon { width: 17px; height: 17px; }
+    .pane-copy { min-width: 0; }
+    .pane-title { overflow: hidden; color: #485d73; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+    .pane-description { overflow: hidden; margin-top: 4px; color: #98a6b5; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+    .small-actions { display: flex; gap: 6px; margin-top: 14px; }
+    .small-action {
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 29px;
+      padding: 0 9px; color: #5d7186; background: #f8fafc; border: 1px solid #e4ebf2; border-radius: 5px;
+      cursor: pointer; white-space: nowrap;
+    }
+    .small-action .icon { width: 13px; height: 13px; }
+    .small-action:hover { color: #147ed8; background: #f0f7fe; border-color: #d7eaf9; }
+    .empty-panel { display: flex; align-items: center; justify-content: center; gap: 12px; height: 100%; padding: 16px; }
+    .empty-panel .pane-icon { width: 38px; height: 38px; }
+    .empty-panel .pane-title { font-size: 13px; }
+    .empty-panel .pane-description { white-space: normal; }
+    .footer { display: flex; flex: 0 0 24px; align-items: center; gap: 7px; min-width: 0; padding: 0 15px; color: #8c9bab; font-size: 11px; }
+    .footer .footer-label { color: #4c94ce; white-space: nowrap; }
+    .footer .footer-message { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    @media (max-width: 760px) {
+      .brand-subtitle { display: none; }
+      .topbar { padding: 0 10px; }
+      .top-actions { margin-left: 5px; }
+      .top-actions .button-label { display: none; }
+      .top-actions .icon-button { width: 31px; padding: 0; }
+      .connection { max-width: 28vw; }
+      .workspace-actions .button-label { display: none; }
+      .workspace-actions .quiet-button { width: 29px; padding: 0; }
+      .overview { grid-template-columns: minmax(120px, 1fr) minmax(120px, 1fr) minmax(140px, 1fr); }
+      .pane { padding-right: 9px; padding-left: 10px; }
+      .small-action { padding: 0 6px; font-size: 11px; }
+    }
+    @media (max-width: 540px) {
+      .game-area { padding-right: 7px; padding-left: 7px; }
+      .workspace { margin-right: 7px; margin-left: 7px; }
+      .connection { max-width: 25vw; }
+      .tab { min-width: 68px; padding: 0 6px; }
+      .overview { grid-template-columns: 1fr 1fr; }
+      .overview .pane:last-child { display: none; }
+      .workspace-actions { padding-right: 3px; }
+    }
+    @media (max-height: 620px) {
+      .topbar { flex-basis: 44px; }
+      .workspace { flex-basis: 158px; margin-top: 7px; }
+      .workspace-bar { flex-basis: 35px; }
+      .game-area { padding-top: 7px; }
+      .pane-main { margin-top: 10px; }
+      .small-actions { margin-top: 8px; }
+      .footer { flex-basis: 21px; }
+    }
+  </style>
+</head>
+<body data-state="loading">
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.8 19 5v5.7c0 4.4-2.8 7.9-7 10.3-4.2-2.4-7-5.9-7-10.3V5l7-2.2Z"/><path d="m8.7 11.4 2.2 2.2 4.5-4.6"/></symbol>
+    <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-4l-2 2"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14 4l2-2"/><path d="M20 20v-5h-5"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3.5h8l4 4V20H6z"/><path d="M14 3.5V8h4M9 12h6M9 15.5h6"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M5 4.5h10a3 3 0 0 1 3 3v12H8a3 3 0 0 0-3 1z"/><path d="M5 4.5v13a3 3 0 0 1 3-3h10M9 8h5"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 19.5h16M7 17v-5M12 17V6M17 17v-8"/><circle cx="7" cy="10" r="1"/><circle cx="12" cy="4" r="1"/><circle cx="17" cy="7" r="1"/></symbol>
+    <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14.5 5.5a4.1 4.1 0 0 0-4.7 5.2l-5.1 5.1a2 2 0 1 0 2.8 2.8l5.1-5.1a4.1 4.1 0 0 0 5.2-4.7l-2.5 2.1-2.2-2.2 1.4-3.2Z"/></symbol>
+    <symbol id="i-game" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 10v5M5.5 12.5h5M16 11h.01M18.5 14h.01"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7V5.5h6l2 2H20v10.8a1.2 1.2 0 0 1-1.2 1.2H4.7a1.2 1.2 0 0 1-1.2-1.2V7Z"/></symbol>
+  </svg>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+        <div class="brand-copy"><span class="brand-title">摩尔勇士</span><span class="brand-subtitle">桌面客户端</span></div>
+      </div>
+      <div class="top-spacer"></div>
+      <div class="connection" role="status" aria-live="polite" aria-atomic="true"><span class="dot"></span><span class="text" id="status-top">正在准备客户端</span></div>
+      <div class="top-actions">
+        <button class="icon-button primary-action" data-command="restart" type="button" title="重新加载游戏" aria-label="重新加载游戏"><svg class="icon" aria-hidden="true"><use href="#i-reload"></use></svg><span class="button-label">重新加载</span></button>
+        <button class="icon-button" data-command="logs" type="button" title="查看日志" aria-label="查看日志"><svg class="icon" aria-hidden="true"><use href="#i-file"></use></svg><span class="button-label">日志</span></button>
+      </div>
+    </header>
+
+    <main class="game-area" aria-label="游戏区域">
+      <div class="game-frame">
+        <div id="game-viewport">
+          <div class="placeholder" aria-hidden="true">
+            <span class="placeholder-icon"><svg class="icon"><use href="#i-game"></use></svg></span>
+            <span class="placeholder-title" id="placeholder-title">正在准备游戏画面</span>
+            <span class="placeholder-copy" id="placeholder-copy">请稍候，客户端将自动载入。</span>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <section class="workspace" aria-label="功能面板">
+      <div class="workspace-bar">
+        <div class="tabs" role="tablist" aria-label="功能面板">
+          <button class="tab" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview" type="button"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg>概览</button>
+          <button class="tab" id="tab-data" role="tab" aria-selected="false" aria-controls="panel-data" data-tab="data" tabindex="-1" type="button"><svg class="icon" aria-hidden="true"><use href="#i-chart"></use></svg>游戏数据</button>
+          <button class="tab" id="tab-tools" role="tab" aria-selected="false" aria-controls="panel-tools" data-tab="tools" tabindex="-1" type="button"><svg class="icon" aria-hidden="true"><use href="#i-tools"></use></svg>功能区</button>
+        </div>
+        <div class="workspace-actions">
+          <button class="quiet-button" data-command="logs" type="button" title="查看日志" aria-label="查看日志"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span class="button-label">查看日志</span></button>
+          <button class="quiet-button" data-command="licenses" type="button" title="许可证" aria-label="许可证"><svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg><span class="button-label">许可证</span></button>
+        </div>
+      </div>
+      <div class="panels">
+        <div class="panel overview" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+          <div class="pane">
+            <div class="pane-heading">客户端状态</div>
+            <div class="pane-main"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span><div class="pane-copy"><div class="pane-title" id="status-panel">正在准备客户端</div><div class="pane-description">在上方游戏区域进行操作</div></div></div>
+          </div>
+          <div class="pane">
+            <div class="pane-heading">游戏数据 <span class="hint">待接入</span></div>
+            <div class="pane-main"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-chart"></use></svg></span><div class="pane-copy"><div class="pane-title">暂无可显示数据</div><div class="pane-description">游戏数据功能尚未接入</div></div></div>
+          </div>
+          <div class="pane">
+            <div class="pane-heading">常用操作</div>
+            <div class="small-actions">
+              <button class="small-action" data-command="restart" type="button"><svg class="icon" aria-hidden="true"><use href="#i-reload"></use></svg>重新加载</button>
+              <button class="small-action" data-command="logs" type="button"><svg class="icon" aria-hidden="true"><use href="#i-file"></use></svg>查看日志</button>
+            </div>
+          </div>
+        </div>
+        <div class="panel" id="panel-data" role="tabpanel" aria-labelledby="tab-data" hidden>
+          <div class="empty-panel"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-chart"></use></svg></span><div class="pane-copy"><div class="pane-title">游戏数据尚未接入</div><div class="pane-description">后续可在这里扩展角色、战斗等信息。</div></div></div>
+        </div>
+        <div class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
+          <div class="empty-panel"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-tools"></use></svg></span><div class="pane-copy"><div class="pane-title">功能区</div><div class="pane-description">尚未添加功能，可在此继续扩展。</div></div></div>
+        </div>
+      </div>
+    </section>
+    <footer class="footer"><span class="footer-label">客户端提示</span><span>·</span><span class="footer-message" id="status-footer">正在准备客户端</span></footer>
+  </div>
+  <script>
+    (() => {
+      "use strict";
+      const viewport = document.getElementById("game-viewport");
+      const bridge = window.chrome && window.chrome.webview;
+      const statusTop = document.getElementById("status-top");
+      const statusPanel = document.getElementById("status-panel");
+      const statusFooter = document.getElementById("status-footer");
+      const placeholderTitle = document.getElementById("placeholder-title");
+      const placeholderCopy = document.getElementById("placeholder-copy");
+      const tabs = Array.from(document.querySelectorAll("[data-tab]"));
+      let viewportFrame = 0;
+
+      function post(message) {
+        if (bridge) bridge.postMessage(message);
+      }
+      function reportViewport() {
+        viewportFrame = 0;
+        const rect = viewport.getBoundingClientRect();
+        const css = value => (Number.isFinite(value) ? value : 0).toFixed(2);
+        const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+        post(`viewport ${css(rect.left)} ${css(rect.top)} ${css(Math.max(0, rect.width))} ${css(Math.max(0, rect.height))} ${dpr.toFixed(4)}`);
+      }
+      function scheduleViewport() {
+        if (!viewportFrame) viewportFrame = requestAnimationFrame(reportViewport);
+      }
+      function updateStatus(message) {
+        const state = String(message.state || "loading");
+        const visualState = state === "error" || state === "failed" ? "error" :
+          state === "ready" || state === "running" ? "ready" :
+          state === "stopped" ? "stopped" : "loading";
+        const text = typeof message.message === "string" && message.message ? message.message :
+          visualState === "error" ? "客户端加载失败" :
+          visualState === "ready" ? "客户端已启动" :
+          visualState === "stopped" ? "客户端已停止" : "正在准备客户端";
+        document.body.dataset.state = visualState;
+        statusTop.textContent = text;
+        statusTop.title = text;
+        statusPanel.textContent = text;
+        statusPanel.title = text;
+        statusFooter.textContent = text;
+        placeholderTitle.textContent = visualState === "error" ? "无法显示游戏画面" :
+          visualState === "stopped" ? "游戏画面已关闭" : "正在准备游戏画面";
+        placeholderCopy.textContent = visualState === "error" ? text :
+          visualState === "stopped" ? "点击“重新加载”可再次打开客户端。" : "请稍候，客户端将自动载入。";
+      }
+      function selectTab(tab) {
+        for (const item of tabs) {
+          const selected = item === tab;
+          item.setAttribute("aria-selected", String(selected));
+          item.tabIndex = selected ? 0 : -1;
+          document.getElementById(item.getAttribute("aria-controls")).hidden = !selected;
+        }
+        scheduleViewport();
+      }
+      for (const tab of tabs) {
+        tab.addEventListener("click", () => selectTab(tab));
+        tab.addEventListener("keydown", event => {
+          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.preventDefault();
+          const offset = event.key === "ArrowRight" ? 1 : -1;
+          const next = tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length];
+          selectTab(next);
+          next.focus();
+        });
+      }
+      document.addEventListener("click", event => {
+        const button = event.target.closest("button[data-command]");
+        if (button) post(`command ${button.dataset.command}`);
+      });
+      if (bridge) bridge.addEventListener("message", event => {
+        let message = event.data;
+        if (typeof message === "string") {
+          try { message = JSON.parse(message); } catch { return; }
+        }
+        if (!message || typeof message !== "object") return;
+        if (message.type === "status") updateStatus(message);
+        else if (message.type === "requestViewport") scheduleViewport();
+      });
+      window.addEventListener("resize", scheduleViewport);
+      window.addEventListener("scroll", scheduleViewport, true);
+      document.addEventListener("visibilitychange", scheduleViewport);
+      if (typeof ResizeObserver !== "undefined") new ResizeObserver(scheduleViewport).observe(viewport);
+      scheduleViewport();
+    })();
+  </script>
+</body>
+</html>
