@@ -1,0 +1,121 @@
+diff --git a/render/wgpu/src/utils.rs b/render/wgpu/src/utils.rs
+--- a/render/wgpu/src/utils.rs
++++ b/render/wgpu/src/utils.rs
+@@ -127,6 +127,28 @@
+     }
+ }
+ 
++fn check_buffer_mapping_result<E: std::fmt::Display>(result: Result<(), E>) {
++    if let Err(error) = result {
++        panic!("wgpu error: buffer readback mapping failed: {error}");
++    }
++}
++
++#[cfg(test)]
++mod molehero_buffer_mapping_tests {
++    use super::check_buffer_mapping_result;
++
++    #[test]
++    fn accepts_successful_mapping() {
++        check_buffer_mapping_result::<&str>(Ok(()));
++    }
++
++    #[test]
++    #[should_panic(expected = "wgpu error: buffer readback mapping failed: test mapping error")]
++    fn reports_mapping_error() {
++        check_buffer_mapping_result(Err("test mapping error"));
++    }
++}
++
+ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
+     device: &wgpu::Device,
+     buffer: &wgpu::Buffer,
+@@ -145,7 +167,7 @@
+             timeout: None,
+         })
+         .expect("Device must not fail to poll");
+-    let _ = receiver.recv().expect("MPSC channel must not fail");
++    check_buffer_mapping_result(receiver.recv().expect("MPSC channel must not fail"));
+     let map = buffer_slice
+         .get_mapped_range()
+         .expect("Buffer slice must be mappable");
+diff --git a/desktop/src/main.rs b/desktop/src/main.rs
+--- a/desktop/src/main.rs
++++ b/desktop/src/main.rs
+@@ -141,19 +141,72 @@
+     }
+ }
+ 
++#[cfg(any(target_os = "windows", test))]
++fn embedded_panic_record(
++    process_id: u32,
++    utc_epoch_seconds: Option<u64>,
++    location: Option<&std::panic::Location<'_>>,
++    payload: Option<&str>,
++) -> String {
++    use std::fmt::Write;
++
++    let mut record = format!("Game process {process_id} panicked at {location:?}\n");
++    if let Some(error) = payload.filter(|text| text.starts_with("wgpu error:")) {
++        let _ = writeln!(record, "{}", truncate_to_line_boundary(error.to_owned(), 8192));
++    }
++    match utc_epoch_seconds {
++        Some(seconds) => {
++            let _ = writeln!(record, "utc_epoch_seconds: {seconds}");
++        }
++        None => record.push_str("utc_epoch_seconds: unavailable\n"),
++    }
++    record
++}
++
++#[cfg(test)]
++mod molehero_panic_record_tests {
++    use super::embedded_panic_record;
++
++    #[test]
++    fn retains_wgpu_error_and_adds_session_fields() {
++        let location = std::panic::Location::caller();
++        let record = embedded_panic_record(42, Some(123456), Some(location), Some("wgpu error: mapping failed"));
++        assert_eq!(
++            record,
++            format!("Game process 42 panicked at {:?}\nwgpu error: mapping failed\nutc_epoch_seconds: 123456\n", Some(location))
++        );
++    }
++
++    #[test]
++    fn omits_other_payloads_and_marks_an_unavailable_clock() {
++        let record = embedded_panic_record(7, None, None, Some("private panic payload"));
++        assert_eq!(record, "Game process 7 panicked at None\nutc_epoch_seconds: unavailable\n");
++    }
++}
++
+ #[cfg(target_os = "windows")]
+ fn embedded_panic(info: &PanicHookInfo) -> ! {
+     use std::io::Write;
+ 
++    static PANIC_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    let _guard = PANIC_LOG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
++
+     // Write synchronously because the normal tracing writer is asynchronous.
+     // Avoid ActionScript traces, arbitrary panic payloads and modal dialogs.
+     if let Some(path) = env::var_os("MOLEHERO_PANIC_LOG")
+         && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+     {
+-        let _ = writeln!(file, "Game process {} panicked at {:?}", std::process::id(), info.location());
+-        if let Some(error) = info.payload_as_str().filter(|text| text.starts_with("wgpu error:")) {
+-            let _ = writeln!(file, "{}", truncate_to_line_boundary(error.to_owned(), 8192));
+-        }
++        let utc_epoch_seconds = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .ok()
++            .map(|duration| duration.as_secs());
++        let record = embedded_panic_record(
++            std::process::id(),
++            utc_epoch_seconds,
++            info.location(),
++            info.payload_as_str(),
++        );
++        let _ = file.write_all(record.as_bytes());
+         let _ = file.flush();
+     }
+     std::process::exit(101);

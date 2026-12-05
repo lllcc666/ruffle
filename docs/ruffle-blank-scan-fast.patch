@@ -1,0 +1,122 @@
+diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
+--- a/render/wgpu/src/backend.rs
++++ b/render/wgpu/src/backend.rs
+@@ -40,6 +40,13 @@
+ use wgpu::SubmissionIndex;
+ use wgpu_profiler::{GpuProfiler, GpuProfilerSettings};
+ 
++#[inline(always)]
++fn bitmap_has_nonzero_bytes(data: &[u8]) -> bool {
++    let (chunks, tail) = data.as_chunks::<16>();
++    chunks.iter().any(|chunk| u128::from_ne_bytes(*chunk) != 0)
++        || tail.iter().any(|&byte| byte != 0)
++}
++
+ /// Creates a wgpu instance with Ruffle's required configuration.
+ ///
+ /// This disables indirect call validation because wgpu's validation runs a compute
+@@ -780,7 +787,7 @@
+         );
+ 
+         // wgpu zero-initializes new textures before use; skip a redundant blank upload.
+-        if bitmap.data().iter().any(|&byte| byte != 0) {
++        if bitmap_has_nonzero_bytes(bitmap.data()) {
+             self.descriptors.queue.write_texture(
+                 wgpu::TexelCopyTextureInfo {
+                     texture: &texture,
+@@ -1494,3 +1501,95 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod bitmap_zero_scan_tests {
++    use super::bitmap_has_nonzero_bytes;
++
++    fn assert_matches_scalar(data: &[u8], expected: bool) {
++        let scalar = data.iter().any(|&byte| byte != 0);
++        assert_eq!(scalar, expected);
++        assert_eq!(bitmap_has_nonzero_bytes(data), scalar);
++    }
++
++    #[test]
++    fn every_short_position_bit_and_alignment() {
++        let mut storage = vec![0; 257 + 64];
++        let mut alignments = [false; 16];
++        for offset in 0..32 {
++            for len in (0..=65).chain([127, 128, 129, 255, 256, 257]) {
++                storage.fill(0);
++                if offset > 0 {
++                    storage[offset - 1] = 255;
++                }
++                storage[offset + len] = 255;
++                alignments[storage[offset..].as_ptr() as usize % 16] = true;
++                assert_matches_scalar(&storage[offset..offset + len], false);
++
++                for pos in 0..len {
++                    for value in [1, 2, 4, 8, 16, 32, 64, 128, 255] {
++                        storage[offset + pos] = value;
++                        assert_matches_scalar(&storage[offset..offset + len], true);
++                    }
++                    storage[offset + pos] = 0;
++                }
++            }
++        }
++        assert!(alignments.into_iter().all(|tested| tested));
++    }
++
++    #[test]
++    fn every_nonzero_byte_value_near_chunk_boundaries() {
++        for offset in [0, 1, 15, 31] {
++            for len in [1, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
++                let mut storage = vec![0; offset + len + 1];
++                storage[offset + len] = 255;
++                for pos in 0..len {
++                    for value in 1..=255 {
++                        storage[offset + pos] = value;
++                        assert_matches_scalar(&storage[offset..offset + len], true);
++                    }
++                    storage[offset + pos] = 0;
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn long_buffers_and_mixed_bytes() {
++        for len in [511, 512, 513, 4095, 4096, 4097, 4 * 1024 * 1024] {
++            let mut storage = vec![0; len + 64];
++            for offset in [0, 1, 7, 15, 31] {
++                assert_matches_scalar(&storage[offset..offset + len], false);
++                for pos in [0, 15, 16, len / 2, len - 1] {
++                    storage[offset + pos] = 0x80;
++                    assert_matches_scalar(&storage[offset..offset + len], true);
++                    storage[offset + pos] = 0;
++                }
++            }
++        }
++
++        let mut state = 0xd1b54a32d192ed03_u64;
++        for _ in 0..2_000 {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            let len = state as usize % 1025;
++            let offset = (state >> 20) as usize % 32;
++            let mut storage = vec![0; offset + len + 32];
++            for _ in 0..(state >> 32) % 9 {
++                state ^= state << 13;
++                state ^= state >> 7;
++                state ^= state << 17;
++                if len != 0 {
++                    storage[offset + state as usize % len] = (state >> 40) as u8;
++                }
++            }
++            let data = &storage[offset..offset + len];
++            assert_eq!(
++                bitmap_has_nonzero_bytes(data),
++                data.iter().any(|&byte| byte != 0)
++            );
++        }
++    }
++}

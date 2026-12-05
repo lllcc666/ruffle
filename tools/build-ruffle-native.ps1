@@ -36,6 +36,9 @@ $requiredPatches = @(
     'docs/ruffle-device-font-style.patch'
     'docs/ruffle-runtime-log-append.patch'
     'docs/ruffle-frame-diagnostics.patch'
+    'docs/ruffle-bitmap-readback-copy.patch'
+    'docs/ruffle-blank-scan-fast.patch'
+    'docs/ruffle-gpu-error-diagnostics.patch'
 )
 $exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'
 $stage = Join-Path $env:RUNNER_TEMP 'molehero-ruffle-native-artifact'

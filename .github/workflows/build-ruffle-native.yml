@@ -52,6 +52,9 @@ jobs:
             /docs/ruffle-device-font-style.patch
             /docs/ruffle-runtime-log-append.patch
             /docs/ruffle-frame-diagnostics.patch
+            /docs/ruffle-bitmap-readback-copy.patch
+            /docs/ruffle-blank-scan-fast.patch
+            /docs/ruffle-gpu-error-diagnostics.patch
 
       - name: Compile the patched Windows x64 runtime without launching it
         shell: pwsh
