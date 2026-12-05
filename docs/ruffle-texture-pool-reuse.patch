@@ -20,9 +20,8 @@ index 42398450..8eb0cea5 100644
 +        // second. Those sizes repeat for every map and every battle, so the pool has to be
 +        // able to hold all of them at once. An earlier 320 MiB budget was topped out by just
 +        // the handful of large map sizes, which cleared the whole pool and made each
-+        // transition allocate from scratch again. Offscreen targets are single sampled now, so a
-+        // map-sized entry costs 28 MiB and only stencil/blend leftovers stay parked. A 4 GB card
-+        // has roughly 3 GB of budget, and this pool never shrinks on its own.
++        // transition allocate from scratch again. Offscreen targets are single sampled now, so
++        // 192 MiB still covers every size the game asks for on a 4 GB card.
 +        const MAX_CACHED_BYTES: u64 = 192 * 1024 * 1024;
 +        if !self.pools.contains_key(&key) {
 +            let bytes =

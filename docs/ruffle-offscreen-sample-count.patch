@@ -13,9 +13,8 @@ index b7c66dd..6a3437f 100644
 +        // map layers at twice the map size - a 2000x2010 map becomes a 4000x4020 bitmap
 +        // cache - so the default HIGH quality asks for a ~250 MB multisample attachment
 +        // for a single draw and drove a 4 GB card into `wgpu error: Out of Memory` while
-+        // the map loaded. Those caches are already supersampled by the game itself, and a
-+        // multisampled offscreen target parks four times the bytes in a pool that never
-+        // shrinks on its own. No offscreen target is multisampled any more.
++        // the map loaded. Those caches are already supersampled by the game itself, and an
++        // offscreen target parks four times the bytes in a pool that never shrinks.
 +        const MULTISAMPLED_PIXEL_BUDGET: u64 = 0;
 +        let pixels = u64::from(extent.width) * u64::from(extent.height);
 +        let multisampled_pixels = pixels * u64::from(quality.sample_count());
