@@ -22,7 +22,7 @@ index aa26b9b..db00a1c 100644
              font_sort
          } else {
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 53420e5..f46978e 100644
+index 53420e5..9e46fcd 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
 @@ -10,8 +10,8 @@ use crate::target::{MaybeOwnedBuffer, TextureTarget};
@@ -117,7 +117,7 @@ index 53420e5..f46978e 100644
 +                Command::RenderShape { shape, .. } => {
 +                    shape_count += 1;
 +                    for draw in &as_mesh(shape).draws {
-+                        index_count += u64::from(draw.num_indices);
++                        index_count += u64::from(draw.indices.end - draw.indices.start);
 +                    }
 +                }
 +                Command::RenderBitmap { .. } => bitmap_count += 1,
