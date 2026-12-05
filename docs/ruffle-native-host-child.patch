@@ -1,6 +1,6 @@
 --- a/desktop/src/app.rs
 +++ b/desktop/src/app.rs
-@@ -23,6 +23,28 @@
+@@ -23,6 +23,48 @@
  use winit::keyboard::{Key, NamedKey};
  use winit::window::{Fullscreen, Icon, WindowAttributes, WindowId};
  
@@ -26,10 +26,30 @@
 +    Some(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd)))
 +}
 +
++// An embedded child does not automatically own Win32 keyboard focus when
++// clicked. Perform the focus transfer on the window's own event-loop thread.
++#[cfg(target_os = "windows")]
++fn focus_molehero_window(window: &winit::window::Window) {
++    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
++
++    #[link(name = "user32")]
++    unsafe extern "system" {
++        fn SetFocus(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
++    }
++
++    if let Ok(window_handle) = window.window_handle()
++        && let RawWindowHandle::Win32(handle) = window_handle.as_raw()
++    {
++        // The valid HWND belongs to this event-loop thread; Windows will send
++        // focus notifications, and the original pointer event is still sent.
++        unsafe { SetFocus(handle.hwnd.get() as *mut std::ffi::c_void); }
++    }
++}
++
  struct MainWindow {
      preferences: GlobalPreferences,
      gui: GuiController,
-@@ -42,6 +64,7 @@
+@@ -42,6 +84,7 @@
      min_window_size: LogicalSize<u32>,
      max_window_size: PhysicalSize<u32>,
      no_gui: bool,
@@ -37,7 +57,28 @@
      preferred_width: Option<f64>,
      preferred_height: Option<f64>,
      start_fullscreen: bool,
-@@ -272,7 +295,7 @@
+@@ -53,6 +96,20 @@
+ 
+ impl MainWindow {
+     pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
++        #[cfg(target_os = "windows")]
++        if self.embedded
++            && matches!(
++                &event,
++                WindowEvent::MouseInput {
++                    state: ElementState::Pressed,
++                    button: winit::event::MouseButton::Left,
++                    ..
++                }
++            )
++        {
++            focus_molehero_window(self.gui.window());
++        }
++
+         if matches!(event, WindowEvent::RedrawRequested) {
+             // Don't render when nobody can see the result: while minimized, the
+             // surface also keeps the size it had before, as `GuiController::resize`
+@@ -272,7 +329,7 @@
  
          // To prevent issues like waiting on resize indefinitely (#11364) or desyncing the window state on Windows,
          // do not resize while window is maximized.
@@ -46,7 +87,7 @@
  
          let (viewport_size, state) = if should_resize {
              let movie_width = swf_header.stage_size().width().to_pixels();
-@@ -342,11 +365,13 @@
+@@ -342,11 +399,13 @@
  
          self.loaded = state;
  
@@ -65,7 +106,7 @@
          self.gui.window().set_visible(true);
  
          let viewport_scale_factor = self.gui.window().scale_factor();
-@@ -501,13 +526,33 @@
+@@ -501,13 +560,33 @@
              let preferred_width = self.preferences.cli.width;
              let preferred_height = self.preferences.cli.height;
              let start_fullscreen = self.preferences.cli.fullscreen;
@@ -101,7 +142,7 @@
  
              #[cfg(target_os = "linux")]
              {
-@@ -539,6 +584,7 @@
+@@ -539,6 +618,7 @@
                  &font_database,
                  movie_url.clone(),
                  no_gui,
@@ -109,7 +150,7 @@
              )
              .expect("GUI controller should be created");
  
-@@ -570,6 +616,10 @@
+@@ -570,6 +650,10 @@
                  // No SWF provided on command line; show window with dummy movie immediately.
                  window.set_visible(true);
                  loaded = LoadingState::Loaded;
@@ -120,7 +161,7 @@
              }
  
              self.main_window = Some(MainWindow {
-@@ -579,6 +629,7 @@
+@@ -579,6 +663,7 @@
                  min_window_size,
                  max_window_size,
                  no_gui,
