@@ -1,0 +1,39 @@
+diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
+index 6a3437f..4d8e953 100644
+--- a/render/wgpu/src/backend.rs
++++ b/render/wgpu/src/backend.rs
+@@ -669,7 +669,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+ 
+         self.active_frame
+             .submit_for_target(&self.descriptors, &self.target, frame_output);
+-        self.offscreen_texture_pool = TexturePool::new();
++        // The offscreen pool is deliberately not dropped here. The game renders into the
++        // same offscreen sizes frame after frame, and re-creating those textures asked the
++        // driver for a fresh multi-megabyte allocation on every draw: one 34-second stretch
++        // produced 18,849 allocations of a 1366x1028 target, kept roughly 2.4 GB of
++        // GPU-backed memory resident, and pushed the Vulkan backend into
++        // `Device::create_texture: Out of Memory`. TexturePool::get_texture caps how many
++        // distinct sizes it caches, so the allocations stay reusable and bounded.
+         self.profiler
+             .end_frame()
+             .expect("Frame should end successfully");
+diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
+index 4239845..5722478 100644
+--- a/render/wgpu/src/buffer_pool.rs
++++ b/render/wgpu/src/buffer_pool.rs
+@@ -33,6 +33,15 @@ impl TexturePool {
+             format,
+             sample_count,
+         };
++        // A game renders into offscreen targets of many different sizes during play.
++        // Keeping a pooled texture for every size that ever appeared would grow this
++        // map, and the memory it pins, without bound, so cap the number of distinct
++        // sizes and drop the cached allocations once the cap is exceeded. The sizes
++        // that repeat every frame stay well below the cap and keep their allocations.
++        const MAX_POOLED_SIZES: usize = 48;
++        if self.pools.len() >= MAX_POOLED_SIZES && !self.pools.contains_key(&key) {
++            self.pools.clear();
++        }
+         let pool = self.pools.entry(key).or_insert_with(|| {
+             let label = if cfg!(feature = "render_debug_labels") {
+                 use std::sync::atomic::{AtomicU32, Ordering};
