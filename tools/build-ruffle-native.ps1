@@ -29,6 +29,7 @@ $requiredPatches = @(
     'docs/ruffle-urlloader-semantics.patch'
     'docs/ruffle-native-host-child.patch'
     'docs/ruffle-offscreen-direct.patch'
+    'docs/ruffle-offscreen-sample-count.patch'
 )
 $exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'
 $stage = Join-Path $env:RUNNER_TEMP 'molehero-ruffle-native-artifact'

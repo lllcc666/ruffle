@@ -45,6 +45,7 @@ jobs:
             /docs/ruffle-urlloader-semantics.patch
             /docs/ruffle-native-host-child.patch
             /docs/ruffle-offscreen-direct.patch
+            /docs/ruffle-offscreen-sample-count.patch
 
       - name: Compile the patched Windows x64 runtime without launching it
         shell: pwsh
