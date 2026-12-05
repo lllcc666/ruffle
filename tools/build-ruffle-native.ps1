@@ -34,6 +34,7 @@ $requiredPatches = @(
     'docs/ruffle-device-font-cjk-fallback.patch'
     'docs/ruffle-bitmap-texture-recycle.patch'
     'docs/ruffle-device-font-style.patch'
+    'docs/ruffle-runtime-log-append.patch'
 )
 $exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'
 $stage = Join-Path $env:RUNNER_TEMP 'molehero-ruffle-native-artifact'

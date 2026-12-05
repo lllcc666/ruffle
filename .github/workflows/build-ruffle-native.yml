@@ -50,6 +50,7 @@ jobs:
             /docs/ruffle-device-font-cjk-fallback.patch
             /docs/ruffle-bitmap-texture-recycle.patch
             /docs/ruffle-device-font-style.patch
+            /docs/ruffle-runtime-log-append.patch
 
       - name: Compile the patched Windows x64 runtime without launching it
         shell: pwsh
