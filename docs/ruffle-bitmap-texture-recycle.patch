@@ -1,5 +1,5 @@
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 53420e5..3930bae 100644
+index 53420e5..ee12527 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
 @@ -10,8 +10,8 @@ use crate::target::{MaybeOwnedBuffer, TextureTarget};
@@ -239,32 +239,32 @@ index 53420e5..3930bae 100644
          }));
  
          Ok(handle)
-@@ -799,6 +897,25 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
-         commands: CommandList,
+@@ -800,6 +898,25 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          quality: StageQuality,
          bounds: PixelRegion,
-+    ) -> Option<Box<dyn SyncHandle>> {
-+        let started = std::time::Instant::now();
-+        let command_count = commands.commands.len();
-+        let result = self.render_offscreen_impl(handle, commands, quality, bounds);
-+        let elapsed = started.elapsed();
-+        if elapsed >= std::time::Duration::from_millis(40) {
-+            tracing::warn!(
-+                "Slow offscreen draw: {command_count} commands took {elapsed:?} in the renderer"
-+            );
-+        }
-+        result
-+    }
-+
-+    fn render_offscreen_impl(
-+        &mut self,
-+        handle: BitmapHandle,
-+        commands: CommandList,
-+        quality: StageQuality,
-+        bounds: PixelRegion,
      ) -> Option<Box<dyn SyncHandle>> {
++        // Timing probe: a map-sized `cacheAsBitmap` is the single most expensive draw this
++        // game asks for, and a slow one leaves no trace in the log without a number. The
++        // guard fires on every return path of the function.
++        struct OffscreenProbe(std::time::Instant, usize);
++
++        impl Drop for OffscreenProbe {
++            fn drop(&mut self) {
++                let elapsed = self.0.elapsed();
++                if elapsed >= std::time::Duration::from_millis(40) {
++                    tracing::warn!(
++                        "Slow offscreen draw: {} commands took {elapsed:?} in the renderer",
++                        self.1
++                    );
++                }
++            }
++        }
++
++        let _probe = OffscreenProbe(std::time::Instant::now(), commands.commands.len());
++
          let texture = as_texture(&handle);
  
+         let extent = wgpu::Extent3d {
 @@ -833,7 +950,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
          let target = TextureTarget {
