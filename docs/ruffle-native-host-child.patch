@@ -1,0 +1,127 @@
+--- a/desktop/src/app.rs
++++ b/desktop/src/app.rs
+@@ -23,6 +23,28 @@
+ use winit::keyboard::{Key, NamedKey};
+ use winit::window::{Fullscreen, Icon, WindowAttributes, WindowId};
+ 
++// The desktop executable may be hosted inside the native MoleHero shell.
++// No environment variable means an ordinary, unchanged desktop window.
++#[cfg(target_os = "windows")]
++fn molehero_parent_window() -> Option<winit::raw_window_handle::RawWindowHandle> {
++    use std::num::NonZeroIsize;
++    use winit::raw_window_handle::{RawWindowHandle, Win32WindowHandle};
++
++    #[link(name = "user32")]
++    unsafe extern "system" {
++        fn IsWindow(hwnd: *mut std::ffi::c_void) -> i32;
++    }
++
++    let value = std::env::var("MOLEHERO_PARENT_HWND").ok()?.parse::<isize>().ok()?;
++    let hwnd = NonZeroIsize::new(value)?;
++    // The shell creates and owns this window, and waits for this process before
++    // destroying it. Reject stale or malformed handles before passing to winit.
++    if unsafe { IsWindow(hwnd.get() as *mut std::ffi::c_void) } == 0 {
++        return None;
++    }
++    Some(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd)))
++}
++
+ struct MainWindow {
+     preferences: GlobalPreferences,
+     gui: GuiController,
+@@ -42,6 +64,7 @@
+     min_window_size: LogicalSize<u32>,
+     max_window_size: PhysicalSize<u32>,
+     no_gui: bool,
++    embedded: bool,
+     preferred_width: Option<f64>,
+     preferred_height: Option<f64>,
+     start_fullscreen: bool,
+@@ -272,7 +295,7 @@
+ 
+         // To prevent issues like waiting on resize indefinitely (#11364) or desyncing the window state on Windows,
+         // do not resize while window is maximized.
+-        let should_resize = !self.gui.window().is_maximized();
++        let should_resize = !self.embedded && !self.gui.window().is_maximized();
+ 
+         let (viewport_size, state) = if should_resize {
+             let movie_width = swf_header.stage_size().width().to_pixels();
+@@ -342,11 +365,13 @@
+ 
+         self.loaded = state;
+ 
+-        self.gui.window().set_fullscreen(if self.start_fullscreen {
+-            Some(Fullscreen::Borderless(None))
+-        } else {
+-            None
+-        });
++        if !self.embedded {
++            self.gui.window().set_fullscreen(if self.start_fullscreen {
++                Some(Fullscreen::Borderless(None))
++            } else {
++                None
++            });
++        }
+         self.gui.window().set_visible(true);
+ 
+         let viewport_scale_factor = self.gui.window().scale_factor();
+@@ -501,13 +526,27 @@
+             let preferred_width = self.preferences.cli.width;
+             let preferred_height = self.preferences.cli.height;
+             let start_fullscreen = self.preferences.cli.fullscreen;
+-
+-            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
++            #[cfg(target_os = "windows")]
++            let host_parent = if std::env::var_os("MOLEHERO_PARENT_HWND").is_some() { Some(molehero_parent_window().expect("Invalid MoleHero host window")) } else { None };
++            #[cfg(not(target_os = "windows"))]
++            let host_parent: Option<winit::raw_window_handle::RawWindowHandle> = None;
++            let embedded = host_parent.is_some();
++
++            #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(unused_mut))]
+             let mut window_attributes = WindowAttributes::default()
+                 .with_visible(false)
+                 .with_title("Ruffle")
+                 .with_window_icon(Some(icon))
+                 .with_min_inner_size(min_window_size);
++
++            if let Some(parent) = host_parent {
++                // SAFETY: the host supplied a valid HWND and keeps it alive
++                // while this child process runs.
++                window_attributes = unsafe { window_attributes.with_parent_window(Some(parent)) }
++                    .with_title("")
++                    .with_window_icon(None)
++                    .with_decorations(false);
++            }
+ 
+             #[cfg(target_os = "linux")]
+             {
+@@ -579,6 +618,7 @@
+                 min_window_size,
+                 max_window_size,
+                 no_gui,
++                embedded,
+                 preferred_width,
+                 preferred_height,
+                 start_fullscreen,
+--- a/desktop/src/main.rs
++++ b/desktop/src/main.rs
+@@ -77,6 +77,19 @@
+ }
+ 
+ fn panic_hook(info: &PanicHookInfo) {
++    // The custom host owns the visible application identity. Keep crash
++    // details in the normal log/diagnostic stream and show a neutral message.
++    #[cfg(target_os = "windows")]
++    if std::env::var_os("MOLEHERO_PARENT_HWND").is_some() {
++        let _ = rfd::MessageDialog::new()
++            .set_level(rfd::MessageLevel::Error)
++            .set_title("摩尔勇士")
++            .set_description("游戏运行组件发生异常，请关闭后重新启动。详细信息可在运行日志中查看。")
++            .set_buttons(rfd::MessageButtons::Ok)
++            .show();
++        return;
++    }
++
+     CALLSTACK.with(|callstack| {
+         if let Some(callstack) = &*callstack.borrow() {
+             callstack.avm2(|callstack| println!("AVM2 stack trace: {callstack}"))

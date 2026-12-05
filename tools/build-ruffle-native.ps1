@@ -27,6 +27,7 @@ $requiredPatches = @(
     'docs/ruffle-movieclip-label-cache.patch'
     'docs/ruffle-simsun-strikes.patch'
     'docs/ruffle-urlloader-semantics.patch'
+    'docs/ruffle-native-host-child.patch'
 )
 $exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'
 $stage = Join-Path $env:RUNNER_TEMP 'molehero-ruffle-native-artifact'
