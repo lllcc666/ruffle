@@ -43,26 +43,38 @@ if ($SyncPatches) {
             if ($AddFiles.ContainsKey($p)) { foreach ($f in $AddFiles[$p]) { [void]$files.Add($f); if (-not (Test-Path -LiteralPath (Join-Path $srcRoot $f))) { throw "AddFile missing: $f" } } }
             $owners[$p] = @($files)
         }
+        foreach ($c in $createdAll) { [void]$allBase.Remove($c) }
         $members = Join-Path $tmp 'members.txt'
         [IO.File]::WriteAllText($members, (($allBase | ForEach-Object { "$upDir/$_" }) -join "`n"), [Text.UTF8Encoding]::new($false))
         & tar.exe -xzf $upTar -C $tmp -T $members; if ($LASTEXITCODE -ne 0) { throw 'Upstream selective extract failed' }
         $gitDir = Join-Path $tmp $upDir
         & git.exe -C $gitDir init -q; & git.exe -C $gitDir -c core.autocrlf=false -c user.name=sync -c user.email=sync@local add -A
         & git.exe -C $gitDir -c core.autocrlf=false -c user.name=sync -c user.email=sync@local commit -q -m base
-        foreach ($p in $patches) {
-            $flist = $owners[$p]
-            foreach ($f in $flist) {
-                $dst = Join-Path $gitDir $f; [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dst))
-                [IO.File]::Copy((Join-Path $srcRoot $f), $dst, $true)
+        for ($pi = 0; $pi -lt $patches.Count; $pi++) {
+            $p = $patches[$pi]; $patchFull = Join-Path $repoRoot $p; $flist = $owners[$p]
+            & git.exe -C $gitDir -c core.autocrlf=false apply --whitespace=nowarn $patchFull; if ($LASTEXITCODE -ne 0) { throw "git apply failed for $p" }
+            $changed = $false
+            if ($pi -gt 0) {
+                foreach ($f in $flist) {
+                    $a = Join-Path $gitDir $f; $b = Join-Path $srcRoot $f
+                    if (-not (Test-Path -LiteralPath $a) -or -not [Linq.Enumerable]::SequenceEqual([IO.File]::ReadAllBytes($a), [IO.File]::ReadAllBytes($b))) { $changed = $true; break }
+                }
             }
-            & git.exe -C $gitDir -c core.autocrlf=false add -N -- @flist
-            $diff = @(& git.exe -C $gitDir -c core.autocrlf=false diff --no-ext-diff -- @flist)
-            if ($LASTEXITCODE -ne 0) { throw "git diff failed for $p" }
-            $outText = ((($diff -join "`n") + "`n") -replace "`r`n", "`n")
-            [IO.File]::WriteAllText((Join-Path $repoRoot $p), $outText, [Text.UTF8Encoding]::new($false))
-            & git.exe -C $gitDir -c core.autocrlf=false add -- @flist
+            if ($changed) {
+                & git.exe -C $gitDir reset -q --hard HEAD; & git.exe -C $gitDir clean -q -fd
+                foreach ($f in $flist) {
+                    $dst = Join-Path $gitDir $f; [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dst))
+                    [IO.File]::Copy((Join-Path $srcRoot $f), $dst, $true)
+                }
+                & git.exe -C $gitDir -c core.autocrlf=false add -N -- @flist
+                $diff = @(& git.exe -C $gitDir -c core.autocrlf=false diff --no-ext-diff -- @flist)
+                if ($LASTEXITCODE -ne 0) { throw "git diff failed for $p" }
+                $outText = ((($diff -join "`n") + "`n") -replace "`r`n", "`n")
+                [IO.File]::WriteAllText($patchFull, $outText, [Text.UTF8Encoding]::new($false))
+                Write-Output "SYNCED $p ($($flist.Count) files, $($outText.Length) chars)"
+            } else { Write-Output "UNCHANGED $p" }
+            & git.exe -C $gitDir -c core.autocrlf=false add -A
             & git.exe -C $gitDir -c core.autocrlf=false -c user.name=sync -c user.email=sync@local commit -q -m $p --allow-empty
-            Write-Output "SYNCED $p ($($flist.Count) files, $($outText.Length) chars)"
         }
     } finally { if (Test-Path -LiteralPath $tmp) { & cmd.exe /c rd /s /q "$tmp" 2>$null } }
     & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'validate-ruffle-patches.ps1') -KeepSource:$KeepSource
