@@ -752,18 +752,53 @@ index a4485ef..4069ed8 100644
          })
      }
 diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
-index efde9c2..d82de00 100644
+index efde9c2..8e4b8b5 100644
 --- a/core/src/display_object/movie_clip.rs
 +++ b/core/src/display_object/movie_clip.rs
-@@ -53,6 +53,7 @@ use std::borrow::Cow;
+@@ -6,7 +6,7 @@ use crate::avm1::globals::AVM_DEPTH_BIAS;
+ use crate::avm1::{Activation as Avm1Activation, ActivationIdentifier};
+ use crate::avm1::{NativeObject as Avm1NativeObject, Object as Avm1Object};
+ use crate::avm2::Activation as Avm2Activation;
+-use crate::avm2::object::LoaderStream;
++use crate::avm2::object::{LoaderStream, TObject};
+ use crate::avm2::script::Script;
+ use crate::avm2::{
+     Avm2, ClassObject as Avm2ClassObject, FunctionArgs as Avm2FunctionArgs, LoaderInfoObject,
+@@ -35,6 +35,7 @@ use crate::library::MovieLibrary;
+ use crate::limits::ExecutionLimit;
+ use crate::loader::LoadManager;
+ use crate::loader::{self, ContentType};
++use crate::player::frame_diagnostics::duration_ns;
+ use crate::prelude::*;
+ use crate::streams::NetStream;
+ use crate::string::{AvmString, SwfStrExt as _, WStr, WString};
+@@ -53,6 +54,8 @@ use std::borrow::Cow;
  use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
  use std::cmp::max;
  use std::collections::HashMap;
 +use std::rc::Rc;
++use web_time::Instant;
  use swf::extensions::ReadSwfExt;
  use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
  
-@@ -1112,18 +1113,41 @@ impl<'gc> MovieClip<'gc> {
+@@ -961,12 +964,16 @@ impl<'gc> MovieClip<'gc> {
+     ///
+     /// In AVM1, no-op gotos have no effects, so this does nothing.
+     fn no_op_goto(self, context: &mut UpdateContext<'gc>) {
++        let goto_timer = context.slow_frame.begin_goto(true).then(Instant::now);
+         if self.movie().is_action_script_3() {
+             // Despite not running, the goto still overwrites the currently enqueued frame.
+             self.0.queued_goto.set(None);
+             // Pretend we actually did a goto, but don't do anything.
+             run_inner_goto_frame(context, &[], self);
+         }
++        context.slow_frame.end_goto(
++            goto_timer.map(|timer| duration_ns(timer.elapsed())).unwrap_or(0),
++        );
+     }
+
+     pub fn current_frame(self) -> FrameNumber {
+@@ -1112,18 +1119,41 @@ impl<'gc> MovieClip<'gc> {
          from: FrameNumber,
          to: FrameNumber,
      ) -> Vec<(WString, FrameNumber)> {
@@ -810,7 +845,124 @@ index efde9c2..d82de00 100644
      }
  
      /// Returns the frame count defined in the header.
-@@ -4145,6 +4169,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+@@ -1649,6 +1679,7 @@ impl<'gc> MovieClip<'gc> {
+     }
+
+     fn run_goto(mut self, context: &mut UpdateContext<'gc>, frame: FrameNumber, is_implicit: bool) {
++        let goto_timer = context.slow_frame.begin_goto(false).then(Instant::now);
+         if cfg!(feature = "timeline_debug") {
+             tracing::debug!(
+                 "[{}]: {} from frame {} to frame {}",
+@@ -1679,6 +1710,7 @@ impl<'gc> MovieClip<'gc> {
+         // This map will maintain a map of depth -> placement commands.
+         // TODO: Move this to UpdateContext to avoid allocations.
+         let mut goto_commands: Vec<GotoPlaceObject<'_>> = vec![];
++        let mut goto_depth_index = GotoDepthIndex::default();
+
+         self.0.stop_audio_stream(context);
+
+@@ -1747,6 +1779,7 @@ impl<'gc> MovieClip<'gc> {
+                             reader,
+                             version,
+                             &mut goto_commands,
++                            &mut goto_depth_index,
+                             is_rewind,
+                             index,
+                         )
+@@ -1756,6 +1789,7 @@ impl<'gc> MovieClip<'gc> {
+                         version,
+                         context,
+                         &mut goto_commands,
++                        &mut goto_depth_index,
+                         is_rewind,
+                         from_frame,
+                         &mut removed_frame_scripts,
+@@ -1865,6 +1899,7 @@ impl<'gc> MovieClip<'gc> {
+         // First, sort the goto commands in the order of execution.
+         // (Maybe it'd be better to keeps this list sorted as we create it?
+         // Currently `swap_remove` calls futz with the order; but we could use `remove`).
++        drop(goto_depth_index);
+         goto_commands.sort_by_key(|params| params.index);
+
+         // Then, run frames for children that were created before this frame.
+@@ -1911,6 +1946,9 @@ impl<'gc> MovieClip<'gc> {
+         }
+
+         self.assert_expected_tag_end(hit_target_frame);
++        context.slow_frame.end_goto(
++            goto_timer.map(|timer| duration_ns(timer.elapsed())).unwrap_or(0),
++        );
+     }
+
+     fn survives_rewind(
+@@ -2186,6 +2224,7 @@ impl<'gc> MovieClip<'gc> {
+         version: u8,
+         context: &mut UpdateContext<'gc>,
+         goto_commands: &mut Vec<GotoPlaceObject<'a>>,
++        goto_depth_index: &mut GotoDepthIndex,
+         is_rewind: bool,
+         from_frame: FrameNumber,
+         removed_frame_scripts: &mut Vec<DisplayObject<'gc>>,
+@@ -2196,9 +2235,7 @@ impl<'gc> MovieClip<'gc> {
+             reader.read_remove_object_2()
+         }?;
+         let depth: Depth = remove_object.depth.into();
+-        if let Some(i) = goto_commands.iter().position(|o| o.depth() == depth) {
+-            goto_commands.swap_remove(i);
+-        }
++        goto_depth_index.remove(goto_commands, depth, |command| command.depth());
+         if !is_rewind {
+             // For fast-forwards, if this tag were to remove an object
+             // that existed before the goto, then we can remove that child right away.
+@@ -2481,12 +2518,24 @@ impl<'gc> MovieClip<'gc> {
+                         .avm2_domain();
+
+                     let mut activation = Avm2Activation::from_domain(context, domain);
++                    let script_timer = activation.context.slow_frame.begin_script();
+
+-                    if let Err(e) = callable.call(
++                    let result = callable.call(
+                         &mut activation,
+                         avm2_object.into(),
+                         Avm2FunctionArgs::empty(),
+-                    ) {
++                    );
++                    if let Some(timer) = script_timer {
++                        let elapsed_ns = duration_ns(timer.elapsed());
++                        if activation.context.slow_frame.qualifies_script(elapsed_ns) {
++                            let class_name = avm2_object
++                                .instance_of_class_name(activation.gc())
++                                .to_utf8_lossy()
++                                .into_owned();
++                            activation.context.slow_frame.record_script(class_name, frame_id, elapsed_ns);
++                        }
++                    }
++                    if let Err(e) = result {
+                         Avm2::uncaught_error(
+                             &mut activation,
+                             Some(self.into()),
+@@ -3420,6 +3469,7 @@ impl<'gc> MovieClipData<'gc> {
+         reader: &mut SwfStream<'a>,
+         version: u8,
+         goto_commands: &mut Vec<GotoPlaceObject<'a>>,
++        goto_depth_index: &mut GotoDepthIndex,
+         is_rewind: bool,
+         index: usize,
+     ) -> Result<(), Error> {
+@@ -3438,10 +3488,11 @@ impl<'gc> MovieClipData<'gc> {
+             tag_start,
+             version,
+         );
+-        if let Some(i) = goto_commands.iter().position(|o| o.depth() == depth) {
++        if let Some(i) = goto_depth_index.find(goto_commands, depth, |command| command.depth()) {
+             goto_commands[i].merge(&mut goto_place);
+         } else {
+             goto_commands.push(goto_place);
++            goto_depth_index.record_push(goto_commands, |command| command.depth());
+         }
+
+         Ok(())
+@@ -4145,6 +4196,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
          }
  
          shared.frame_labels.push((cur_frame, label.clone()));
@@ -818,7 +970,7 @@ index efde9c2..d82de00 100644
          if let std::collections::hash_map::Entry::Vacant(v) = shared.frame_labels_map.entry(label) {
              v.insert(cur_frame);
          } else {
-@@ -4182,6 +4207,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+@@ -4182,6 +4234,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
              }
          }
  
@@ -826,7 +978,7 @@ index efde9c2..d82de00 100644
          for FrameLabelData { frame_num, label } in sfl_data.frame_labels {
              let label = label.decode(reader.encoding()).into_owned();
              shared
-@@ -4719,9 +4745,16 @@ struct MovieClipShared<'gc> {
+@@ -4719,9 +4772,16 @@ struct MovieClipShared<'gc> {
      importer_movie: Option<MovieClip<'gc>>,
  }
  
@@ -843,6 +995,114 @@ index efde9c2..d82de00 100644
      frame_labels_map: HashMap<WString, FrameNumber>,
      scene_labels: Vec<Scene>,
      scene_labels_map: HashMap<WString, Scene>,
+@@ -4814,6 +4874,107 @@ impl<'gc> MovieClipShared<'gc> {
+     }
+ }
+
++/// Depth lookup for a goto's pending placement commands. Small gotos stay
++/// allocation-free; after the threshold the table remains valid across removals.
++#[derive(Default)]
++struct GotoDepthIndex {
++    indices: Option<HashMap<Depth, usize>>,
++}
++
++impl GotoDepthIndex {
++    const THRESHOLD: usize = 16;
++
++    fn find<T>(&self, commands: &[T], depth: Depth, get_depth: impl Fn(&T) -> Depth) -> Option<usize> {
++        match &self.indices {
++            Some(indices) => indices.get(&depth).copied(),
++            None => commands.iter().position(|command| get_depth(command) == depth),
++        }
++    }
++
++    fn record_push<T>(&mut self, commands: &[T], get_depth: impl Fn(&T) -> Depth) {
++        if let Some(indices) = &mut self.indices {
++            let index = commands.len() - 1;
++            indices.insert(get_depth(&commands[index]), index);
++        } else if commands.len() >= Self::THRESHOLD {
++            self.indices = Some(commands.iter().enumerate()
++                .map(|(index, command)| (get_depth(command), index))
++                .collect());
++        }
++    }
++
++    fn remove<T>(
++        &mut self,
++        commands: &mut Vec<T>,
++        depth: Depth,
++        get_depth: impl Fn(&T) -> Depth,
++    ) {
++        if let Some(index) = self.find(commands, depth, &get_depth) {
++            commands.swap_remove(index);
++            if let Some(indices) = &mut self.indices {
++                indices.remove(&depth);
++                if let Some(moved) = commands.get(index) {
++                    indices.insert(get_depth(moved), index);
++                }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod goto_depth_index_tests {
++    use super::{Depth, GotoDepthIndex};
++
++    #[derive(Debug)]
++    struct Command { depth: Depth, index: usize, value: usize }
++
++    fn place(commands: &mut Vec<Command>, table: &mut GotoDepthIndex, depth: Depth, index: usize) {
++        if let Some(position) = table.find(commands, depth, |command| command.depth) {
++            commands[position].value += 1;
++        } else {
++            commands.push(Command { depth, index, value: 1 });
++            table.record_push(commands, |command| command.depth);
++        }
++    }
++
++    #[test]
++    fn small_gotos_use_linear_lookup_until_threshold() {
++        let mut table = GotoDepthIndex::default();
++        let mut commands = Vec::new();
++        for depth in 0..15 { place(&mut commands, &mut table, depth, depth as usize); }
++        assert!(table.indices.is_none());
++        place(&mut commands, &mut table, 3, 100);
++        assert_eq!(commands[3].value, 2);
++        assert!(table.indices.is_none());
++        place(&mut commands, &mut table, 15, 15);
++        assert!(table.indices.is_some());
++        for depth in 0..16 {
++            assert_eq!(table.find(&commands, depth, |command| command.depth), Some(depth as usize));
++        }
++    }
++
++    #[test]
++    fn indexed_removals_and_merges_keep_moved_indices_valid() {
++        let mut table = GotoDepthIndex::default();
++        let mut commands = Vec::new();
++        for depth in 0..20 { place(&mut commands, &mut table, depth, depth as usize); }
++        table.remove(&mut commands, 4, |command| command.depth);
++        assert_eq!(table.find(&commands, 4, |command| command.depth), None);
++        assert_eq!(table.find(&commands, 19, |command| command.depth), Some(4));
++        place(&mut commands, &mut table, 19, 200);
++        assert_eq!(commands[4].value, 2);
++        let last_depth = commands.last().unwrap().depth;
++        table.remove(&mut commands, last_depth, |command| command.depth);
++        assert_eq!(table.find(&commands, last_depth, |command| command.depth), None);
++        table.remove(&mut commands, 19, |command| command.depth);
++        place(&mut commands, &mut table, 4, 40);
++        assert!(table.find(&commands, 4, |command| command.depth).is_some());
++        let mut expected: Vec<_> = commands.iter().map(|command| command.index).collect();
++        expected.sort_unstable();
++        commands.sort_by_key(|command| command.index);
++        assert_eq!(commands.iter().map(|command| command.index).collect::<Vec<_>>(), expected);
++    }
++}
++
+ /// Stores the placement settings for display objects during a
+ /// goto command.
+ #[derive(Debug)]
 diff --git a/core/src/loader.rs b/core/src/loader.rs
 index 4abb839..762d50d 100644
 --- a/core/src/loader.rs

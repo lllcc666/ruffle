@@ -1,11 +1,60 @@
+diff --git a/core/src/context.rs b/core/src/context.rs
+index 4e114f5..329cde5 100644
+--- a/core/src/context.rs
++++ b/core/src/context.rs
+@@ -219,6 +219,9 @@ pub struct UpdateContext<'gc> {
+     /// If we are not doing frame processing, then this is `FramePhase::Enter`.
+     pub frame_phase: &'gc mut FramePhase,
+
++    /// Per-frame timings, borrowed directly from the player without interior mutability.
++    pub(crate) slow_frame: &'gc mut crate::player::frame_diagnostics::SlowFrameTracker,
++
+     /// Manager of in-progress media streams.
+     pub stream_manager: &'gc mut StreamManager<'gc>,
+
+diff --git a/core/src/display_object/stage.rs b/core/src/display_object/stage.rs
+index 3c73b54..9b84512 100644
+--- a/core/src/display_object/stage.rs
++++ b/core/src/display_object/stage.rs
+@@ -15,6 +15,8 @@ use crate::display_object::{BoundsMode, DisplayObjectBase};
+ use crate::events::{ClipEvent, ClipEventResult};
+ use crate::focus_tracker::FocusTracker;
+ use crate::frame_lifecycle::broadcast_frame_entered;
++use crate::player::frame_diagnostics::duration_ns;
++use web_time::Instant;
+ use crate::prelude::*;
+ use crate::string::{FromWStr, WStr};
+ use crate::tag_utils::SwfMovie;
+@@ -860,11 +862,19 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
+     }
+
+     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
++        let tree_timer = Instant::now();
+         for child in self.iter_render_list() {
+             child.enter_frame(context);
+         }
++        if context.slow_frame.active {
++            context.slow_frame.enter_stage_tree_ns += duration_ns(tree_timer.elapsed());
++        }
+
++        let broadcast_timer = Instant::now();
+         broadcast_frame_entered(context);
++        if context.slow_frame.active {
++            context.slow_frame.enter_broadcast_ns += duration_ns(broadcast_timer.elapsed());
++        }
+     }
+
+     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
 diff --git a/core/src/frame_diagnostics.rs b/core/src/frame_diagnostics.rs
 new file mode 100644
-index 0000000..8e90986
+index 0000000..864d538
 --- /dev/null
 +++ b/core/src/frame_diagnostics.rs
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,466 @@
 +// Fixed-size, independent windows for CPU wall-clock timings.
 +use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::Duration;
++use web_time::Instant;
 +
 +static NEXT_PLAYER_ID: AtomicUsize = AtomicUsize::new(1);
 +const FRAME_WINDOW: usize = 300;
@@ -66,6 +115,188 @@ index 0000000..8e90986
 +    }
 +}
 +
++/// One of the three slowest frame scripts in the current frame.
++#[derive(Debug)]
++pub(crate) struct SlowFrameScript {
++    pub class_name: String,
++    pub frame_id: u16,
++    pub dur_ns: u64,
++}
++
++/// Format the recorded scripts without allocating on the frame path.
++struct TopScripts<'a>(&'a [Option<SlowFrameScript>; 3]);
++
++impl std::fmt::Display for TopScripts<'_> {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("[")?;
++        for (index, script) in self.0.iter().flatten().enumerate() {
++            if index > 0 {
++                f.write_str(", ")?;
++            }
++            write!(
++                f,
++                "{}#{}:{:.2}ms",
++                script.class_name,
++                script.frame_id,
++                script.dur_ns as f64 / 1_000_000.0
++            )?;
++        }
++        f.write_str("]")
++    }
++}
++
++/// Fixed-size per-frame statistics. Strings are allocated only for qualifying scripts.
++#[derive(Default)]
++pub(crate) struct SlowFrameTracker {
++    pub frame_seq: u64,
++    pub active: bool,
++    pub avm2_enter_ns: u64,
++    pub avm2_construct_ns: u64,
++    pub avm2_scripts_ns: u64,
++    pub avm2_exit_ns: u64,
++    pub enter_orphans_ns: u64,
++    pub enter_stage_tree_ns: u64,
++    pub enter_broadcast_ns: u64,
++    pub exit_broadcast_ns: u64,
++    pub exit_loader_ns: u64,
++    pub exit_context3d_ns: u64,
++    pub exit_cleanup_ns: u64,
++    pub goto_count: u32,
++    pub noop_goto_count: u32,
++    pub goto_depth: u32,
++    pub goto_outer_ns: u64,
++    pub inner_goto_count: u32,
++    pub inner_goto_depth: u32,
++    pub inner_goto_outer_ns: u64,
++    pub frame_script_count: u32,
++    pub slowest_scripts: [Option<SlowFrameScript>; 3],
++    last_frame_warning: Option<Instant>,
++    last_timer_warning: Option<Instant>,
++    last_socket_warning: Option<Instant>,
++}
++
++pub(crate) fn duration_ns(duration: Duration) -> u64 {
++    duration.as_nanos().min(u64::MAX as u128) as u64
++}
++
++fn warning_due(elapsed_ns: u64, since_last_ns: Option<u64>) -> bool {
++    elapsed_ns >= 100_000_000
++        || (elapsed_ns >= 40_000_000
++            && since_last_ns.is_none_or(|since| since >= 250_000_000))
++}
++
++fn permit_warning(elapsed: Duration, last: &mut Option<Instant>) -> bool {
++    if duration_ns(elapsed) < 40_000_000 { return false; }
++    let now = Instant::now();
++    let since_last = last.as_ref().map(|previous| duration_ns(now.duration_since(*previous)));
++    if warning_due(duration_ns(elapsed), since_last) {
++        *last = Some(now);
++        true
++    } else {
++        false
++    }
++}
++
++impl SlowFrameTracker {
++    pub(crate) fn begin_frame(&mut self) {
++        let frame_seq = self.frame_seq.saturating_add(1);
++        let last_frame_warning = self.last_frame_warning.take();
++        let last_timer_warning = self.last_timer_warning.take();
++        let last_socket_warning = self.last_socket_warning.take();
++        *self = Self {
++            frame_seq,
++            active: true,
++            last_frame_warning,
++            last_timer_warning,
++            last_socket_warning,
++            ..Self::default()
++        };
++    }
++
++    pub(crate) fn begin_goto(&mut self, noop: bool) -> bool {
++        if !self.active { return false; }
++        self.goto_count = self.goto_count.saturating_add(1);
++        if noop { self.noop_goto_count = self.noop_goto_count.saturating_add(1); }
++        let outer = self.goto_depth == 0;
++        self.goto_depth = self.goto_depth.saturating_add(1);
++        outer
++    }
++
++    pub(crate) fn end_goto(&mut self, elapsed_ns: u64) {
++        if self.active && self.goto_depth > 0 {
++            self.goto_depth -= 1;
++            if self.goto_depth == 0 { self.goto_outer_ns = self.goto_outer_ns.saturating_add(elapsed_ns); }
++        }
++    }
++
++    pub(crate) fn begin_inner_goto(&mut self) -> bool {
++        if !self.active { return false; }
++        self.inner_goto_count = self.inner_goto_count.saturating_add(1);
++        let outer = self.inner_goto_depth == 0;
++        self.inner_goto_depth = self.inner_goto_depth.saturating_add(1);
++        outer
++    }
++
++    pub(crate) fn end_inner_goto(&mut self, elapsed_ns: u64) {
++        if self.active && self.inner_goto_depth > 0 {
++            self.inner_goto_depth -= 1;
++            if self.inner_goto_depth == 0 { self.inner_goto_outer_ns = self.inner_goto_outer_ns.saturating_add(elapsed_ns); }
++        }
++    }
++
++    pub(crate) fn begin_script(&mut self) -> Option<Instant> {
++        if !self.active { return None; }
++        self.frame_script_count = self.frame_script_count.saturating_add(1);
++        Some(Instant::now())
++    }
++
++    pub(crate) fn qualifies_script(&self, dur_ns: u64) -> bool {
++        self.active && dur_ns >= 1_000_000
++            && self.slowest_scripts[2].as_ref().is_none_or(|entry| dur_ns > entry.dur_ns)
++    }
++
++    pub(crate) fn record_script(&mut self, class_name: String, frame_id: u16, dur_ns: u64) {
++        if !self.qualifies_script(dur_ns) { return; }
++        let position = self.slowest_scripts.iter()
++            .position(|entry| entry.as_ref().is_none_or(|entry| dur_ns > entry.dur_ns))
++            .unwrap();
++        for index in (position + 1..self.slowest_scripts.len()).rev() {
++            self.slowest_scripts[index] = self.slowest_scripts[index - 1].take();
++        }
++        self.slowest_scripts[position] = Some(SlowFrameScript { class_name, frame_id, dur_ns });
++    }
++
++    pub(crate) fn finish_frame(&mut self, elapsed: Duration, player_id: usize) {
++        self.active = false;
++        if permit_warning(elapsed, &mut self.last_frame_warning) {
++            tracing::warn!(target: "ruffle", player_id, frame_seq = self.frame_seq,
++                total_ms = elapsed.as_secs_f64() * 1000.0,
++                avm2_enter_ns = self.avm2_enter_ns, avm2_construct_ns = self.avm2_construct_ns,
++                avm2_scripts_ns = self.avm2_scripts_ns, avm2_exit_ns = self.avm2_exit_ns,
++                enter_orphans_ns = self.enter_orphans_ns, enter_stage_tree_ns = self.enter_stage_tree_ns,
++                enter_broadcast_ns = self.enter_broadcast_ns, exit_broadcast_ns = self.exit_broadcast_ns,
++                exit_loader_ns = self.exit_loader_ns, exit_context3d_ns = self.exit_context3d_ns,
++                exit_cleanup_ns = self.exit_cleanup_ns, goto_count = self.goto_count,
++                noop_goto_count = self.noop_goto_count, goto_outer_ns = self.goto_outer_ns,
++                inner_goto_count = self.inner_goto_count, inner_goto_outer_ns = self.inner_goto_outer_ns,
++                frame_script_count = self.frame_script_count, top_scripts = %TopScripts(&self.slowest_scripts),
++                "Slow frame breakdown (CPU wall-clock; nested timings can overlap)");
++        }
++    }
++
++    pub(crate) fn report_timers(&mut self, elapsed: Duration, player_id: usize) {
++        if permit_warning(elapsed, &mut self.last_timer_warning) {
++            tracing::warn!(target: "ruffle", player_id, elapsed_ms = elapsed.as_secs_f64() * 1000.0, "Slow update_timers (CPU wall-clock)");
++        }
++    }
++
++    pub(crate) fn report_sockets(&mut self, elapsed: Duration, player_id: usize) {
++        if permit_warning(elapsed, &mut self.last_socket_warning) {
++            tracing::warn!(target: "ruffle", player_id, elapsed_ms = elapsed.as_secs_f64() * 1000.0, "Slow update_sockets (CPU wall-clock)");
++        }
++    }
++}
++
 +pub(crate) struct FrameDiagnostics {
 +    pub id: usize,
 +    pub frame: Window<FRAME_WINDOW>,
@@ -83,6 +314,7 @@ index 0000000..8e90986
 +    pub viewport: Window<FRAME_WINDOW>,
 +    pub submit: Window<FRAME_WINDOW>,
 +    pub preload_early_returns: u64,
++    pub slow_frame: SlowFrameTracker,
 +    deferred: bool,
 +}
 +
@@ -105,6 +337,7 @@ index 0000000..8e90986
 +            viewport: Window::default(),
 +            submit: Window::default(),
 +            preload_early_returns: 0,
++            slow_frame: SlowFrameTracker::default(),
 +            deferred: false,
 +        }
 +    }
@@ -150,6 +383,69 @@ index 0000000..8e90986
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn slow_frame_script_top_three_and_threshold() {
++        let mut tracker = SlowFrameTracker::default();
++        tracker.begin_frame();
++        assert!(!tracker.qualifies_script(999_999));
++        for (duration, id) in [(2_000_000, 2), (5_000_000, 5), (3_000_000, 3), (4_000_000, 4)] {
++            tracker.record_script(format!("class_{id}"), id, duration);
++        }
++        assert_eq!(tracker.slowest_scripts.iter().map(|entry| entry.as_ref().unwrap().frame_id).collect::<Vec<_>>(), vec![5, 4, 3]);
++        assert!(!tracker.qualifies_script(3_000_000));
++        assert!(tracker.qualifies_script(3_000_001));
++        assert_eq!(tracker.slowest_scripts[0].as_ref().unwrap().class_name, "class_5");
++        tracker.begin_frame();
++        assert!(tracker.slowest_scripts.iter().all(Option::is_none));
++    }
++
++    #[test]
++    fn top_scripts_format_includes_name_frame_and_milliseconds() {
++        let mut tracker = SlowFrameTracker::default();
++        tracker.begin_frame();
++        assert_eq!(TopScripts(&tracker.slowest_scripts).to_string(), "[]");
++
++        tracker.record_script("ClassA".into(), 12, 45_200_000);
++        tracker.record_script("ClassB".into(), 3, 1_250_000);
++        assert_eq!(
++            TopScripts(&tracker.slowest_scripts).to_string(),
++            "[ClassA#12:45.20ms, ClassB#3:1.25ms]"
++        );
++
++        tracker.record_script("ClassC".into(), 7, 50_125_000);
++        tracker.record_script("ClassD".into(), 8, 2_500_000);
++        assert_eq!(
++            TopScripts(&tracker.slowest_scripts).to_string(),
++            "[ClassC#7:50.12ms, ClassA#12:45.20ms, ClassD#8:2.50ms]"
++        );
++    }
++
++    #[test]
++    fn nested_goto_timing_counts_outer_only() {
++        let mut tracker = SlowFrameTracker::default();
++        tracker.begin_frame();
++        assert!(tracker.begin_goto(false));
++        assert!(!tracker.begin_goto(true));
++        tracker.end_goto(90);
++        assert_eq!(tracker.goto_outer_ns, 0);
++        tracker.end_goto(100);
++        assert_eq!((tracker.goto_count, tracker.noop_goto_count, tracker.goto_outer_ns), (2, 1, 100));
++        assert!(tracker.begin_inner_goto());
++        assert!(!tracker.begin_inner_goto());
++        tracker.end_inner_goto(70);
++        tracker.end_inner_goto(80);
++        assert_eq!((tracker.inner_goto_count, tracker.inner_goto_outer_ns), (2, 80));
++    }
++
++    #[test]
++    fn slow_warning_threshold_and_rate_limit() {
++        assert!(!warning_due(39_999_999, None));
++        assert!(warning_due(40_000_000, None));
++        assert!(!warning_due(40_000_000, Some(249_999_999)));
++        assert!(warning_due(40_000_000, Some(250_000_000)));
++        assert!(warning_due(100_000_000, Some(0)));
++    }
 +
 +    #[test]
 +    fn threshold_and_nearest_rank() {
@@ -222,20 +518,21 @@ index 0000000..8e90986
 +    }
 +}
 diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
-index 91bdb52..4ab7664 100644
+index 91bdb52..dffaf14 100644
 --- a/core/src/frame_lifecycle.rs
 +++ b/core/src/frame_lifecycle.rs
-@@ -16,7 +16,9 @@ use crate::context::UpdateContext;
+@@ -16,7 +16,10 @@ use crate::context::UpdateContext;
  use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
  use crate::loader::LoadManager;
  use crate::orphan_manager::OrphanManager;
++use crate::player::frame_diagnostics::duration_ns;
 +use std::time::Duration;
  use tracing::instrument;
 +use web_time::Instant;
  
  /// Which phase of the frame we're currently in.
  ///
-@@ -70,33 +72,40 @@ pub enum FramePhase {
+@@ -70,47 +73,68 @@ pub enum FramePhase {
  /// still be lurking bugs, but the current code matches Flash's
  /// output exactly for two complex test cases (see `avm2/orphan_movie*`)
  #[instrument(level = "debug", skip_all)]
@@ -250,9 +547,13 @@ index 91bdb52..4ab7664 100644
  
 +    let phase_timer = Instant::now();
      *context.frame_phase = FramePhase::Enter;
++    let orphan_timer = Instant::now();
      OrphanManager::each_orphan_obj(context, |orphan, context| {
          orphan.enter_frame(context);
      });
++    if context.slow_frame.active {
++        context.slow_frame.enter_orphans_ns += duration_ns(orphan_timer.elapsed());
++    }
      stage.enter_frame(context);
 +    let enter = phase_timer.elapsed();
  
@@ -278,8 +579,23 @@ index 91bdb52..4ab7664 100644
      *context.frame_phase = FramePhase::Exit;
      broadcast_frame_exited(context);
  
-@@ -111,6 +120,8 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
+     // The correct time to run context3DCreated events seems to be here
++    let context3d_timer = Instant::now();
+     stage.check_requested_context3ds(context);
++    if context.slow_frame.active {
++        context.slow_frame.exit_context3d_ns += duration_ns(context3d_timer.elapsed());
++    }
+
+     // We cannot easily remove dead `GcWeak` instances from the orphan list
+     // inside `each_orphan_movie`, since the callback may modify the orphan list.
+     // Instead, we do one cleanup at the end of the frame.
+     // This performs special handling of clips which became orphaned as
+     // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
++    let cleanup_timer = Instant::now();
      context.orphan_manager.cleanup_dead_orphans(context.gc());
++    if context.slow_frame.active {
++        context.slow_frame.exit_cleanup_ns += duration_ns(cleanup_timer.elapsed());
++    }
  
      *context.frame_phase = FramePhase::Idle;
 +    let exit = phase_timer.elapsed();
@@ -287,8 +603,61 @@ index 91bdb52..4ab7664 100644
  }
  
  /// Like `run_all_phases_avm2`, but specialized for the "nested frame" triggered
+@@ -126,11 +150,14 @@ pub fn run_inner_goto_frame<'gc>(
+     removed_frame_scripts: &[DisplayObject<'gc>],
+     initial_clip: MovieClip<'gc>,
+ ) {
++    let inner_timer = context.slow_frame.begin_inner_goto().then(Instant::now);
+     if initial_clip.swf_version() <= 9 && initial_clip.movie().is_action_script_3() {
+         // We skip the next `enter_frame` call, so that we will still run the framescripts
+         // queued for our target frame.
+         initial_clip.base().set_skip_next_enter_frame(true);
+-
++        context.slow_frame.end_inner_goto(
++            inner_timer.map(|timer| duration_ns(timer.elapsed())).unwrap_or(0),
++        );
+         return;
+     }
+
+@@ -168,9 +195,16 @@ pub fn run_inner_goto_frame<'gc>(
+     // Instead, we do one cleanup at the end of the frame.
+     // This performs special handling of clips which became orphaned as
+     // a result of a RemoveObject tag - see `cleanup_dead_orphans` for details.
++    let cleanup_timer = Instant::now();
+     context.orphan_manager.cleanup_dead_orphans(context.gc());
++    if context.slow_frame.active {
++        context.slow_frame.exit_cleanup_ns += duration_ns(cleanup_timer.elapsed());
++    }
+
+     *context.frame_phase = old_phase;
++    context.slow_frame.end_inner_goto(
++        inner_timer.map(|timer| duration_ns(timer.elapsed())).unwrap_or(0),
++    );
+ }
+
+ /// Broadcast a `enterFrame` event to all `DisplayObject`s.
+@@ -189,11 +223,19 @@ pub fn broadcast_frame_constructed<'gc>(context: &mut UpdateContext<'gc>) {
+
+ /// Broadcast a `exitFrame` event to all `DisplayObject`s.
+ pub fn broadcast_frame_exited<'gc>(context: &mut UpdateContext<'gc>) {
++    let broadcast_timer = Instant::now();
+     let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
+     let dobject_constr = context.avm2.classes().display_object;
+     Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
++    if context.slow_frame.active {
++        context.slow_frame.exit_broadcast_ns += duration_ns(broadcast_timer.elapsed());
++    }
+
++    let loader_timer = Instant::now();
+     LoadManager::run_exit_frame(context);
++    if context.slow_frame.active {
++        context.slow_frame.exit_loader_ns += duration_ns(loader_timer.elapsed());
++    }
+ }
+
+ /// Empty the `context.frame_script_cleanup_queue` by running frame scripts for
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 5566a44..0e5b928 100644
+index 5566a44..5ffa9f0 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -82,6 +82,10 @@ use std::time::Duration;
@@ -296,7 +665,7 @@ index 5566a44..0e5b928 100644
  use web_time::Instant;
  
 +#[path = "frame_diagnostics.rs"]
-+mod frame_diagnostics;
++pub(crate) mod frame_diagnostics;
 +use frame_diagnostics::FrameDiagnostics;
 +
  #[cfg(feature = "default_font")]
@@ -354,7 +723,88 @@ index 5566a44..0e5b928 100644
  
              self.frame_accumulator -= frame_duration;
              frame += 1;
-@@ -1950,7 +1979,9 @@ impl Player {
+@@ -1517,6 +1546,9 @@ impl Player {
+             };
+             let mut events: smallvec::SmallVec<[(InteractiveObject<'_>, ClipEvent); 2]> =
+                 Default::default();
++            let mut suppress_avm2: smallvec::SmallVec<[usize; 2]> = Default::default();
++            let mut queued_rollover: Option<InteractiveObject<'_>> = None;
++            let avm2_stage = context.stage.movie().is_action_script_3();
+
+             if is_mouse_moved {
+                 events.push((
+@@ -1612,6 +1644,12 @@ impl Player {
+                             cur_over_object,
+                         ) {
+                             // Dragged from inside the clicked object to the outside.
++                            if should_suppress_drag_avm2(
++                                avm2_stage,
++                                down_object.as_displayobject().movie().is_action_script_3(),
++                            ) {
++                                suppress_avm2.push(events.len());
++                            }
+                             events.push((
+                                 down_object,
+                                 ClipEvent::DragOut {
+@@ -1623,6 +1661,12 @@ impl Player {
+                             new_over_object,
+                         ) {
+                             // Dragged from outside the clicked object to the inside.
++                            if should_suppress_drag_avm2(
++                                avm2_stage,
++                                down_object.as_displayobject().movie().is_action_script_3(),
++                            ) {
++                                suppress_avm2.push(events.len());
++                            }
+                             events.push((
+                                 down_object,
+                                 ClipEvent::DragOver {
+@@ -1705,6 +1749,7 @@ impl Player {
+                     }
+                     // Rolled over the new object.
+                     if let Some(new_over_object) = new_over_object {
++                        queued_rollover = Some(new_over_object);
+                         events.push((
+                             new_over_object,
+                             ClipEvent::RollOver {
+@@ -1811,6 +1856,16 @@ impl Player {
+                             // The new object is rolled over immediately.
+                             if let Some(over_object) = context.mouse_data.hovered {
+                                 new_cursor = over_object.mouse_cursor(context);
++                                if should_suppress_release_outside_rollover_avm2(
++                                    over_object.as_displayobject().movie().is_action_script_3(),
++                                    avm2_stage,
++                                    InteractiveObject::option_ptr_eq(
++                                        queued_rollover,
++                                        Some(over_object),
++                                    ),
++                                ) {
++                                    suppress_avm2.push(events.len());
++                                }
+                                 events.push((
+                                     over_object,
+                                     ClipEvent::RollOver {
+@@ -1831,7 +1886,7 @@ impl Player {
+                 false
+             } else {
+                 let mut refresh = false;
+-                for (object, event) in events {
++                for (index, (object, event)) in events.into_iter().enumerate() {
+                     let display_object = object.as_displayobject();
+                     if !display_object.avm1_removed() {
+                         if object.handle_clip_event(context, event) == ClipEventResult::Handled {
+@@ -1840,7 +1895,9 @@ impl Player {
+                         if matches!(event, ClipEvent::Press { .. }) {
+                             Self::update_focus_on_mouse_press(context, display_object);
+                         }
+-                        if object.event_dispatch_to_avm2(context, event) == ClipEventResult::Handled
++                        if !suppress_avm2.contains(&index)
++                            && object.event_dispatch_to_avm2(context, event)
++                                == ClipEventResult::Handled
+                         {
+                             *player_event_handled = true;
+                         }
+@@ -1950,7 +2007,9 @@ impl Player {
      /// simulate a particular load condition or stress chunked loading may use
      /// this in lieu of an unlimited execution limit.
      pub fn preload(&mut self, limit: &mut ExecutionLimit) -> bool {
@@ -365,7 +815,7 @@ index 5566a44..0e5b928 100644
              let mut did_finish = true;
  
              if let Some(root) = context
-@@ -1988,11 +2019,16 @@ impl Player {
+@@ -1988,11 +2047,17 @@ impl Player {
              Self::run_actions(context);
  
              did_finish
@@ -379,17 +829,21 @@ index 5566a44..0e5b928 100644
      #[instrument(level = "debug", skip_all)]
      pub fn run_frame(&mut self) {
 +        let diagnostics_deferred = self.frame_diagnostics.begin();
++        self.frame_diagnostics.slow_frame.begin_frame();
 +        let timer = Instant::now();
          let frame_time = self.frame_time(750_000_000.0);
          let frame_time = Duration::from_nanos(frame_time as u64);
          let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
-@@ -2009,12 +2045,22 @@ impl Player {
+@@ -2009,12 +2074,25 @@ impl Player {
          let preload_finished = self.preload(&mut execution_limit);
  
          if !preload_finished && !may_execute_while_streaming {
 +            self.frame_diagnostics.preload_early_returns =
 +                self.frame_diagnostics.preload_early_returns.saturating_add(1);
-+            self.frame_diagnostics.frame.record(timer.elapsed().as_secs_f64() * 1000.0);
++            let elapsed = timer.elapsed();
++            self.frame_diagnostics.frame.record(elapsed.as_secs_f64() * 1000.0);
++            let player_id = self.frame_diagnostics.id;
++            self.frame_diagnostics.slow_frame.finish_frame(elapsed, player_id);
 +            self.finish_frame_diagnostics(diagnostics_deferred);
              return;
          }
@@ -407,7 +861,7 @@ index 5566a44..0e5b928 100644
              Avm1::run_frame(context);
              AudioManager::update_sounds(context);
              LocalConnections::update_connections(context);
-@@ -2025,12 +2071,25 @@ impl Player {
+@@ -2025,12 +2103,32 @@ impl Player {
                  (cb.callback)(context, cb.data);
              }
          });
@@ -419,10 +873,17 @@ index 5566a44..0e5b928 100644
 +            self.frame_diagnostics.avm2_construct.record(construct.as_secs_f64() * 1000.0);
 +            self.frame_diagnostics.avm2_scripts.record(scripts.as_secs_f64() * 1000.0);
 +            self.frame_diagnostics.avm2_exit.record(exit.as_secs_f64() * 1000.0);
++            self.frame_diagnostics.slow_frame.avm2_enter_ns = frame_diagnostics::duration_ns(enter);
++            self.frame_diagnostics.slow_frame.avm2_construct_ns = frame_diagnostics::duration_ns(construct);
++            self.frame_diagnostics.slow_frame.avm2_scripts_ns = frame_diagnostics::duration_ns(scripts);
++            self.frame_diagnostics.slow_frame.avm2_exit_ns = frame_diagnostics::duration_ns(exit);
 +        }
  
          self.needs_render = true;
-+        self.frame_diagnostics.frame.record(timer.elapsed().as_secs_f64() * 1000.0);
++        let elapsed = timer.elapsed();
++        self.frame_diagnostics.frame.record(elapsed.as_secs_f64() * 1000.0);
++        let player_id = self.frame_diagnostics.id;
++        self.frame_diagnostics.slow_frame.finish_frame(elapsed, player_id);
 +        self.finish_frame_diagnostics(diagnostics_deferred);
      }
  
@@ -433,7 +894,7 @@ index 5566a44..0e5b928 100644
          let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
  
          if invalidated {
-@@ -2041,6 +2100,7 @@ impl Player {
+@@ -2041,6 +2139,7 @@ impl Player {
          }
  
          let mut background_color = Color::WHITE;
@@ -441,7 +902,7 @@ index 5566a44..0e5b928 100644
  
          let (cache_draws, commands) = self.enter_arena_mut(|gc_context, gc_root, this| {
              let stage = gc_root.stage;
-@@ -2059,7 +2119,9 @@ impl Player {
+@@ -2059,7 +2158,9 @@ impl Player {
                  stage,
              };
  
@@ -451,7 +912,7 @@ index 5566a44..0e5b928 100644
  
              #[cfg(feature = "egui")]
              {
-@@ -2082,10 +2144,15 @@ impl Player {
+@@ -2082,10 +2183,15 @@ impl Player {
              (cache_draws, commands)
          });
  
@@ -467,7 +928,15 @@ index 5566a44..0e5b928 100644
      }
  
      /// The current frame of the main timeline, if available.
-@@ -2370,23 +2437,35 @@ impl Player {
+@@ -2309,6 +2415,7 @@ impl Player {
+                 forced_frame_rate: this.forced_frame_rate,
+                 actions_since_timeout_check: &mut this.actions_since_timeout_check,
+                 frame_phase: &mut this.frame_phase,
++                slow_frame: &mut this.frame_diagnostics.slow_frame,
+                 stub_tracker: &mut this.stub_tracker,
+                 stream_manager,
+                 sockets,
+@@ -2370,23 +2477,35 @@ impl Player {
      where
          F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
      {
@@ -503,7 +972,30 @@ index 5566a44..0e5b928 100644
          rval
      }
  
-@@ -3051,6 +3130,7 @@ impl PlayerBuilder {
+@@ -2422,15 +2541,21 @@ impl Player {
+     /// Update all AVM-based timers (such as created via setInterval).
+     /// Returns the approximate amount of time until the next timer tick.
+     pub fn update_timers(&mut self, dt: FloatDuration) {
++        let timer = Instant::now();
+         self.time_til_next_timer =
+             self.mutate_with_update_context(|context| Timers::update_timers(context, dt));
++        let player_id = self.frame_diagnostics.id;
++        self.frame_diagnostics.slow_frame.report_timers(timer.elapsed(), player_id);
+     }
+
+     /// Update connected Sockets.
+     pub fn update_sockets(&mut self) {
++        let timer = Instant::now();
+         self.mutate_with_update_context(|context| {
+             Sockets::update_sockets(context);
+-        })
++        });
++        let player_id = self.frame_diagnostics.id;
++        self.frame_diagnostics.slow_frame.report_sockets(timer.elapsed(), player_id);
+     }
+
+     /// Apply worker state changes and dispatch their `workerState` events.
+@@ -3051,6 +3176,7 @@ impl PlayerBuilder {
                  frame_phase: Default::default(),
                  frame_accumulator: FloatDuration::ZERO,
                  recent_run_frame_timings: VecDeque::with_capacity(10),
@@ -511,3 +1003,49 @@ index 5566a44..0e5b928 100644
                  start_time: Instant::now(),
                  time_offset: 0,
                  time_til_next_timer: None,
+@@ -3218,6 +3344,45 @@ pub struct DragObject<'gc> {
+     pub constraint: Rectangle<Twips>,
+ }
+
++fn should_suppress_drag_avm2(avm2_stage: bool, avm2_target: bool) -> bool {
++    avm2_stage && avm2_target
++}
++
++fn should_suppress_release_outside_rollover_avm2(
++    avm2_target: bool,
++    avm2_stage: bool,
++    rollover_already_queued: bool,
++) -> bool {
++    avm2_target && (avm2_stage || rollover_already_queued)
++}
++
++#[cfg(test)]
++mod mouse_state_tests {
++    use super::{should_suppress_drag_avm2, should_suppress_release_outside_rollover_avm2};
++
++    #[test]
++    fn avm2_drag_out_and_back_suppress_only_the_paired_dispatch() {
++        // A -> B and B -> A both pair the pressed object's drag event with a roll event.
++        assert!(should_suppress_drag_avm2(true, true));
++        assert!(!should_suppress_drag_avm2(false, true));
++        assert!(!should_suppress_drag_avm2(true, false));
++        assert!(!should_suppress_drag_avm2(false, false));
++    }
++
++    #[test]
++    fn release_over_avm2_target_suppresses_previously_emitted_rollover() {
++        // B was already hovered before release, or MouseUp itself moved from A to B.
++        assert!(should_suppress_release_outside_rollover_avm2(true, true, false));
++        assert!(should_suppress_release_outside_rollover_avm2(true, true, true));
++        // Mixed content: retain the event unless this MouseUp already queued a rollover.
++        assert!(!should_suppress_release_outside_rollover_avm2(true, false, false));
++        assert!(should_suppress_release_outside_rollover_avm2(true, false, true));
++        // AVM1 targets keep their original event path regardless of stage mode.
++        assert!(!should_suppress_release_outside_rollover_avm2(false, true, true));
++        assert!(!should_suppress_release_outside_rollover_avm2(false, false, false));
++    }
++}
++
+ fn run_mouse_pick<'gc>(
+     context: &mut UpdateContext<'gc>,
+     require_button_mode: bool,
