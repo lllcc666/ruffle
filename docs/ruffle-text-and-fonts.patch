@@ -1,0 +1,478 @@
+diff --git a/core/src/display_object/edit_text.rs b/core/src/display_object/edit_text.rs
+index 2d279f2..70e21ba 100644
+--- a/core/src/display_object/edit_text.rs
++++ b/core/src/display_object/edit_text.rs
+@@ -1289,6 +1289,8 @@ impl<'gc> EditText<'gc> {
+             let descent = metrics.descent(params.height());
+             let caret_height = ascent + descent;
+             let mut caret_x = Twips::ZERO;
++            #[cfg(target_os = "windows")]
++            let allow_simsun_strike = self.is_device_font() && !self.is_fte();
+             font.evaluate(
+                 text,
+                 params,
+@@ -1306,7 +1308,13 @@ impl<'gc> EditText<'gc> {
+                         } else {
+                             context.transform_stack.push(transform);
+                         }
+-                        glyph.render(context);
++                        #[cfg(target_os = "windows")]
++                        let used_strike = allow_simsun_strike && glyph.render_simsun_strike(context);
++                        #[cfg(not(target_os = "windows"))]
++                        let used_strike = false;
++                        if !used_strike {
++                            glyph.render(context);
++                        }
+                         context.transform_stack.pop();
+                     }
+ 
+diff --git a/core/src/font.rs b/core/src/font.rs
+index d497109..82368db 100644
+--- a/core/src/font.rs
++++ b/core/src/font.rs
+@@ -5,6 +5,8 @@ mod font_like;
+ mod font_renderer;
+ mod font_set;
+ mod glyph;
++#[cfg(target_os = "windows")]
++mod simsun_strike;
+ mod text_render_settings;
+ 
+ pub use atlas::{FontAtlas, FontAtlasGlyph, FontAtlases};
+@@ -329,6 +331,14 @@ impl<'gc> Font<'gc> {
+         font_type: FontType,
+     ) -> Result<Font<'gc>, ttf_parser::FaceParsingError> {
+         let face = FontFace::new(data, font_index)?;
++        #[cfg(target_os = "windows")]
++        let face = if font_type == FontType::Device
++            && matches!(descriptor.lowercase_name(), "宋体" | "simsun")
++        {
++            face.with_simsun_strikes()
++        } else {
++            face
++        };
+         let metrics = face.metrics();
+ 
+         Ok(Font(Gc::new(
+diff --git a/core/src/font/font_face.rs b/core/src/font/font_face.rs
+index 831cb23..f0b620d 100644
+--- a/core/src/font/font_face.rs
++++ b/core/src/font/font_face.rs
+@@ -1,9 +1,13 @@
++#[cfg(target_os = "windows")]
++use super::simsun_strike::SimSunStrikes;
+ use crate::drawing::Drawing;
+ use crate::font::{FontMetrics, Glyph};
+ use crate::prelude::*;
+ use ruffle_render::shape_utils::{DrawCommand, FillRule};
+ 
+ use std::cell::OnceCell;
++#[cfg(target_os = "windows")]
++use std::rc::Rc;
+ use std::sync::Arc;
+ use swf::FillStyle;
+ 
+@@ -89,6 +93,8 @@ impl std::fmt::Debug for FontFileData {
+ pub struct FontFace {
+     data: FontFileData,
+     glyphs: Vec<OnceCell<Option<Glyph>>>,
++    #[cfg(target_os = "windows")]
++    simsun_strikes: Option<Rc<SimSunStrikes>>,
+     font_index: u32,
+ 
+     ascender: i32,
+@@ -127,6 +133,8 @@ impl FontFace {
+             data,
+             font_index,
+             glyphs,
++            #[cfg(target_os = "windows")]
++            simsun_strikes: None,
+             ascender,
+             descender,
+             leading,
+@@ -135,6 +143,13 @@ impl FontFace {
+         })
+     }
+ 
++    #[cfg(target_os = "windows")]
++    pub(super) fn with_simsun_strikes(mut self) -> Self {
++        let data = FontFileData::new_shared(Arc::clone(&self.data.0));
++        self.simsun_strikes = SimSunStrikes::new(data, self.font_index, self.scale).map(Rc::new);
++        self
++    }
++
+     pub fn font_index(&self) -> u32 {
+         self.font_index
+     }
+@@ -172,7 +187,10 @@ impl FontFace {
+                             || drawing.self_bounds(true).width(),
+                             |a| Twips::new(a as i32),
+                         );
+-                        Some(Glyph::from_drawing(character, advance, drawing))
++                        let glyph = Glyph::from_drawing(character, advance, drawing);
++                        #[cfg(target_os = "windows")]
++                        let glyph = glyph.with_simsun_strikes(self.simsun_strikes.as_ref(), glyph_id.0);
++                        Some(glyph)
+                     } else {
+                         let advance = Twips::new(face.glyph_hor_advance(glyph_id)? as i32);
+                         // If we have advance, then this is either an image, SVG or simply missing (ie whitespace)
+diff --git a/core/src/font/glyph.rs b/core/src/font/glyph.rs
+index 26d9d14..6d21dc4 100644
+--- a/core/src/font/glyph.rs
++++ b/core/src/font/glyph.rs
+@@ -1,3 +1,5 @@
++#[cfg(target_os = "windows")]
++use super::simsun_strike::SimSunStrikes;
+ use crate::context::RenderContext;
+ use crate::drawing::Drawing;
+ use crate::font::FontAtlasGlyph;
+@@ -6,6 +8,8 @@ use ruffle_render::backend::null::NullBitmapSource;
+ use ruffle_render::backend::{RenderBackend, ShapeHandle};
+ use ruffle_render::transform::Transform;
+ use std::cell::{Ref, RefCell};
++#[cfg(target_os = "windows")]
++use std::rc::Rc;
+ 
+ #[derive(Debug, Clone)]
+ enum SwfGlyphOrShape {
+@@ -103,6 +107,8 @@ impl GlyphShape {
+ #[derive(Debug, Clone)]
+ pub struct Glyph {
+     shape: GlyphShape,
++    #[cfg(target_os = "windows")]
++    simsun_strike: Option<(Rc<SimSunStrikes>, u16)>,
+     advance: Twips,
+ 
+     // The character this glyph represents.
+@@ -114,6 +120,8 @@ impl Glyph {
+     pub fn empty(character: char) -> Self {
+         Self {
+             shape: GlyphShape::None,
++            #[cfg(target_os = "windows")]
++            simsun_strike: None,
+             advance: Twips::ZERO,
+             character,
+         }
+@@ -122,6 +130,8 @@ impl Glyph {
+     pub fn whitespace(character: char, advance: Twips) -> Self {
+         Self {
+             shape: GlyphShape::None,
++            #[cfg(target_os = "windows")]
++            simsun_strike: None,
+             advance,
+             character,
+         }
+@@ -130,6 +140,8 @@ impl Glyph {
+     pub fn from_drawing(character: char, advance: Twips, drawing: Drawing) -> Self {
+         Self {
+             shape: GlyphShape::Drawing(Box::new(drawing)),
++            #[cfg(target_os = "windows")]
++            simsun_strike: None,
+             advance,
+             character,
+         }
+@@ -139,6 +151,8 @@ impl Glyph {
+         Self {
+             advance: Twips::new(swf_glyph.advance.into()),
+             shape: GlyphShape::Swf(Box::new(RefCell::new(SwfGlyphOrShape::Glyph(swf_glyph)))),
++            #[cfg(target_os = "windows")]
++            simsun_strike: None,
+             character,
+         }
+     }
+@@ -146,11 +160,30 @@ impl Glyph {
+     pub fn from_atlas(character: char, atlas_glyph: FontAtlasGlyph, advance: Twips) -> Self {
+         Self {
+             shape: GlyphShape::AtlasGlyph(atlas_glyph),
++            #[cfg(target_os = "windows")]
++            simsun_strike: None,
+             advance,
+             character,
+         }
+     }
+ 
++    #[cfg(target_os = "windows")]
++    pub(super) fn with_simsun_strikes(
++        mut self,
++        strikes: Option<&Rc<SimSunStrikes>>,
++        glyph_id: u16,
++    ) -> Self {
++        self.simsun_strike = strikes.map(|strikes| (Rc::clone(strikes), glyph_id));
++        self
++    }
++
++    #[cfg(target_os = "windows")]
++    pub(crate) fn render_simsun_strike(&self, context: &mut RenderContext<'_, '_>) -> bool {
++        self.simsun_strike
++            .as_ref()
++            .is_some_and(|(strikes, id)| strikes.render(*id, context))
++    }
++
+     pub fn glyph_render_data(&self, renderer: &mut dyn RenderBackend) -> Option<GlyphRenderData> {
+         self.shape.register(renderer)
+     }
+diff --git a/core/src/font/simsun_strike.rs b/core/src/font/simsun_strike.rs
+new file mode 100644
+index 0000000..d3669fb
+--- /dev/null
++++ b/core/src/font/simsun_strike.rs
+@@ -0,0 +1,178 @@
++//! Render-only use of exact Windows SimSun monochrome EBDT strikes.
++use super::FontFileData;
++use crate::context::RenderContext;
++use crate::drawing::Drawing;
++use ruffle_render::backend::{RenderBackend, ShapeHandle};
++use ruffle_render::commands::CommandHandler;
++use ruffle_render::matrix::Matrix;
++use ruffle_render::shape_utils::{DrawCommand, FillRule};
++use std::cell::RefCell;
++use std::collections::{HashMap, VecDeque};
++use swf::{Color, FillStyle, Point, Twips};
++use ttf_parser::{Face, GlyphId, RasterImageFormat, Tag};
++
++const MIN_PPEM: u16 = 12;
++const MAX_PPEM: u16 = 17;
++const SIZE_COUNT: usize = (MAX_PPEM - MIN_PPEM + 1) as usize;
++const CACHE_LIMIT: usize = 1024;
++
++type Key = (u16, u16); // glyph ID, ppem
++
++#[derive(Default, Debug)]
++struct Cache {
++    shapes: HashMap<Key, Option<ShapeHandle>>,
++    order: VecDeque<Key>,
++}
++
++#[derive(Debug)]
++pub(super) struct SimSunStrikes {
++    data: FontFileData,
++    font_index: u32,
++    units_per_em: f32,
++    sizes: [bool; SIZE_COUNT],
++    cache: RefCell<Cache>,
++}
++
++fn size_index(ppem: u16) -> Option<usize> {
++    (MIN_PPEM..=MAX_PPEM)
++        .contains(&ppem)
++        .then(|| usize::from(ppem - MIN_PPEM))
++}
++
++impl SimSunStrikes {
++    pub(super) fn new(data: FontFileData, font_index: u32, units_per_em: f32) -> Option<Self> {
++        let face = Face::parse(&data, font_index).ok()?;
++        face.tables().glyf.as_ref()?;
++        face.tables().ebdt.as_ref()?;
++        let eblc = face.raw_face().table(Tag::from_bytes(b"EBLC"))?;
++        if eblc.get(..4)? != &[0, 2, 0, 0] {
++            return None;
++        }
++        let count = u32::from_be_bytes(eblc.get(4..8)?.try_into().ok()?) as usize;
++        let rows = eblc.get(8..)?.chunks_exact(48);
++        if count > rows.len() {
++            return None;
++        }
++        // ttf-parser's strike search skips ppemY and the direction flags.
++        // Use only unique square horizontal monochrome sizes.
++        let mut sizes = [None; SIZE_COUNT];
++        for row in rows.take(count) {
++            if let Some(i) = size_index(row[44].into()) {
++                sizes[i] = Some(sizes[i].is_none() && row[44] == row[45] && row[46] == 1 && row[47] == 1);
++            }
++        }
++        let sizes = sizes.map(|size| size.unwrap_or(false));
++        if !sizes.iter().any(|&size| size) {
++            return None;
++        }
++        Some(Self { data, font_index, units_per_em, sizes, cache: RefCell::default() })
++    }
++
++    pub(super) fn render(&self, glyph: u16, context: &mut RenderContext<'_, '_>) -> bool {
++        let mut transform = context.transform_stack.transform();
++        let m = transform.matrix;
++        if context.is_offscreen
++            || transform.perspective_projection.is_some()
++            || transform.tz != 0.0
++            || m.b != 0.0
++            || m.c != 0.0
++        {
++            return false;
++        }
++        let factor = self.units_per_em / Twips::TWIPS_PER_PIXEL as f32;
++        let x = m.a * factor;
++        let y = m.d * factor;
++        let exact = y.round();
++        // Accept rounding noise, not resampling at fractional px sizes.
++        if !((x - exact).abs() <= 0.0001 && (y - exact).abs() <= 0.0001) {
++            return false;
++        }
++        let ppem = exact as u16;
++        if !size_index(ppem).is_some_and(|i| self.sizes[i]) {
++            return false;
++        }
++        let Some(shape) = self.shape(glyph, ppem, context.renderer) else {
++            return false;
++        };
++        // Geometry is already in screen twips. Snap only the drawn origin.
++        transform.matrix = Matrix::translate(
++            m.tx.round_to_pixel_ties_even(),
++            m.ty.round_to_pixel_ties_even(),
++        );
++        context.commands.render_shape(shape, transform);
++        true
++    }
++
++    fn shape(&self, glyph: u16, ppem: u16, renderer: &mut dyn RenderBackend) -> Option<ShapeHandle> {
++        let key = (glyph, ppem);
++        if let Some(shape) = self.cache.borrow().shapes.get(&key) {
++            return shape.clone();
++        }
++        // A missing strike is stable; failure to register a shape is not.
++        let shape = match self.draw(glyph, ppem) {
++            Some(drawing) => Some(drawing.register_or_replace(renderer)?),
++            None => None,
++        };
++        let mut cache = self.cache.borrow_mut();
++        if cache.shapes.len() == CACHE_LIMIT && let Some(key) = cache.order.pop_front() {
++            cache.shapes.remove(&key);
++        }
++        cache.order.push_back(key);
++        cache.shapes.insert(key, shape.clone());
++        shape
++    }
++
++    fn draw(&self, glyph: u16, ppem: u16) -> Option<Drawing> {
++        let face = Face::parse(&self.data, self.font_index).ok()?;
++        let image = face.tables().ebdt?.get(GlyphId(glyph), ppem)?;
++        if image.pixels_per_em != ppem
++            || !(1..=32).contains(&image.width)
++            || !(1..=32).contains(&image.height)
++        {
++            return None;
++        }
++        let width = usize::from(image.width);
++        let height = usize::from(image.height);
++        let stride = match image.format {
++            RasterImageFormat::BitmapMono => width.div_ceil(8) * 8,
++            RasterImageFormat::BitmapMonoPacked => width,
++            _ => return None,
++        };
++        if image.data.len() < (stride * height).div_ceil(8) {
++            return None;
++        }
++        let pixel = |x: usize, y: usize| {
++            let bit = y * stride + x;
++            image.data[bit / 8] & (0x80_u8 >> (bit % 8)) != 0
++        };
++        let left = i32::from(image.x);
++        // ttf-parser reports the lower bearing, in y-up pixels.
++        let top = -(i32::from(image.y) + i32::from(image.height));
++        let point = |x, y| Point::new(Twips::from_pixels_i32(x), Twips::from_pixels_i32(y));
++        let mut drawing = Drawing::new();
++        drawing.new_fill(Some(FillStyle::Color(Color::WHITE)), Some(FillRule::NonZero));
++        let mut has_ink = false;
++        for row in 0..height {
++            let mut x = 0;
++            while x < width {
++                if !pixel(x, row) {
++                    x += 1;
++                    continue;
++                }
++                let start = x;
++                while x < width && pixel(x, row) {
++                    x += 1;
++                }
++                let x0 = left + start as i32;
++                let x1 = left + x as i32;
++                let y = top + row as i32;
++                drawing.draw_command(DrawCommand::MoveTo(point(x0, y)));
++                for (x, y) in [(x1, y), (x1, y + 1), (x0, y + 1), (x0, y)] {
++                    drawing.draw_command(DrawCommand::LineTo(point(x, y)));
++                }
++                has_ink = true;
++            }
++        }
++        has_ink.then_some(drawing)
++    }
++}
+diff --git a/core/src/html/layout.rs b/core/src/html/layout.rs
+index 367e4ad..418992e 100644
+--- a/core/src/html/layout.rs
++++ b/core/src/html/layout.rs
+@@ -508,7 +508,54 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
+         }
+     }
+ 
++    /// Records what font a span actually asked for, then defers to the real resolver.
++    /// The resolver has four different success paths and only one of them used to be
++    /// logged, so the wrapper reports the request itself.
+     fn resolve_font(&mut self, span: &TextSpan) -> FontSet<'gc> {
++        let bold = span.style.bold;
++        let italic = span.style.italic;
++        let font_set = self.resolve_font_inner(span);
++        static FONT_PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++        if self.font_type == FontType::Device
++            && FONT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60
++        {
++            let requested = span.font.face.to_utf8_lossy().into_owned();
++            tracing::warn!(
++                "Font resolution: requested {requested:?} (bold={bold}, italic={italic})"
++            );
++        }
++        font_set
++    }
++
++    /// Appends Windows CJK faces behind a resolved device font.
++    ///
++    /// A bare ActionScript `new TextField()` resolves to the hard-coded face
++    /// "Times New Roman", which has no Han glyphs. Ruffle then draws nothing for those
++    /// characters - zero advance, zero ink, and not a single log line - while Flash falls
++    /// back to a system face that has them. Appending the fallbacks here reproduces the
++    /// Flash behaviour: Latin text still hits the requested face first, and Han characters
++    /// that it cannot render come from the next one.
++    fn with_cjk_fallback(
++        &mut self,
++        mut fonts: Vec<Font<'gc>>,
++        span: &TextSpan,
++    ) -> Vec<Font<'gc>> {
++        if cfg!(target_os = "windows")
++            && self.font_type == FontType::Device
++            && !fonts.is_empty()
++        {
++            for fallback in ["Microsoft YaHei", "SimHei"] {
++                fonts.extend(self.context.get_or_sort_device_fonts(
++                    fallback,
++                    span.style.bold,
++                    span.style.italic,
++                ));
++            }
++        }
++        fonts
++    }
++
++    fn resolve_font_inner(&mut self, span: &TextSpan) -> FontSet<'gc> {
+         fn new_empty_font<'gc>(
+             context: &mut dyn LayoutContext<'gc>,
+             span: &TextSpan,
+@@ -591,6 +638,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
+                 span.style.bold,
+                 span.style.italic,
+             );
++            let fonts = self.with_cjk_fallback(fonts, span);
+             if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
+                 return font_sort;
+             }
+@@ -624,9 +672,12 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
+             }
+         };
+ 
+-        let fonts = self
++        let mut fonts = self
+             .context
+             .default_font(default_font, span.style.bold, span.style.italic);
++        // Every device-font path appends the CJK fallbacks now, so the old
++        // HarmonyOS-only special case is subsumed.
++        let fonts = self.with_cjk_fallback(fonts, span);
+         if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
+             font_sort
+         } else {

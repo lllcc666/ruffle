@@ -10,12 +10,10 @@ The installation is additive under this script's project. Do not use a project
 or artifact location that an untrusted process can modify concurrently.
 .EXAMPLE
 ./tools/install-actions-build.ps1 -Kind Native -Commit <40-hex-recipe-sha> -ArtifactPath 'D:\Downloads\native.zip'
-.EXAMPLE
-./tools/install-actions-build.ps1 -Kind WebView2 -Commit <40-hex-recipe-sha> -ArtifactPath 'D:\Downloads\webview2-artifact'
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
-    [ValidateSet('Native', 'WebView2')][string]$Kind,
+    [ValidateSet('Native')][string]$Kind = 'Native',
     [ValidatePattern('\A[0-9a-fA-F]{40}\z')][string]$Commit,
     [ValidateNotNullOrEmpty()][string]$ArtifactPath
 )
@@ -24,11 +22,10 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
 
-# Baseline: the pinned molehero Windows x64 Actions recipes. Acceptance: a matched
+# Baseline: the pinned molehero Windows x64 Actions recipe. Acceptance: a matched
 # artifact is published as one directory; invalid or differing bytes are not installed.
-if (-not $PSBoundParameters.ContainsKey('Kind') -or -not $PSBoundParameters.ContainsKey('Commit') -or
-    -not $PSBoundParameters.ContainsKey('ArtifactPath')) {
-    throw 'Specify -Kind Native or WebView2, -Commit with the full recipe SHA, and -ArtifactPath with a local ZIP or directory.'
+if (-not $PSBoundParameters.ContainsKey('Commit') -or -not $PSBoundParameters.ContainsKey('ArtifactPath')) {
+    throw 'Specify -Commit with the full recipe SHA and -ArtifactPath with a local ZIP or directory.'
 }
 if (-not $IsWindows -or $PWD.Provider.Name -ne 'FileSystem') {
     throw 'Use PowerShell 7 on Windows from a file-system location to install these artifacts.'
@@ -36,16 +33,13 @@ if (-not $IsWindows -or $PWD.Provider.Name -ne 'FileSystem') {
 
 if ($Commit -cnotmatch '\A[0-9a-fA-F]{40}\z') { throw 'Commit must be a full 40-digit hexadecimal recipe SHA.' }
 $commit = $Commit.ToLowerInvariant()
-$isNative = [string]::Equals($Kind, 'Native', [StringComparison]::OrdinalIgnoreCase)
-if ($isNative) {
-    $kindName = 'native'
-    $exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'
-    $manifestName = 'native-build-provenance.txt'
-} elseif ([string]::Equals($Kind, 'WebView2', [StringComparison]::OrdinalIgnoreCase)) {
-    $kindName = 'webview2'
-    $exeName = 'MoleHero-WebView2.exe'
-    $manifestName = 'webview2-build-provenance.txt'
-} else { throw 'Kind must be Native or WebView2.' }
+if (-not [string]::Equals($Kind, 'Native', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Kind must be Native.'
+}
+$isNative = $true
+$kindName = 'native'
+$exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'
+$manifestName = 'native-build-provenance.txt'
 $maxExeBytes = 256MB
 $maxManifestBytes = 64KB
 $maxZipBytes = $maxExeBytes + $maxManifestBytes + 1MB

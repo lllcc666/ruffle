@@ -1,0 +1,18 @@
+[package]
+name = "molehero-hardlight-validator"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "hardlight-wgsl-validate"
+path = "hardlight-wgsl-validate.rs"
+
+[[bin]]
+name = "hardlight-pixel-test"
+path = "hardlight-pixel-test.rs"
+
+[dependencies]
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+wgpu = "30.0.2"
+futures = "0.3.32"
+bytemuck = "1.25.0"

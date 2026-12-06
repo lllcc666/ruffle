@@ -210,6 +210,9 @@ std::vector<wchar_t> ChildEnvironment(HWND parent, const fs::path& panicLog) {
     entries.push_back(L"MOLEHERO_PANIC_LOG=" + panicLog.wstring());
     // The game's SWF can trace login packet bytes. Keep host/runtime diagnostics,
     // but do not record ActionScript trace output by default.
+    // The runtime reports its own bitmap texture counters every few hundred frames, so the
+    // per-call wgpu-core API log used for the allocation diagnosis stays off: it added about
+    // a megabyte of log per minute of play.
     entries.push_back(L"RUST_LOG=warn,ruffle=info,avm_trace=off");
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
         return _wcsicmp(a.c_str(), b.c_str()) < 0;
@@ -288,6 +291,29 @@ fs::path MovieBesideExecutable() {
     const DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
     if (!size || size >= buffer.size()) return {};
     return fs::path(std::wstring(buffer.data(), size)).parent_path() / L"Client.swf";
+}
+
+// Every delivered build shares one log directory, so a session report cannot be
+// attributed to an exact host and runtime pair without a line like this one.
+void WriteSessionBanner(const fs::path& logDirectory) {
+    std::vector<wchar_t> host(32768, L'\0');
+    const DWORD hostSize = GetModuleFileNameW(nullptr, host.data(), static_cast<DWORD>(host.size()));
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    const auto two = [](WORD value) {
+        return value < 10 ? L"0" + std::to_wstring(value) : std::to_wstring(value);
+    };
+    const std::wstring line = L"[" + std::to_wstring(now.wYear) + L"-" + two(now.wMonth) + L"-" +
+        two(now.wDay) + L" " + two(now.wHour) + L":" + two(now.wMinute) + L":" + two(now.wSecond) +
+        L"] runtime-sha256=" + kRuntimeSha + L" host=" +
+        (hostSize && hostSize < host.size() ? std::wstring(host.data(), hostSize) : std::wstring(L"?")) +
+        L"\n";
+    Handle file(CreateFileW((logDirectory / L"host.log").c_str(), FILE_APPEND_DATA,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!file) return;
+    DWORD written = 0;
+    WriteFile(file.get(), line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
 }
 
 bool PreparePreferences(const fs::path& directory, std::wstring& error) {
@@ -734,6 +760,7 @@ private:
             PostStatus(L"error", error);
             return;
         }
+        WriteSessionBanner(cache / L"log");
         Handle job(CreateJobObjectW(nullptr, nullptr));
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -741,7 +768,11 @@ private:
             PostStatus(L"error", L"无法创建游戏运行环境：" + SystemMessage(GetLastError()));
             return;
         }
-        std::wstring command = QuoteArgument(runtime.wstring()) + L" --no-gui --storage disk --config " +
+        // D3D12 instead of wgpu's default pick (Vulkan on this machine). Ruffle still
+        // reports "Out of Memory" from Device::create_texture on Vulkan after the
+        // multisample budget fix, so this build compares the two backends with
+        // wgpu-core's API log enabled. A diagnostic comparison, not a permanent choice.
+        std::wstring command = QuoteArgument(runtime.wstring()) + L" --no-gui --graphics dx12 --storage disk --config " +
             QuoteArgument(config.wstring()) + L" --cache-directory " + QuoteArgument(cache.wstring()) +
             L" --save-directory " + QuoteArgument(saves_.wstring()) +
             L" --tcp-connections allow --filesystem-access-mode deny " + QuoteArgument(movie_.wstring());
@@ -782,7 +813,7 @@ private:
             return;
         }
         LayoutViewport();
-        PostStatus(L"loading", L"正在载入游戏画面");
+        PostStatus(L"loading", L"正在载入游戏画面　运行时 " + std::wstring(kRuntimeSha, 8));
     }
     void StopMovie(bool closeAfter) {
         closing_ = closing_ || closeAfter;

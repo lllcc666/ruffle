@@ -19,7 +19,7 @@ set(_header "${MOLEHERO_WEBVIEW2_SDK}/build/native/include/WebView2.h")
 set(_loader "${MOLEHERO_WEBVIEW2_SDK}/build/native/x64/WebView2LoaderStatic.lib")
 set(_web_license "${MOLEHERO_WEBVIEW2_SDK}/LICENSE.txt")
 set(_web_notice "${MOLEHERO_WEBVIEW2_SDK}/NOTICE.txt")
-set(_runtime_license "${CMAKE_CURRENT_SOURCE_DIR}/../native/RUFFLE-LICENSE.md")
+set(_runtime_license "${CMAKE_CURRENT_SOURCE_DIR}/RUFFLE-LICENSE.md")
 set(_ui "${CMAKE_CURRENT_SOURCE_DIR}/ui/index.html")
 set(_host_patch "${CMAKE_CURRENT_SOURCE_DIR}/../../docs/ruffle-native-host-child.patch")
 get_filename_component(_runtime_dir "${MOLEHERO_RUFFLE_EXE}" DIRECTORY)
@@ -61,7 +61,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set_property(SOURCE "${_rc}" PROPERTY OBJECT_DEPENDS
     "${MOLEHERO_RUFFLE_EXE};${_runtime_license};${_ui};${_web_license};${_web_notice}")
 
-add_executable(MoleHeroDesktop WIN32 molehero_client.cpp "${_rc}" "${_generated_header}")
+add_executable(MoleHeroDesktop WIN32 molehero_client.cpp shell_navigation.h "${_rc}" "${_generated_header}")
 set_target_properties(MoleHeroDesktop PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO MSVC_RUNTIME_LIBRARY MultiThreaded)
 target_compile_definitions(MoleHeroDesktop PRIVATE UNICODE _UNICODE)

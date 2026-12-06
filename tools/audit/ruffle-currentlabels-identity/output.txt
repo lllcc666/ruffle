@@ -1,0 +1,15 @@
+scene1=Intro
+count1=2
+labels1=idle:1,hit:2
+arrayIdentity=false
+labelIdentity=false
+snapshot=2,idle,2
+sceneIdentity=false
+sceneLabelIdentity=false
+scenesIdentity=false
+sceneEntryIdentity=false
+labelWrite=ReferenceError:1074
+prototypeGetter=undefined
+scene2=Combat
+labels2=attack:1,done:2
+scene2labels=2

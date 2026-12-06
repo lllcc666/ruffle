@@ -1,0 +1,18 @@
+Swf(
+    version: 15,
+    tags: [
+        FileAttributes(action_script_3: true),
+        DefineSceneAndFrameLabelData(
+            scenes: [(frame: 0, name: "Intro"), (frame: 2, name: "Combat")],
+            frame_labels: [
+                (frame: 0, name: "idle"),
+                (frame: 1, name: "hit"),
+                (frame: 2, name: "attack"),
+                (frame: 3, name: "done"),
+            ],
+        ),
+        DoAbc2(lazy_initialize: true, data: Asc(file: "Test.as")),
+        SymbolClass([(character: 0, name: "Test")]),
+        ShowFrame, ShowFrame, ShowFrame, ShowFrame, End,
+    ],
+)

@@ -1,0 +1,513 @@
+diff --git a/core/src/frame_diagnostics.rs b/core/src/frame_diagnostics.rs
+new file mode 100644
+index 0000000..8e90986
+--- /dev/null
++++ b/core/src/frame_diagnostics.rs
+@@ -0,0 +1,217 @@
++// Fixed-size, independent windows for CPU wall-clock timings.
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++static NEXT_PLAYER_ID: AtomicUsize = AtomicUsize::new(1);
++const FRAME_WINDOW: usize = 300;
++const UPDATE_WINDOW: usize = 600;
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Summary {
++    pub n: usize,
++    pub mean_ms: f64,
++    pub p95_ms: f64,
++    pub max_ms: f64,
++    pub discarded: u64,
++}
++
++pub(crate) struct Window<const N: usize> {
++    values: [f64; N],
++    len: usize,
++    sum: f64,
++    discarded: u64,
++}
++
++impl<const N: usize> Default for Window<N> {
++    fn default() -> Self {
++        Self { values: [0.0; N], len: 0, sum: 0.0, discarded: 0 }
++    }
++}
++
++impl<const N: usize> Window<N> {
++    pub(crate) fn record(&mut self, elapsed_ms: f64) {
++        if self.len < N {
++            self.values[self.len] = elapsed_ms;
++            self.len += 1;
++            self.sum += elapsed_ms;
++        } else {
++            // Reporting is deferred while a containing operation is timed.
++            self.discarded = self.discarded.saturating_add(1);
++        }
++    }
++
++    fn take_summary(&mut self) -> Option<Summary> {
++        if self.len != N {
++            return None;
++        }
++        self.values.sort_unstable_by(f64::total_cmp);
++        // Nearest-rank percentile: ceil(0.95 * n), using one-based ranks.
++        let p95_index = (N * 95).div_ceil(100) - 1;
++        let summary = Summary {
++            n: self.len,
++            mean_ms: self.sum / self.len as f64,
++            p95_ms: self.values[p95_index],
++            max_ms: self.values[N - 1],
++            discarded: self.discarded,
++        };
++        self.len = 0;
++        self.sum = 0.0;
++        self.discarded = 0;
++        Some(summary)
++    }
++}
++
++pub(crate) struct FrameDiagnostics {
++    pub id: usize,
++    pub frame: Window<FRAME_WINDOW>,
++    pub preload: Window<FRAME_WINDOW>,
++    pub avm2: Window<FRAME_WINDOW>,
++    pub avm2_enter: Window<FRAME_WINDOW>,
++    pub avm2_construct: Window<FRAME_WINDOW>,
++    pub avm2_scripts: Window<FRAME_WINDOW>,
++    pub avm2_exit: Window<FRAME_WINDOW>,
++    pub update: Window<UPDATE_WINDOW>,
++    pub actions: Window<UPDATE_WINDOW>,
++    pub drag_mouse: Window<UPDATE_WINDOW>,
++    pub gc: Window<UPDATE_WINDOW>,
++    pub render: Window<FRAME_WINDOW>,
++    pub viewport: Window<FRAME_WINDOW>,
++    pub submit: Window<FRAME_WINDOW>,
++    pub preload_early_returns: u64,
++    deferred: bool,
++}
++
++impl Default for FrameDiagnostics {
++    fn default() -> Self {
++        Self {
++            id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed),
++            frame: Window::default(),
++            preload: Window::default(),
++            avm2: Window::default(),
++            avm2_enter: Window::default(),
++            avm2_construct: Window::default(),
++            avm2_scripts: Window::default(),
++            avm2_exit: Window::default(),
++            update: Window::default(),
++            actions: Window::default(),
++            drag_mouse: Window::default(),
++            gc: Window::default(),
++            render: Window::default(),
++            viewport: Window::default(),
++            submit: Window::default(),
++            preload_early_returns: 0,
++            deferred: false,
++        }
++    }
++}
++
++impl FrameDiagnostics {
++    // Nesting prevents any sorting or logging inside a timed outer operation.
++    pub(crate) fn begin(&mut self) -> bool {
++        std::mem::replace(&mut self.deferred, true)
++    }
++
++    pub(crate) fn end(&mut self, was_deferred: bool) -> bool {
++        self.deferred = was_deferred;
++        !was_deferred
++    }
++
++    pub(crate) fn take_reports(&mut self, mut report: impl FnMut(&'static str, Summary, u64)) {
++        let early = self.preload_early_returns;
++        macro_rules! emit {
++            ($field:ident, $name:literal) => {
++                if let Some(summary) = self.$field.take_summary() {
++                    report($name, summary, early);
++                }
++            };
++        }
++        emit!(frame, "run_frame_total");
++        emit!(preload, "preload_total");
++        emit!(avm2, "avm2_frame_phases_total");
++        emit!(avm2_enter, "avm2_enter");
++        emit!(avm2_construct, "avm2_construct");
++        emit!(avm2_scripts, "avm2_frame_scripts");
++        emit!(avm2_exit, "avm2_exit");
++        emit!(update, "update_total");
++        emit!(actions, "update_run_actions");
++        emit!(drag_mouse, "update_drag_mouse");
++        emit!(gc, "update_gc");
++        emit!(render, "render_total");
++        emit!(viewport, "stage_render_viewport");
++        emit!(submit, "renderer_submit_frame");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn threshold_and_nearest_rank() {
++        let mut window = Window::<20>::default();
++        for value in (1..=19).rev() {
++            window.record(value as f64);
++        }
++        assert_eq!(window.take_summary(), None);
++        window.record(20.0);
++        assert_eq!(window.take_summary(), Some(Summary {
++            n: 20, mean_ms: 10.5, p95_ms: 19.0, max_ms: 20.0, discarded: 0,
++        }));
++        assert_eq!(window.take_summary(), None);
++    }
++
++    #[test]
++    fn each_window_has_its_own_boundary_and_resets() {
++        let mut stats = FrameDiagnostics::default();
++        for _ in 0..299 {
++            stats.preload.record(0.0);
++            stats.update.record(2.0);
++        }
++        let mut reports = Vec::new();
++        stats.take_reports(|name, s, _| reports.push((name, s)));
++        assert!(reports.is_empty());
++        stats.preload.record(0.0);
++        stats.take_reports(|name, s, _| reports.push((name, s)));
++        assert_eq!(reports.len(), 1);
++        assert_eq!(reports[0].0, "preload_total");
++        assert_eq!(reports[0].1, Summary { n: 300, mean_ms: 0.0, p95_ms: 0.0, max_ms: 0.0, discarded: 0 });
++        for _ in 299..600 {
++            stats.update.record(2.0);
++        }
++        stats.take_reports(|name, s, _| reports.push((name, s)));
++        assert_eq!(reports.len(), 2);
++        assert_eq!(reports[1].0, "update_total");
++        assert_eq!(reports[1].1, Summary { n: 600, mean_ms: 2.0, p95_ms: 2.0, max_ms: 2.0, discarded: 0 });
++        for _ in 0..300 {
++            stats.preload.record(3.0);
++        }
++        stats.take_reports(|name, s, _| reports.push((name, s)));
++        assert_eq!(reports[2].1.mean_ms, 3.0);
++    }
++
++    #[test]
++    fn full_window_reports_discarded_samples() {
++        let mut window = Window::<1>::default();
++        window.record(5.0);
++        window.record(100.0);
++        assert_eq!(window.take_summary(), Some(Summary {
++            n: 1, mean_ms: 5.0, p95_ms: 5.0, max_ms: 5.0, discarded: 1,
++        }));
++        window.record(7.0);
++        assert_eq!(window.take_summary().unwrap().discarded, 0);
++    }
++
++    #[test]
++    fn nested_deferral_and_preload_counter_are_independent() {
++        let mut stats = FrameDiagnostics::default();
++        let outer = stats.begin();
++        let inner = stats.begin();
++        assert!(!stats.end(inner));
++        stats.preload_early_returns += 1;
++        assert!(stats.end(outer));
++        for _ in 0..300 { stats.frame.record(1.0); }
++        let mut reports = Vec::new();
++        stats.take_reports(|name, summary, early| reports.push((name, summary.n, early)));
++        assert_eq!(reports, vec![("run_frame_total", 300, 1)]);
++        assert_eq!(stats.preload_early_returns, 1);
++    }
++}
+diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
+index 91bdb52..4ab7664 100644
+--- a/core/src/frame_lifecycle.rs
++++ b/core/src/frame_lifecycle.rs
+@@ -16,7 +16,9 @@ use crate::context::UpdateContext;
+ use crate::display_object::{DisplayObject, MovieClip, TDisplayObject};
+ use crate::loader::LoadManager;
+ use crate::orphan_manager::OrphanManager;
++use std::time::Duration;
+ use tracing::instrument;
++use web_time::Instant;
+ 
+ /// Which phase of the frame we're currently in.
+ ///
+@@ -70,33 +72,40 @@ pub enum FramePhase {
+ /// still be lurking bugs, but the current code matches Flash's
+ /// output exactly for two complex test cases (see `avm2/orphan_movie*`)
+ #[instrument(level = "debug", skip_all)]
+-pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
++pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) -> Option<[Duration; 4]> {
+     let stage = context.stage;
+ 
+     if !stage.movie().is_action_script_3() {
+-        return;
++        return None;
+     }
+ 
++    let phase_timer = Instant::now();
+     *context.frame_phase = FramePhase::Enter;
+     OrphanManager::each_orphan_obj(context, |orphan, context| {
+         orphan.enter_frame(context);
+     });
+     stage.enter_frame(context);
++    let enter = phase_timer.elapsed();
+ 
++    let phase_timer = Instant::now();
+     *context.frame_phase = FramePhase::Construct;
+     OrphanManager::each_orphan_obj(context, |orphan, context| {
+         orphan.construct_frame(context);
+     });
+     stage.construct_frame(context);
+     broadcast_frame_constructed(context);
++    let construct = phase_timer.elapsed();
+ 
++    let phase_timer = Instant::now();
+     *context.frame_phase = FramePhase::FrameScripts;
+     OrphanManager::each_orphan_obj(context, |orphan, context| {
+         orphan.run_frame_scripts(context);
+     });
+     stage.run_frame_scripts(context);
+     run_frame_script_cleanup(context);
++    let scripts = phase_timer.elapsed();
+ 
++    let phase_timer = Instant::now();
+     *context.frame_phase = FramePhase::Exit;
+     broadcast_frame_exited(context);
+ 
+@@ -111,6 +120,8 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
+     context.orphan_manager.cleanup_dead_orphans(context.gc());
+ 
+     *context.frame_phase = FramePhase::Idle;
++    let exit = phase_timer.elapsed();
++    Some([enter, construct, scripts, exit])
+ }
+ 
+ /// Like `run_all_phases_avm2`, but specialized for the "nested frame" triggered
+diff --git a/core/src/player.rs b/core/src/player.rs
+index 5566a44..0e5b928 100644
+--- a/core/src/player.rs
++++ b/core/src/player.rs
+@@ -82,6 +82,10 @@ use std::time::Duration;
+ use tracing::instrument;
+ use web_time::Instant;
+ 
++#[path = "frame_diagnostics.rs"]
++mod frame_diagnostics;
++use frame_diagnostics::FrameDiagnostics;
++
+ #[cfg(feature = "default_font")]
+ pub const FALLBACK_DEVICE_FONT: &[u8] = include_bytes!("../assets/notosans.subset.ttf.gz");
+ 
+@@ -366,6 +370,7 @@ pub struct Player {
+     /// and compensate for small lags by "catching up" (up to MAX_FRAMES_PER_TICK).
+     frame_accumulator: FloatDuration,
+     recent_run_frame_timings: VecDeque<f64>,
++    frame_diagnostics: FrameDiagnostics,
+ 
+     /// Faked time passage for fooling hand-written busy-loop FPS limiters.
+     time_offset: u32,
+@@ -551,6 +556,26 @@ impl Player {
+         FloatDuration::from_millis(self.frame_time(1000.0))
+     }
+ 
++    fn finish_frame_diagnostics(&mut self, was_deferred: bool) {
++        if self.frame_diagnostics.end(was_deferred) {
++            let player_id = self.frame_diagnostics.id;
++            self.frame_diagnostics.take_reports(|stage, summary, early| {
++                tracing::info!(
++                    target: "ruffle",
++                    player_id,
++                    stage,
++                    n = summary.n,
++                    mean_ms = summary.mean_ms,
++                    p95_ms = summary.p95_ms,
++                    max_ms = summary.max_ms,
++                    discarded = summary.discarded,
++                    preload_early_returns_total = early,
++                    "frame diagnostics: CPU wall-clock; measurement has overhead; stages can overlap; no GPU timing"
++                );
++            });
++        }
++    }
++
+     pub fn tick(&mut self, dt: FloatDuration) {
+         if !self.is_playing() {
+             return;
+@@ -563,11 +588,15 @@ impl Player {
+         let mut frame = 0;
+ 
+         while frame < max_frames_per_tick && self.frame_accumulator >= frame_duration {
++            // Defer reporting until the existing catch-up measurement has finished.
++            let diagnostics_deferred = self.frame_diagnostics.begin();
+             let timer = Instant::now();
+             self.run_frame();
+-            let elapsed = timer.elapsed().as_millis() as f64;
++            // Keep fractional milliseconds when estimating the catch-up budget.
++            let elapsed = FloatDuration::from_std(timer.elapsed()).as_millis();
+ 
+             self.add_frame_timing(elapsed);
++            self.finish_frame_diagnostics(diagnostics_deferred);
+ 
+             self.frame_accumulator -= frame_duration;
+             frame += 1;
+@@ -1950,7 +1979,9 @@ impl Player {
+     /// simulate a particular load condition or stress chunked loading may use
+     /// this in lieu of an unlimited execution limit.
+     pub fn preload(&mut self, limit: &mut ExecutionLimit) -> bool {
+-        self.mutate_with_update_context(|context| {
++        let diagnostics_deferred = self.frame_diagnostics.begin();
++        let timer = Instant::now();
++        let result = self.mutate_with_update_context(|context| {
+             let mut did_finish = true;
+ 
+             if let Some(root) = context
+@@ -1988,11 +2019,16 @@ impl Player {
+             Self::run_actions(context);
+ 
+             did_finish
+-        })
++        });
++        self.frame_diagnostics.preload.record(timer.elapsed().as_secs_f64() * 1000.0);
++        self.finish_frame_diagnostics(diagnostics_deferred);
++        result
+     }
+ 
+     #[instrument(level = "debug", skip_all)]
+     pub fn run_frame(&mut self) {
++        let diagnostics_deferred = self.frame_diagnostics.begin();
++        let timer = Instant::now();
+         let frame_time = self.frame_time(750_000_000.0);
+         let frame_time = Duration::from_nanos(frame_time as u64);
+         let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
+@@ -2009,12 +2045,22 @@ impl Player {
+         let preload_finished = self.preload(&mut execution_limit);
+ 
+         if !preload_finished && !may_execute_while_streaming {
++            self.frame_diagnostics.preload_early_returns =
++                self.frame_diagnostics.preload_early_returns.saturating_add(1);
++            self.frame_diagnostics.frame.record(timer.elapsed().as_secs_f64() * 1000.0);
++            self.finish_frame_diagnostics(diagnostics_deferred);
+             return;
+         }
+ 
++        let mut avm2_elapsed = None;
++        let mut avm2_phases = None;
+         self.update(|context| {
+             // TODO: Is this order correct?
+-            run_all_phases_avm2(context);
++            let avm2_timer = Instant::now();
++            avm2_phases = run_all_phases_avm2(context);
++            if avm2_phases.is_some() {
++                avm2_elapsed = Some(avm2_timer.elapsed());
++            }
+             Avm1::run_frame(context);
+             AudioManager::update_sounds(context);
+             LocalConnections::update_connections(context);
+@@ -2025,12 +2071,25 @@ impl Player {
+                 (cb.callback)(context, cb.data);
+             }
+         });
++        if let (Some(elapsed), Some([enter, construct, scripts, exit])) =
++            (avm2_elapsed, avm2_phases)
++        {
++            self.frame_diagnostics.avm2.record(elapsed.as_secs_f64() * 1000.0);
++            self.frame_diagnostics.avm2_enter.record(enter.as_secs_f64() * 1000.0);
++            self.frame_diagnostics.avm2_construct.record(construct.as_secs_f64() * 1000.0);
++            self.frame_diagnostics.avm2_scripts.record(scripts.as_secs_f64() * 1000.0);
++            self.frame_diagnostics.avm2_exit.record(exit.as_secs_f64() * 1000.0);
++        }
+ 
+         self.needs_render = true;
++        self.frame_diagnostics.frame.record(timer.elapsed().as_secs_f64() * 1000.0);
++        self.finish_frame_diagnostics(diagnostics_deferred);
+     }
+ 
+     #[instrument(level = "debug", skip_all)]
+     pub fn render(&mut self) {
++        let diagnostics_deferred = self.frame_diagnostics.begin();
++        let timer = Instant::now();
+         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
+ 
+         if invalidated {
+@@ -2041,6 +2100,7 @@ impl Player {
+         }
+ 
+         let mut background_color = Color::WHITE;
++        let mut viewport_elapsed = Duration::ZERO;
+ 
+         let (cache_draws, commands) = self.enter_arena_mut(|gc_context, gc_root, this| {
+             let stage = gc_root.stage;
+@@ -2059,7 +2119,9 @@ impl Player {
+                 stage,
+             };
+ 
++            let viewport_timer = Instant::now();
+             stage.render_viewport(&mut render_context);
++            viewport_elapsed = viewport_timer.elapsed();
+ 
+             #[cfg(feature = "egui")]
+             {
+@@ -2082,10 +2144,15 @@ impl Player {
+             (cache_draws, commands)
+         });
+ 
++        self.frame_diagnostics.viewport.record(viewport_elapsed.as_secs_f64() * 1000.0);
++        let submit_timer = Instant::now();
+         self.renderer
+             .submit_frame(background_color, commands, cache_draws);
++        self.frame_diagnostics.submit.record(submit_timer.elapsed().as_secs_f64() * 1000.0);
+ 
+         self.needs_render = false;
++        self.frame_diagnostics.render.record(timer.elapsed().as_secs_f64() * 1000.0);
++        self.finish_frame_diagnostics(diagnostics_deferred);
+     }
+ 
+     /// The current frame of the main timeline, if available.
+@@ -2370,23 +2437,35 @@ impl Player {
+     where
+         F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+     {
++        let diagnostics_deferred = self.frame_diagnostics.begin();
++        let timer = Instant::now();
++        let mut actions_elapsed = Duration::ZERO;
+         let rval = self.mutate_with_update_context(|context| {
+             let rval = func(context);
+ 
++            let actions_timer = Instant::now();
+             Self::run_actions(context);
++            actions_elapsed = actions_timer.elapsed();
+ 
+             rval
+         });
++        self.frame_diagnostics.actions.record(actions_elapsed.as_secs_f64() * 1000.0);
+ 
+         // Update mouse state (check for new hovered button, etc.)
++        let mouse_timer = Instant::now();
+         self.mutate_with_update_context(|context| {
+             Self::update_drag(context);
+         });
+         self.update_mouse_state(EnumSet::empty(), false, &mut false);
++        self.frame_diagnostics.drag_mouse.record(mouse_timer.elapsed().as_secs_f64() * 1000.0);
+ 
+         // GC
++        let gc_timer = Instant::now();
+         self.gc_arena.borrow_mut().collect_debt();
++        self.frame_diagnostics.gc.record(gc_timer.elapsed().as_secs_f64() * 1000.0);
+ 
++        self.frame_diagnostics.update.record(timer.elapsed().as_secs_f64() * 1000.0);
++        self.finish_frame_diagnostics(diagnostics_deferred);
+         rval
+     }
+ 
+@@ -3051,6 +3130,7 @@ impl PlayerBuilder {
+                 frame_phase: Default::default(),
+                 frame_accumulator: FloatDuration::ZERO,
+                 recent_run_frame_timings: VecDeque::with_capacity(10),
++                frame_diagnostics: FrameDiagnostics::default(),
+                 start_time: Instant::now(),
+                 time_offset: 0,
+                 time_til_next_timer: None,

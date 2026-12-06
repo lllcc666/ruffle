@@ -1,0 +1,1309 @@
+diff --git a/core/src/avm2/amf.rs b/core/src/avm2/amf.rs
+index cdce466..70cf2a1 100644
+--- a/core/src/avm2/amf.rs
++++ b/core/src/avm2/amf.rs
+@@ -182,8 +182,7 @@ pub fn serialize_value<'gc>(
+             } else if let Some(bytearray) = o.as_bytearray() {
+                 AmfValue::ByteArray(bytearray.bytes().to_vec())
+             } else if let Some(dictionary) = o.as_dictionary_object() {
+-                // FIXME change this once weak keys are implemented
+-                let has_weak_keys = false;
++                let has_weak_keys = dictionary.has_weak_keys();
+ 
+                 let id = match get_or_create_object_id(o, object_table, amf_version) {
+                     Ok(id) => id,
+diff --git a/core/src/avm2/dynamic_map.rs b/core/src/avm2/dynamic_map.rs
+index 6a0c92a..6e637f0 100644
+--- a/core/src/avm2/dynamic_map.rs
++++ b/core/src/avm2/dynamic_map.rs
+@@ -1,11 +1,11 @@
+-use crate::avm2::object::Object;
++use crate::avm2::object::{Object, WeakObject};
+ use crate::string::AvmString;
+ use fnv::FnvBuildHasher;
+ use gc_arena::Collect;
+ use hashbrown::HashTable;
+ use hashbrown::hash_table::Entry;
+ use std::cell::Cell;
+-use std::hash::{BuildHasher, Hash};
++use std::hash::{BuildHasher, Hash, Hasher};
+ 
+ #[derive(Debug, Collect, Copy, Clone)]
+ #[collect(no_drop)]
+@@ -24,6 +24,27 @@ pub enum DynamicKey<'gc> {
+     // can be `number`
+     Uint(u32),
+     Object(Object<'gc>),
++    WeakObject(WeakObjectKey<'gc>),
++}
++
++/// Weak object identity is stable for the lifetime of the traced handle,
++/// including after the object's contents have been collected.
++#[derive(Debug, Copy, Clone, Collect)]
++#[collect(no_drop)]
++pub struct WeakObjectKey<'gc>(pub WeakObject<'gc>);
++
++impl PartialEq for WeakObjectKey<'_> {
++    fn eq(&self, other: &Self) -> bool {
++        self.0.as_ptr() == other.0.as_ptr()
++    }
++}
++
++impl Eq for WeakObjectKey<'_> {}
++
++impl Hash for WeakObjectKey<'_> {
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        self.0.as_ptr().hash(state);
++    }
+ }
+ 
+ /// A HashMap designed for dynamic properties on an object.
+@@ -113,6 +134,24 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         None
+     }
+ 
++    /// Insert a weak-dictionary pair, pruning only if a new entry needs space.
++    pub fn insert_with_pruning(&mut self, key: K, new_value: V, mut retain: impl FnMut(&K) -> bool) {
++        if self.table.len() == self.table.capacity() {
++            let hash = self.hash_key(&key);
++            if let Some((_, property)) = self.table.find_mut(hash, |(stored, _)| *stored == key) {
++                // HashTable::entry reserves before looking up an existing entry.
++                // Updating in place preserves the bucket cursor and enumerability.
++                property.value = new_value;
++                return;
++            }
++            self.table.retain(|(stored, _)| retain(stored));
++            // A vacant insertion at capacity may rehash, even without growing.
++            self.public_index.set(0);
++            self.real_index.set(0);
++        }
++        self.insert(key, new_value);
++    }
++
+     pub fn insert(&mut self, key: K, new_value: V) {
+         let hash = self.hash_key(&key);
+ 
+diff --git a/core/src/avm2/error.rs b/core/src/avm2/error.rs
+index 198f618..93f9e89 100644
+--- a/core/src/avm2/error.rs
++++ b/core/src/avm2/error.rs
+@@ -1082,6 +1082,7 @@ pub fn make_error_2027<'gc>(
+     ))
+ }
+ 
++make_error_fn!(make_error_2029, 2029, io_error);
+ make_error_fn!(make_error_2030, 2030, eof_error);
+ make_error_fn!(make_error_2037, 2037, error);
+ make_error_fn!(make_error_2058, 2058, io_error);
+diff --git a/core/src/avm2/events.rs b/core/src/avm2/events.rs
+index dc1dae3..fdc9e4f 100644
+--- a/core/src/avm2/events.rs
++++ b/core/src/avm2/events.rs
+@@ -9,6 +9,7 @@ use crate::display_object::TDisplayObject;
+ use crate::string::AvmString;
+ use fnv::FnvHashMap;
+ use gc_arena::Collect;
++use smallvec::SmallVec;
+ use std::collections::BTreeMap;
+ use std::hash::{Hash, Hasher};
+ 
+@@ -183,17 +184,6 @@ impl<'gc> DispatchList<'gc> {
+         self.0.get(&event)
+     }
+ 
+-    /// Get all of the event handlers for a given event type, for mutation.
+-    ///
+-    /// If the event type does not exist, it will be added to the dispatch
+-    /// list.
+-    fn get_event_mut(
+-        &mut self,
+-        event: AvmString<'gc>,
+-    ) -> &mut BTreeMap<i32, Vec<EventHandler<'gc>>> {
+-        self.0.entry(event).or_default()
+-    }
+-
+     /// Get a single priority level of event handlers for a given event type,
+     /// for mutation.
+     fn get_event_priority_mut(
+@@ -247,9 +237,11 @@ impl<'gc> DispatchList<'gc> {
+     ) {
+         let old_handler = EventHandler::new(handler, use_capture);
+ 
+-        for set in self.get_event_mut(event).values_mut() {
+-            if let Some(pos) = set.iter().position(|h| *h == old_handler) {
+-                set.remove(pos);
++        if let Some(event_sheaf) = self.0.get_mut(&event) {
++            for set in event_sheaf.values_mut() {
++                if let Some(pos) = set.iter().position(|h| *h == old_handler) {
++                    set.remove(pos);
++                }
+             }
+         }
+     }
+@@ -276,13 +268,13 @@ impl<'gc> DispatchList<'gc> {
+     /// capture phase, or handlers that execute during the bubble and target
+     /// phases.
+     pub fn iter_event_handlers<'a>(
+-        &'a mut self,
++        &'a self,
+         event: AvmString<'gc>,
+         use_capture: bool,
+     ) -> impl 'a + Iterator<Item = FunctionObject<'gc>> {
+-        self.get_event_mut(event)
+-            .iter()
+-            .rev()
++        self.get_event(event)
++            .into_iter()
++            .flat_map(|event_sheaf| event_sheaf.iter().rev())
+             .flat_map(|(_p, v)| v.iter())
+             .filter(move |eh| eh.use_capture == use_capture)
+             .map(|eh| eh.handler)
+@@ -377,8 +369,8 @@ fn dispatch_event_to_target<'gc>(
+     let name = evtmut.event_type();
+     let use_capture = evtmut.phase() == EventPhase::Capturing;
+ 
+-    let handlers: Vec<FunctionObject<'gc>> = dispatch_list
+-        .as_dispatch_mut(activation.gc())
++    let handlers: SmallVec<[FunctionObject<'gc>; 2]> = dispatch_list
++        .as_dispatch()
+         .expect("Internal dispatch list is missing during dispatch!")
+         .iter_event_handlers(name, use_capture)
+         .collect();
+diff --git a/core/src/avm2/globals/flash/display/loader.rs b/core/src/avm2/globals/flash/display/loader.rs
+index d9f22f1..cc8470c 100644
+--- a/core/src/avm2/globals/flash/display/loader.rs
++++ b/core/src/avm2/globals/flash/display/loader.rs
+@@ -19,8 +19,9 @@ use crate::avm2::{Error, Object};
+ use crate::avm2_stub_method;
+ use crate::backend::navigator::{NavigationMethod, Request};
+ use crate::config::NetworkingAccessMode;
+-use crate::display_object::LoaderDisplay;
+-use crate::display_object::MovieClip;
++use crate::display_object::{
++    DisplayObject, LoaderDisplay, MovieClip, TDisplayObject as _, TDisplayObjectContainer as _,
++};
+ use crate::loader::LoadManager;
+ use crate::loader::MovieLoaderVMData;
+ use crate::tag_utils::{SwfMovie, SwfMovieData};
+@@ -343,6 +344,35 @@ pub fn unload_and_stop<'gc>(
+     this: Value<'gc>,
+     args: FunctionArgs<'_, 'gc>,
+ ) -> Result<Value<'gc>, Error<'gc>> {
++    // Stopping non-display-owned sounds/timers or clearing external listeners still
++    // needs load ownership tracking. Do not apply those operations globally.
+     avm2_stub_method!(activation, "flash.display.Loader", "unloadAndStop");
++    if let Some(content) = this
++        .as_object()
++        .and_then(|object| object.as_display_object())
++        .and_then(|display| display.as_container())
++        .and_then(|loader| loader.child_by_index(0))
++    {
++        let context = &mut *activation.context;
++        let mut pending = vec![content];
++        while let Some(display) = pending.pop() {
++            if let Some(clip) = display.as_movie_clip() {
++                clip.stop(context);
++            }
++            if let Some(container) = display.as_container() {
++                pending.extend(container.iter_render_list().filter(|child| {
++                    child
++                        .parent()
++                        .is_some_and(|parent| DisplayObject::ptr_eq(parent, display))
++                }));
++            }
++        }
++        // Resolve sound ownership while the outgoing display tree is still attached.
++        context
++            .audio_manager
++            .stop_sounds_on_parent_and_children(context.audio, content);
++    }
++    // These native stops cannot call ActionScript. Do not stop a replacement
++    // loaded from inside the normal unload/removed notifications.
+     unload(activation, this, args)
+ }
+diff --git a/core/src/avm2/globals/flash/display/movie_clip.rs b/core/src/avm2/globals/flash/display/movie_clip.rs
+index 7e59267..a11765a 100644
+--- a/core/src/avm2/globals/flash/display/movie_clip.rs
++++ b/core/src/avm2/globals/flash/display/movie_clip.rs
+@@ -129,6 +129,7 @@ fn labels_for_scene<'gc>(
+     activation: &mut Activation<'_, 'gc>,
+     mc: MovieClip<'gc>,
+     scene: &Scene,
++    include_scene_name: bool,
+ ) -> Result<(String, u16, ArrayObject<'gc>), Error<'gc>> {
+     let Scene {
+         name: scene_name,
+@@ -138,8 +139,9 @@ fn labels_for_scene<'gc>(
+     let frame_label_class = activation.context.avm2.classes().framelabel;
+ 
+     let frame_labels = mc
+-        .labels_in_range(*scene_start, scene_start + scene_length)
+-        .into_iter()
++        .shared_labels_in_range(*scene_start, scene_start + scene_length)
++        .iter()
++        .cloned()
+         .map(|(name, frame)| {
+             let name: Value<'gc> = AvmString::new(activation.gc(), name).into();
+             let local_frame = frame - scene_start + 1;
+@@ -150,7 +152,7 @@ fn labels_for_scene<'gc>(
+         .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
+ 
+     Ok((
+-        scene_name.to_string(),
++        if include_scene_name { scene_name.to_string() } else { String::new() },
+         *scene_length,
+         ArrayObject::from_storage(activation.context, frame_labels),
+     ))
+@@ -173,7 +175,7 @@ pub fn get_current_labels<'gc>(
+             start: 1,
+             length: mc.header_frames(),
+         });
+-        return Ok(labels_for_scene(activation, mc, &scene)?.2.into());
++        return Ok(labels_for_scene(activation, mc, &scene, false)?.2.into());
+     }
+ 
+     Ok(Value::Undefined)
+@@ -196,7 +198,7 @@ pub fn get_current_scene<'gc>(
+             start: 1,
+             length: mc.header_frames(),
+         });
+-        let (scene_name, scene_length, scene_labels) = labels_for_scene(activation, mc, &scene)?;
++        let (scene_name, scene_length, scene_labels) = labels_for_scene(activation, mc, &scene, true)?;
+         let scene_class = activation.context.avm2.classes().scene;
+         let args = [
+             AvmString::new_utf8(activation.gc(), scene_name).into(),
+@@ -273,7 +275,7 @@ pub fn get_scenes<'gc>(
+             .into_iter()
+             .map(|scene| {
+                 let (scene_name, scene_length, scene_labels) =
+-                    labels_for_scene(activation, mc, &scene)?;
++                    labels_for_scene(activation, mc, &scene, true)?;
+                 let scene_class = activation.context.avm2.classes().scene;
+                 let args = [
+                     AvmString::new_utf8(activation.gc(), scene_name).into(),
+diff --git a/core/src/avm2/globals/flash/events/event_dispatcher.rs b/core/src/avm2/globals/flash/events/event_dispatcher.rs
+index e721670..a07361a 100644
+--- a/core/src/avm2/globals/flash/events/event_dispatcher.rs
++++ b/core/src/avm2/globals/flash/events/event_dispatcher.rs
+@@ -83,7 +83,7 @@ pub fn has_event_listener<'gc>(
+     let event_type = args.get_string(activation, 0);
+ 
+     let does_have = dispatch_list
+-        .as_dispatch_mut(activation.gc())
++        .as_dispatch()
+         .expect("Internal properties should have what I put in them")
+         .has_event_listener(event_type)
+         .into();
+@@ -103,7 +103,7 @@ pub fn will_trigger<'gc>(
+     let event_type = args.get_string(activation, 0);
+ 
+     if dispatch_list
+-        .as_dispatch_mut(activation.gc())
++        .as_dispatch()
+         .expect("Internal properties should have what I put in them")
+         .has_event_listener(event_type)
+     {
+diff --git a/core/src/avm2/globals/flash/net/URLLoader.as b/core/src/avm2/globals/flash/net/URLLoader.as
+index a79bd80..f4963c1 100644
+--- a/core/src/avm2/globals/flash/net/URLLoader.as
++++ b/core/src/avm2/globals/flash/net/URLLoader.as
+@@ -1,6 +1,4 @@
+ package flash.net {
+-    import __ruffle__.stub_method;
+-
+     import flash.events.EventDispatcher;
+     import flash.net.URLRequest;
+ 
+@@ -17,6 +15,10 @@ package flash.net {
+         [Ruffle(NativeAccessible)]
+         public var bytesTotal:uint;
+ 
++        // The current URLStream adapter requires the complete body before progress.
++        [Ruffle(NativeAccessible)]
++        internal var buffered:Boolean = false;
++
+         public function URLLoader(request:URLRequest = null) {
+             if (request != null) {
+                 this.load(request);
+@@ -25,8 +27,6 @@ package flash.net {
+ 
+         public native function load(request:URLRequest):void;
+ 
+-        public function close():void {
+-            stub_method("flash.net.URLLoader", "close");
+-        }
++        public native function close():void;
+     }
+ }
+diff --git a/core/src/avm2/globals/flash/net/URLStream.as b/core/src/avm2/globals/flash/net/URLStream.as
+index 757605f..82ce57f 100644
+--- a/core/src/avm2/globals/flash/net/URLStream.as
++++ b/core/src/avm2/globals/flash/net/URLStream.as
+@@ -17,6 +17,7 @@ package flash.net {
+     public class URLStream extends EventDispatcher implements IDataInput {
+         private var _endian:String = Endian.BIG_ENDIAN;
+         private var _connected:Boolean = false;
++        private var _loading:Boolean = false;
+ 
+         // FIXME - we currently implement `URLStream` using a `URLLoader`,
+         // which means that content can't actually be "streamed" (it becomes
+@@ -30,19 +31,23 @@ package flash.net {
+             stub_constructor("flash.net.URLStream", "streaming support");
+ 
+             this._loader.dataFormat = URLLoaderDataFormat.BINARY;
++            this._loader.buffered = true;
+             var self = this;
+ 
+             this._loader.addEventListener(Event.OPEN, function(e:*):void {
+                 self.dispatchEvent(new Event(Event.OPEN));
+             });
+             this._loader.addEventListener(Event.COMPLETE, function(e:*):void {
++                self._loading = false;
+                 self._loader.data.endian = self._endian;
+                 self.dispatchEvent(new Event(Event.COMPLETE));
+             });
+             this._loader.addEventListener(IOErrorEvent.IO_ERROR, function(e:*):void {
++                self._loading = false;
+                 self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR));
+             });
+             this._loader.addEventListener(SecurityErrorEvent.SECURITY_ERROR, function(e:*):void {
++                self._loading = false;
+                 self.dispatchEvent(new SecurityErrorEvent(SecurityErrorEvent.SECURITY_ERROR));
+             });
+             this._loader.addEventListener(ProgressEvent.PROGRESS, function(e:*):void {
+@@ -82,11 +87,16 @@ package flash.net {
+ 
+         public function load(request:URLRequest):void {
+             this._loader.load(request);
++            this._loading = true;
+             this._connected = true;
+         }
+ 
+         public function close():void {
+-            this._loader.close();
++            // A completed buffer can be closed even though no native load remains.
++            if (this._loading) {
++                this._loader.close();
++                this._loading = false;
++            }
+             this._connected = false;
+         }
+ 
+diff --git a/core/src/avm2/globals/flash/net/url_loader.rs b/core/src/avm2/globals/flash/net/url_loader.rs
+index 486f1c4..72384ce 100644
+--- a/core/src/avm2/globals/flash/net/url_loader.rs
++++ b/core/src/avm2/globals/flash/net/url_loader.rs
+@@ -1,7 +1,7 @@
+ //! `flash.net.URLLoader` native function definitions
+ 
+ use crate::avm2::activation::Activation;
+-use crate::avm2::error::make_error_2146;
++use crate::avm2::error::{make_error_2029, make_error_2146};
+ use crate::avm2::function::FunctionArgs;
+ use crate::avm2::globals::flash::display::loader::request_from_url_request;
+ use crate::avm2::parameters::ParametersExt;
+@@ -28,6 +28,19 @@ pub fn load<'gc>(
+     spawn_fetch(activation, this, request)
+ }
+ 
++/// Native function definition for URLLoader.close.
++pub fn close<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    this: Value<'gc>,
++    _args: FunctionArgs<'_, 'gc>,
++) -> Result<Value<'gc>, Error<'gc>> {
++    let target = this.as_object().unwrap();
++    if !activation.context.load_manager.cancel_url_loader(target) {
++        return Err(make_error_2029(activation));
++    }
++    Ok(Value::Undefined)
++}
++
+ fn spawn_fetch<'gc>(
+     activation: &mut Activation<'_, 'gc>,
+     loader_object: Object<'gc>,
+diff --git a/core/src/avm2/globals/flash/utils/Dictionary.as b/core/src/avm2/globals/flash/utils/Dictionary.as
+index 3184bde..38e69c4 100644
+--- a/core/src/avm2/globals/flash/utils/Dictionary.as
++++ b/core/src/avm2/globals/flash/utils/Dictionary.as
+@@ -1,6 +1,4 @@
+ package flash.utils {
+-    import __ruffle__.stub_constructor;
+-
+     [Ruffle(InstanceAllocator)]
+     public dynamic class Dictionary {
+         prototype.toJSON = function(r:String):* {
+@@ -8,9 +6,11 @@ package flash.utils {
+         };
+         prototype.setPropertyIsEnumerable("toJSON", false);
+ 
++        private native function initWeakKeys():void;
++
+         public function Dictionary(weakKeys:Boolean = false) {
+             if (weakKeys) {
+-                stub_constructor("flash.utils.Dictionary", "with weak keys");
++                this.initWeakKeys();
+             }
+         }
+     }
+diff --git a/core/src/avm2/globals/flash/utils/byte_array.rs b/core/src/avm2/globals/flash/utils/byte_array.rs
+index 62437ce..d7d813d 100644
+--- a/core/src/avm2/globals/flash/utils/byte_array.rs
++++ b/core/src/avm2/globals/flash/utils/byte_array.rs
+@@ -8,7 +8,7 @@ use crate::avm2::object::Object;
+ use crate::avm2::parameters::ParametersExt;
+ use crate::avm2::value::Value;
+ use crate::string::AvmString;
+-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
++use encoding_rs::{Encoding, GBK, UTF_8, UTF_16BE, UTF_16LE};
+ use flash_lso::amf0::read::AMF0Decoder;
+ use flash_lso::amf3::read::AMF3Decoder;
+ use flash_lso::types::{AMFVersion, Element};
+@@ -695,8 +695,12 @@ pub fn read_multi_byte<'gc>(
+             .read_bytes(len as usize)
+             .map_err(|e| e.to_avm(activation))?;
+ 
+-        let encoder =
+-            Encoding::for_label(charset_label.to_utf8_lossy().as_bytes()).unwrap_or(UTF_8);
++        let label = charset_label.to_utf8_lossy();
++        let encoder = if label.eq_ignore_ascii_case("cn-gb") {
++            GBK
++        } else {
++            Encoding::for_label(label.as_bytes()).unwrap_or(UTF_8)
++        };
+         let (decoded_str, _, _) = encoder.decode(bytes);
+ 
+         // Flash cuts off the string at the first null character (after checking that
+diff --git a/core/src/avm2/globals/flash/utils/dictionary.rs b/core/src/avm2/globals/flash/utils/dictionary.rs
+index 644bc35..4a01e60 100644
+--- a/core/src/avm2/globals/flash/utils/dictionary.rs
++++ b/core/src/avm2/globals/flash/utils/dictionary.rs
+@@ -1 +1,19 @@
++use crate::avm2::Error;
++use crate::avm2::activation::Activation;
++use crate::avm2::function::FunctionArgs;
++use crate::avm2::value::Value;
++
+ pub use crate::avm2::object::dictionary_allocator;
++
++pub fn init_weak_keys<'gc>(
++    activation: &mut Activation<'_, 'gc>,
++    this: Value<'gc>,
++    _args: FunctionArgs<'_, 'gc>,
++) -> Result<Value<'gc>, Error<'gc>> {
++    this.as_object()
++        .unwrap()
++        .as_dictionary_object()
++        .unwrap()
++        .init_weak_keys(activation.gc());
++    Ok(Value::Undefined)
++}
+diff --git a/core/src/avm2/globals/json.rs b/core/src/avm2/globals/json.rs
+index 43e1962..e760cd6 100644
+--- a/core/src/avm2/globals/json.rs
++++ b/core/src/avm2/globals/json.rs
+@@ -190,7 +190,20 @@ impl<'gc> AvmSerializer<'gc> {
+                     );
+                 }
+             }
+-            for i in 1.. {
++            // Weak dictionaries can skip and prune collected keys while advancing.
++            let has_weak_keys = obj
++                .as_dictionary_object()
++                .is_some_and(|dictionary| dictionary.has_weak_keys());
++            let mut i = 0;
++            loop {
++                i = if has_weak_keys {
++                    obj.get_next_enumerant(i, activation)?
++                } else {
++                    i + 1
++                };
++                if i == 0 {
++                    break;
++                }
+                 match obj.get_enumerant_name(i, activation)? {
+                     Value::Null => break,
+                     name_val => {
+diff --git a/core/src/avm2/object.rs b/core/src/avm2/object.rs
+index ff146c5..7ae94e6 100644
+--- a/core/src/avm2/object.rs
++++ b/core/src/avm2/object.rs
+@@ -887,6 +887,11 @@ impl<'gc> Object<'gc> {
+         self.as_event_object().map(|o| o.event_mut(mc))
+     }
+ 
++    /// Unwrap this object as a list of event handlers.
++    pub fn as_dispatch(&self) -> Option<Ref<'_, DispatchList<'gc>>> {
++        self.as_dispatch_object().map(|o| o.dispatch())
++    }
++
+     /// Unwrap this object as a mutable list of event handlers.
+     pub fn as_dispatch_mut(&self, mc: &Mutation<'gc>) -> Option<RefMut<'_, DispatchList<'gc>>> {
+         self.as_dispatch_object().map(|o| o.dispatch_mut(mc))
+diff --git a/core/src/avm2/object/dictionary_object.rs b/core/src/avm2/object/dictionary_object.rs
+index 095b4c0..71d877c 100644
+--- a/core/src/avm2/object/dictionary_object.rs
++++ b/core/src/avm2/object/dictionary_object.rs
+@@ -2,12 +2,12 @@
+ 
+ use crate::avm2::Error;
+ use crate::avm2::activation::Activation;
+-use crate::avm2::dynamic_map::DynamicKey;
++use crate::avm2::dynamic_map::{DynamicKey, DynamicMap, WeakObjectKey};
+ use crate::avm2::object::script_object::ScriptObjectData;
+ use crate::avm2::object::{ClassObject, Object, TObject};
+ use crate::avm2::value::Value;
+ use crate::string::AvmString;
+-use core::fmt;
++use core::{cell::Cell, fmt};
+ use gc_arena::{Collect, Gc, GcWeak, Mutation};
+ use ruffle_common::utils::HasPrefixField;
+ 
+@@ -18,7 +18,14 @@ pub fn dictionary_allocator<'gc>(
+ ) -> Result<Object<'gc>, Error<'gc>> {
+     let base = ScriptObjectData::new(class);
+ 
+-    Ok(DictionaryObject(Gc::new(activation.gc(), DictionaryObjectData { base })).into())
++    Ok(DictionaryObject(Gc::new(
++        activation.gc(),
++        DictionaryObjectData {
++            base,
++            weak_keys: Cell::new(false),
++        },
++    ))
++    .into())
+ }
+ 
+ /// An object that allows associations between objects and values.
+@@ -48,32 +55,60 @@ impl fmt::Debug for DictionaryObject<'_> {
+ pub struct DictionaryObjectData<'gc> {
+     /// Base script object
+     base: ScriptObjectData<'gc>,
++    #[collect(require_static)]
++    weak_keys: Cell<bool>,
+ }
+ 
+ impl<'gc> DictionaryObject<'gc> {
++    pub fn init_weak_keys(self, mc: &Mutation<'gc>) {
++        self.0.weak_keys.set(true);
++        // Flash installs a fresh weak table, including for a subclass that
++        // wrote properties before calling its Dictionary constructor.
++        *self.base().values_mut(mc) = DynamicMap::new();
++    }
++
++    pub fn has_weak_keys(self) -> bool {
++        self.0.weak_keys.get()
++    }
++
++    fn object_key(self, name: Object<'gc>) -> DynamicKey<'gc> {
++        if self.0.weak_keys.get() {
++            DynamicKey::WeakObject(WeakObjectKey(name.downgrade()))
++        } else {
++            DynamicKey::Object(name)
++        }
++    }
++
+     /// Retrieve a value in the dictionary's object space.
+     pub fn get_property_by_object(self, name: Object<'gc>) -> Value<'gc> {
+         self.base()
+             .values()
+-            .get(&DynamicKey::Object(name))
++            .get(&self.object_key(name))
+             .map(|v| v.value)
+             .unwrap_or(Value::Undefined)
+     }
+ 
+     /// Set a value in the dictionary's object space.
+     pub fn set_property_by_object(self, name: Object<'gc>, value: Value<'gc>, mc: &Mutation<'gc>) {
+-        self.base()
+-            .values_mut(mc)
+-            .insert(DynamicKey::Object(name), value);
++        let base = self.base();
++        let mut values = base.values_mut(mc);
++        let key = self.object_key(name);
++        if self.has_weak_keys() {
++            values.insert_with_pruning(key, value, |key| {
++                !matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none())
++            });
++        } else {
++            values.insert(key, value);
++        }
+     }
+ 
+     /// Delete a value from the dictionary's object space.
+     pub fn delete_property_by_object(self, name: Object<'gc>, mc: &Mutation<'gc>) {
+-        self.base().values_mut(mc).remove(&DynamicKey::Object(name));
++        self.base().values_mut(mc).remove(&self.object_key(name));
+     }
+ 
+     pub fn has_property_by_object(self, name: Object<'gc>) -> bool {
+-        self.base().values().contains_key(&DynamicKey::Object(name))
++        self.base().values().contains_key(&self.object_key(name))
+     }
+ }
+ 
+@@ -92,15 +127,65 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
+     ) {
+     }
+ 
++    fn get_next_enumerant(
++        self,
++        last_index: u32,
++        activation: &mut Activation<'_, 'gc>,
++    ) -> Result<u32, Error<'gc>> {
++        let base = self.base();
++        if !self.0.weak_keys.get() {
++            return Ok(base.get_next_enumerant(last_index));
++        }
++
++        let mut index = last_index as usize;
++        loop {
++            let key = {
++                let values = base.values();
++                let Some(next) = values.next(index) else {
++                    return Ok(0);
++                };
++                index = next;
++                values.key_at(index).copied()
++            };
++            if let Some(key @ DynamicKey::WeakObject(weak)) = key
++                && weak.0.upgrade(activation.gc()).is_none()
++            {
++                // Continue from the rejected slot; removing in place preserves
++                // the current bucket cursor without rebuilding the table.
++                base.values_mut(activation.gc()).remove(&key);
++            } else {
++                return Ok(index as u32);
++            }
++        }
++    }
++
++    fn get_enumerant_name(
++        self,
++        index: u32,
++        activation: &mut Activation<'_, 'gc>,
++    ) -> Result<Value<'gc>, Error<'gc>> {
++        let base = self.base();
++        if self.0.weak_keys.get()
++            && let Some(DynamicKey::WeakObject(key)) = base.values().key_at(index as usize)
++        {
++            return Ok(key.0.upgrade(activation.gc()).map_or(Value::Undefined, Value::Object));
++        }
++        Ok(base.get_enumerant_name(index).unwrap_or(Value::Null))
++    }
++
+     fn get_enumerant_value(
+         self,
+         index: u32,
+-        _activation: &mut Activation<'_, 'gc>,
++        activation: &mut Activation<'_, 'gc>,
+     ) -> Result<Value<'gc>, Error<'gc>> {
+-        Ok(*self
+-            .base()
+-            .values()
+-            .value_at(index as usize)
+-            .unwrap_or(&Value::Undefined))
++        let base = self.base();
++        let values = base.values();
++        Ok(match values.pair_at(index as usize) {
++            Some((DynamicKey::WeakObject(key), _)) if key.0.upgrade(activation.gc()).is_none() => {
++                Value::Undefined
++            }
++            Some((_, property)) => property.value,
++            None => Value::Undefined,
++        })
+     }
+ }
+diff --git a/core/src/avm2/object/dispatch_object.rs b/core/src/avm2/object/dispatch_object.rs
+index 3cb0afa..1ff4fcc 100644
+--- a/core/src/avm2/object/dispatch_object.rs
++++ b/core/src/avm2/object/dispatch_object.rs
+@@ -8,7 +8,7 @@ use core::fmt;
+ use gc_arena::barrier::unlock;
+ use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::RefLock};
+ use ruffle_common::utils::HasPrefixField;
+-use std::cell::RefMut;
++use std::cell::{Ref, RefMut};
+ 
+ /// Internal representation of dispatch lists as generated by `EventDispatcher`.
+ ///
+@@ -77,6 +77,10 @@ impl<'gc> DispatchObject<'gc> {
+         .into()
+     }
+ 
++    pub fn dispatch(self) -> Ref<'gc, DispatchList<'gc>> {
++        Gc::as_ref(self.0).dispatch.borrow()
++    }
++
+     pub fn dispatch_mut(self, mc: &Mutation<'gc>) -> RefMut<'gc, DispatchList<'gc>> {
+         unlock!(Gc::write(mc, self.0), DispatchObjectData, dispatch).borrow_mut()
+     }
+diff --git a/core/src/avm2/object/script_object.rs b/core/src/avm2/object/script_object.rs
+index a4485ef..4069ed8 100644
+--- a/core/src/avm2/object/script_object.rs
++++ b/core/src/avm2/object/script_object.rs
+@@ -334,6 +334,8 @@ impl<'gc> ScriptObjectWrapper<'gc> {
+         self.values().key_at(index as usize).map(|key| match key {
+             DynamicKey::String(name) => Value::String(*name),
+             DynamicKey::Object(obj) => Value::Object(*obj),
++            // DictionaryObject resolves weak names using the current mutation context.
++            DynamicKey::WeakObject(_) => Value::Undefined,
+             DynamicKey::Uint(val) => Value::Number(*val as f64),
+         })
+     }
+diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
+index efde9c2..d82de00 100644
+--- a/core/src/display_object/movie_clip.rs
++++ b/core/src/display_object/movie_clip.rs
+@@ -53,6 +53,7 @@ use std::borrow::Cow;
+ use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
+ use std::cmp::max;
+ use std::collections::HashMap;
++use std::rc::Rc;
+ use swf::extensions::ReadSwfExt;
+ use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
+ 
+@@ -1112,18 +1113,41 @@ impl<'gc> MovieClip<'gc> {
+         from: FrameNumber,
+         to: FrameNumber,
+     ) -> Vec<(WString, FrameNumber)> {
+-        let mut values: Vec<(WString, FrameNumber)> = self
+-            .0
+-            .shared_cell()
++        self.shared_labels_in_range(from, to).to_vec()
++    }
++
++    /// Share sorted native metadata, not ActionScript arrays or FrameLabel objects.
++    pub(crate) fn shared_labels_in_range(
++        self,
++        from: FrameNumber,
++        to: FrameNumber,
++    ) -> Rc<[(WString, FrameNumber)]> {
++        let shared = self.0.shared_cell();
++        {
++            let last = shared.last_frame_label_range.borrow();
++            if let Some(last) = last.as_ref()
++                && last.from == from
++                && last.to == to
++            {
++                return Rc::clone(&last.labels);
++            }
++        }
++
++        let mut values: Vec<_> = shared
+             .frame_labels
+             .iter()
+             .filter(|(frame, _label)| *frame >= from && *frame < to)
+             .map(|(frame, label)| (label.clone(), *frame))
+             .collect();
+-
+         values.sort_unstable_by_key(|(_, frame)| *frame);
+ 
+-        values
++        let labels = Rc::from(values);
++        *shared.last_frame_label_range.borrow_mut() = Some(CachedFrameLabelRange {
++            from,
++            to,
++            labels: Rc::clone(&labels),
++        });
++        labels
+     }
+ 
+     /// Returns the frame count defined in the header.
+@@ -4145,6 +4169,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+         }
+ 
+         shared.frame_labels.push((cur_frame, label.clone()));
++        *shared.last_frame_label_range.get_mut() = None;
+         if let std::collections::hash_map::Entry::Vacant(v) = shared.frame_labels_map.entry(label) {
+             v.insert(cur_frame);
+         } else {
+@@ -4182,6 +4207,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+             }
+         }
+ 
++        *shared.last_frame_label_range.get_mut() = None;
+         for FrameLabelData { frame_num, label } in sfl_data.frame_labels {
+             let label = label.decode(reader.encoding()).into_owned();
+             shared
+@@ -4719,9 +4745,16 @@ struct MovieClipShared<'gc> {
+     importer_movie: Option<MovieClip<'gc>>,
+ }
+ 
++struct CachedFrameLabelRange {
++    from: FrameNumber,
++    to: FrameNumber,
++    labels: Rc<[(WString, FrameNumber)]>,
++}
++
+ #[derive(Default)]
+ struct MovieClipSharedMut {
+     frame_labels: Vec<(FrameNumber, WString)>,
++    last_frame_label_range: RefCell<Option<CachedFrameLabelRange>>,
+     frame_labels_map: HashMap<WString, FrameNumber>,
+     scene_labels: Vec<Scene>,
+     scene_labels_map: HashMap<WString, Scene>,
+diff --git a/core/src/loader.rs b/core/src/loader.rs
+index 4abb839..762d50d 100644
+--- a/core/src/loader.rs
++++ b/core/src/loader.rs
+@@ -6,6 +6,7 @@ use crate::avm1::{ExecutionReason, NativeObject};
+ use crate::avm1::{Object, ObjectHandle, Value};
+ use crate::avm2::bytearray::ByteArrayStorage;
+ use crate::avm2::globals::flash::utils::byte_array::strip_bom;
++use crate::avm2::globals::slots::flash_net_url_loader as url_loader_slots;
+ use crate::avm2::object::{
+     ByteArrayObject, EventObject as Avm2EventObject, FileReferenceObject,
+     FileReferenceObjectHandle, LoaderInfoObject, LoaderStream, ScriptObject as Avm2ScriptObject,
+@@ -46,8 +47,10 @@ use ruffle_macros::istr;
+ use ruffle_render::utils::{JpegTagFormat, determine_jpeg_tag_format};
+ use slotmap::{SlotMap, new_key_type};
+ use std::fmt;
++use std::future::{Future, poll_fn};
+ use std::str::FromStr;
+ use std::sync::{Arc, Mutex, MutexGuard};
++use std::task::Poll;
+ use std::time::Duration;
+ use swf::read::{extract_swz, read_compression_type};
+ use thiserror::Error;
+@@ -216,15 +219,36 @@ impl From<crate::avm1::Error<'_>> for Error {
+     }
+ }
+ 
++#[derive(Collect)]
++#[collect(require_static)]
++struct UrlLoaderCancellation {
++    // Dropping the only sender closes the channel and wakes the cancelled load.
++    _sender: async_channel::Sender<()>,
++}
++
+ /// Holds all in-progress loads for the player.
+ #[derive(Collect)]
+ #[collect(no_drop)]
+-pub struct LoadManager<'gc>(SlotMap<LoaderHandle, MovieLoader<'gc>>);
++pub struct LoadManager<'gc>(
++    SlotMap<LoaderHandle, MovieLoader<'gc>>,
++    IndexMap<Avm2Object<'gc>, UrlLoaderCancellation>,
++);
+ 
+ impl<'gc> LoadManager<'gc> {
+     /// Construct a new `LoadManager`.
+     pub fn new() -> Self {
+-        Self(SlotMap::with_key())
++        Self(SlotMap::with_key(), IndexMap::new())
++    }
++
++    fn start_url_loader(&mut self, target: Avm2Object<'gc>) -> async_channel::Receiver<()> {
++        let (sender, cancelled) = async_channel::bounded(1);
++        // Replacing an active load must not allow stale events to mutate this object.
++        self.1.insert(target, UrlLoaderCancellation { _sender: sender });
++        cancelled
++    }
++
++    pub(crate) fn cancel_url_loader(&mut self, target: Avm2Object<'gc>) -> bool {
++        self.1.swap_remove(&target).is_some()
+     }
+ 
+     /// Add a new loader to the `LoadManager`.
+@@ -1212,159 +1236,251 @@ pub fn load_stylesheet<'gc>(
+ ///
+ /// Returns the loader's async process, which you will need to spawn.
+ pub fn load_data_into_url_loader<'gc>(
+-    uc: &UpdateContext<'gc>,
++    uc: &mut UpdateContext<'gc>,
+     target: Avm2ScriptObject<'gc>,
+     request: Request,
+ ) -> OwnedFuture<(), Error> {
++    let object = Avm2Object::from(target);
++    let buffered = matches!(
++        object.get_slot(url_loader_slots::BUFFERED),
++        Avm2Value::Bool(true)
++    );
++    let cancelled = uc.load_manager.start_url_loader(object);
++    object.set_slot_no_coerce(url_loader_slots::BYTES_LOADED, 0u32.into(), uc.gc());
++    object.set_slot_no_coerce(url_loader_slots::BYTES_TOTAL, 0u32.into(), uc.gc());
++
+     let player = uc.player_handle();
+     let target = Avm2ScriptObjectHandle::stash(uc, target);
+ 
+     Box::pin(async move {
+-        let fetch = player
+-            .lock()
+-            .unwrap()
+-            .fetch(request, FetchReason::UrlLoader);
+-        let response = wait_for_full_response(fetch).await;
+-
+-        player.lock().unwrap().update(|uc| {
+-            let target = Avm2Object::from(target.fetch(uc));
+-
+-            let mut activation = Avm2Activation::from_nothing(uc);
+-
+-            fn set_data<'a, 'gc: 'a>(
+-                body: Vec<u8>,
+-                activation: &mut Avm2Activation<'a, 'gc>,
+-                target: Avm2Object<'gc>,
+-            ) {
+-                use crate::avm2::globals::slots::flash_net_url_loader as url_loader_slots;
+-
+-                let body_len = Avm2Value::from_usize_lossy(body.len());
+-
+-                // TODO - update these as the download progresses
+-                target
+-                    .set_slot(url_loader_slots::BYTES_LOADED, body_len, activation)
+-                    .unwrap();
+-                target
+-                    .set_slot(url_loader_slots::BYTES_TOTAL, body_len, activation)
+-                    .unwrap();
+-
+-                let data_format = target
+-                    .get_slot(url_loader_slots::DATA_FORMAT)
+-                    .coerce_to_string(activation)
+-                    .expect("The dataFormat field is typed String");
+-
+-                let data_object = if &data_format == b"binary" {
+-                    let storage = ByteArrayStorage::from_vec(activation.context, body);
+-                    let bytearray = ByteArrayObject::from_storage(activation.context, storage);
+-
+-                    Some(bytearray.into())
+-                } else if &data_format == b"variables" {
+-                    if body.is_empty() {
+-                        None
++        let mut stop = std::pin::pin!(cancelled.recv());
++        let mut load = std::pin::pin!(async {
++            let fetch = player
++                .lock()
++                .unwrap()
++                .fetch(request, FetchReason::UrlLoader);
++
++            let result = 'response: {
++                if buffered {
++                    break 'response wait_for_full_response(fetch).await.map(
++                        |(body, _, status, redirected)| {
++                            let reported = body.len();
++                            (body, status, redirected, reported)
++                        },
++                    );
++                }
++                let mut response = match fetch.await {
++                    Ok(response) => response,
++                    Err(error) => break 'response Err(error),
++                };
++                let url = response.url().into_owned();
++                let status = response.status();
++                let redirected = response.redirected();
++                let expected = response
++                    .expected_length()
++                    .ok()
++                    .flatten()
++                    .and_then(|length| usize::try_from(length).ok())
++                    .unwrap_or(0);
++                let mut body = Vec::new();
++                loop {
++                    let chunk = match response.next_chunk().await {
++                        Ok(Some(chunk)) if chunk.is_empty() => continue,
++                        Ok(Some(chunk)) => chunk,
++                        Ok(None) => break,
++                        Err(error) => break 'response Err(ErrorResponse { url, error }),
++                    };
++                    let first = body.is_empty();
++                    if first {
++                        body = chunk;
+                     } else {
+-                        let string_value = strip_bom(activation, &body);
+-
+-                        activation
+-                            .avm2()
+-                            .classes()
+-                            .urlvariables
+-                            .construct(activation, &[string_value.into()])
+-                            .ok()
++                        body.extend_from_slice(&chunk);
+                     }
+-                } else {
+-                    if &data_format != b"text" {
+-                        tracing::warn!("Invalid URLLoaderDataFormat: {}", data_format);
++                    let keep_loading = player.lock().unwrap().update(|uc| {
++                        if cancelled.is_closed() {
++                            return false;
++                        }
++                        let target = Avm2Object::from(target.fetch(uc));
++                        if first {
++                            let open = Avm2EventObject::bare_default_event(uc, "open");
++                            Avm2::dispatch_event(uc, open, target);
++                            if cancelled.is_closed() {
++                                return false;
++                            }
++                        }
++                        let mut activation = Avm2Activation::from_nothing(uc);
++                        target
++                            .set_slot(
++                                url_loader_slots::BYTES_LOADED,
++                                Avm2Value::from_usize_lossy(body.len()),
++                                &mut activation,
++                            )
++                            .unwrap();
++                        let progress = Avm2EventObject::progress_event(
++                            &mut activation,
++                            "progress",
++                            body.len(),
++                            expected,
++                        );
++                        Avm2::dispatch_event(activation.context, progress, target);
++                        !cancelled.is_closed()
++                    });
++                    if !keep_loading {
++                        return Ok(());
+                     }
+-
+-                    Some(strip_bom(activation, &body).into())
+-                };
+-
+-                if let Some(data_object) = data_object {
+-                    target
+-                        .set_slot(url_loader_slots::DATA, data_object, activation)
+-                        .unwrap();
+                 }
+-            }
+-
+-            match response {
+-                Ok((body, _, status, redirected)) => {
+-                    let total_len = body.len();
+-
+-                    // FIXME - the "open" event should be fired earlier, just before
+-                    // we start to fetch the data.
+-                    // However, the "open" event should not be fired if an IO error
+-                    // occurs opening the connection (e.g. if a file does not exist on disk).
+-                    // We currently have no way of detecting this, so we settle for firing
+-                    // the event after the entire fetch is complete. This causes there
+-                    // to a longer delay between the initial load triggered by the script
+-                    // and the "load" event firing, but it ensures that we match
+-                    // the Flash behavior w.r.t when an event is fired vs not fired.
+-                    let open_evt = Avm2EventObject::bare_default_event(activation.context, "open");
+-                    Avm2::dispatch_event(activation.context, open_evt, target);
+-                    set_data(body, &mut activation, target);
+-
+-                    // FIXME - we should fire "progress" events as we receive data, not
+-                    // just at the end
+-                    let progress_evt = Avm2EventObject::progress_event(
+-                        &mut activation,
+-                        "progress",
+-                        total_len,
+-                        total_len,
+-                    );
+-
+-                    Avm2::dispatch_event(activation.context, progress_evt, target);
+-
+-                    let http_status_evt =
+-                        Avm2EventObject::http_status_event(&mut activation, status, redirected);
+-
+-                    Avm2::dispatch_event(activation.context, http_status_evt, target);
++                Ok((body, status, redirected, expected))
++            };
+ 
+-                    let complete_evt =
+-                        Avm2EventObject::bare_default_event(activation.context, "complete");
+-                    Avm2::dispatch_event(uc, complete_evt, target);
++            player.lock().unwrap().update(|uc| {
++                if cancelled.is_closed() {
++                    return;
+                 }
+-                Err(response) => {
+-                    tracing::error!(
+-                        "Error during URLLoader load of {:?}: {:?}",
+-                        response.url,
+-                        response.error
+-                    );
+-
+-                    // Testing with Flash shoes that the 'data' property is cleared
+-                    // when an error occurs
+-
+-                    set_data(Vec::new(), &mut activation, target);
++                let target = Avm2Object::from(target.fetch(uc));
++                let mut activation = Avm2Activation::from_nothing(uc);
+ 
+-                    let (status_code, redirected) =
+-                        if let Error::HttpNotOk(_, status_code, redirected, _) = response.error {
+-                            (status_code, redirected)
+-                        } else {
+-                            (0, false)
++                let (status, redirected, success) = match result {
++                    Ok((body, status, redirected, reported)) => {
++                        let total_len = body.len();
++                        let needs_open = buffered || total_len == 0;
++                        if needs_open {
++                            let open =
++                                Avm2EventObject::bare_default_event(activation.context, "open");
++                            Avm2::dispatch_event(activation.context, open, target);
++                            if cancelled.is_closed() {
++                                return;
++                            }
++                        }
++                        if !set_url_loader_data(body, &mut activation, target, &cancelled) {
++                            return;
++                        }
++                        // Some transports cannot report a length until EOF. Preserve a final
++                        // usable total for downloaders that derive their progress from events.
++                        if needs_open || reported != total_len {
++                            let progress = Avm2EventObject::progress_event(
++                                &mut activation,
++                                "progress",
++                                total_len,
++                                total_len,
++                            );
++                            Avm2::dispatch_event(activation.context, progress, target);
++                        }
++                        (status, redirected, true)
++                    }
++                    Err(response) => {
++                        tracing::error!(
++                            "Error during URLLoader load of {:?}: {:?}",
++                            response.url,
++                            response.error
++                        );
++                        // Flash clears data when a load fails.
++                        if !set_url_loader_data(Vec::new(), &mut activation, target, &cancelled) {
++                            return;
++                        }
++                        let (status, redirected) = match response.error {
++                            Error::HttpNotOk(_, status, redirected, _) => (status, redirected),
++                            _ => (0, false),
+                         };
+-                    let http_status_evt = Avm2EventObject::http_status_event(
+-                        &mut activation,
+-                        status_code,
+-                        redirected,
+-                    );
++                        (status, redirected, false)
++                    }
++                };
++                if cancelled.is_closed() {
++                    return;
++                }
+ 
+-                    Avm2::dispatch_event(activation.context, http_status_evt, target);
++                let http_status =
++                    Avm2EventObject::http_status_event(&mut activation, status, redirected);
++                Avm2::dispatch_event(activation.context, http_status, target);
++                if cancelled.is_closed() {
++                    return;
++                }
+ 
+-                    // FIXME - Match the exact error message generated by Flash
+-                    let io_error_evt = Avm2EventObject::io_error_event(
++                // Retire this request before user code can start its successor.
++                activation.context.load_manager.cancel_url_loader(target);
++                let terminal = if success {
++                    Avm2EventObject::bare_default_event(activation.context, "complete")
++                } else {
++                    Avm2EventObject::io_error_event(
+                         &mut activation,
+                         "Error #2032: Stream Error",
+                         2032,
+-                    );
+-
+-                    Avm2::dispatch_event(uc, io_error_evt, target);
+-                }
+-            }
+-
++                    )
++                };
++                Avm2::dispatch_event(activation.context, terminal, target);
++            });
+             Ok(())
++        });
++        // Race cancellation against the whole operation, including pending headers
++        // and chunks. Dropping load also drops the owned backend response.
++        poll_fn(|cx| {
++            if stop.as_mut().poll(cx).is_ready() {
++                Poll::Ready(Ok(()))
++            } else {
++                load.as_mut().poll(cx)
++            }
+         })
++        .await
+     })
+ }
+ 
++fn set_url_loader_data<'a, 'gc: 'a>(
++    body: Vec<u8>,
++    activation: &mut Avm2Activation<'a, 'gc>,
++    target: Avm2Object<'gc>,
++    cancelled: &async_channel::Receiver<()>,
++) -> bool {
++    let body_len = Avm2Value::from_usize_lossy(body.len());
++
++    let data_format = target
++        .get_slot(url_loader_slots::DATA_FORMAT)
++        .coerce_to_string(activation)
++        .expect("The dataFormat field is typed String");
++
++    let data_object = if &data_format == b"binary" {
++        let storage = ByteArrayStorage::from_vec(activation.context, body);
++        let bytearray = ByteArrayObject::from_storage(activation.context, storage);
++
++        Some(bytearray.into())
++    } else if &data_format == b"variables" {
++        if body.is_empty() {
++            None
++        } else {
++            let string_value = strip_bom(activation, &body);
++
++            activation
++                .avm2()
++                .classes()
++                .urlvariables
++                .construct(activation, &[string_value.into()])
++                .ok()
++        }
++    } else {
++        if &data_format != b"text" {
++            tracing::warn!("Invalid URLLoaderDataFormat: {}", data_format);
++        }
++
++        Some(strip_bom(activation, &body).into())
++    };
++
++    // URLVariables decoding may run script. Do not write to a replaced request.
++    if cancelled.is_closed() {
++        return false;
++    }
++    target
++        .set_slot(url_loader_slots::BYTES_LOADED, body_len, activation)
++        .unwrap();
++    target
++        .set_slot(url_loader_slots::BYTES_TOTAL, body_len, activation)
++        .unwrap();
++
++    if let Some(data_object) = data_object {
++        target
++            .set_slot(url_loader_slots::DATA, data_object, activation)
++            .unwrap();
++    }
++    true
++}
++
+ /// Kick off an AVM1 audio load.
+ ///
+ /// Returns the loader's async process, which you will need to spawn.
+diff --git a/frontend-utils/src/backends/navigator.rs b/frontend-utils/src/backends/navigator.rs
+index 798dfe5..09737ef 100644
+--- a/frontend-utils/src/backends/navigator.rs
++++ b/frontend-utils/src/backends/navigator.rs
+@@ -477,8 +477,15 @@ where
+     F: Future + Send + 'static,
+     F::Output: Send + 'static,
+ {
+-    let (sender, receiver) = tokio::sync::oneshot::channel();
+-    tokio::spawn(async move { sender.send(future.await) });
++    let (mut sender, receiver) = tokio::sync::oneshot::channel();
++    tokio::spawn(async move {
++        // If the caller drops the receiver, stop the pending operation as well.
++        tokio::select! {
++            biased;
++            _ = sender.closed() => {},
++            value = future => { let _ = sender.send(value); },
++        }
++    });
+     tokio::task::unconstrained(receiver)
+         .await
+         .expect("Oneshot should succeed")

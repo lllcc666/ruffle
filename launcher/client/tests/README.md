@@ -39,4 +39,4 @@ Get-Content -LiteralPath (Join-Path $fixtureOutput 'fixture.log') -Encoding Unic
 
 运行参数必须是尚不存在的输出目录；夹具自行创建它，如果该目录已存在就直接退出，不复用里面的任何文件。`run/profile` 是本次专用 WebView2 用户数据目录，`run/fixture.log` 是 UTF-16LE 日志；夹具还通过进程级环境变量指定并核验 profile，避免复用正常浏览器或客户端数据。日志记录导航类型、状态和 viewport 数值，不记录 HTML 正文或账户资料。测试结束后输出保留供核查，不会自动清理。
 
-退出码 `0` 且日志出现 `PASS` 表示上述夹具检查通过；`2` 表示准备、构建环境或 WebView2 API 调用失败，`3` 表示预期的导航行为未通过，`4` 表示等待事件超时。夹具必须从仓库根目录运行，以便读取真实 HTML。日志和专用 profile 只用于离线复核，实际效果仍需用户自己启动正式客户端验证。
+退出码 `0` 且日志出现 `PASS` 表示上述夹具检查通过；`2` 表示准备、构建环境或 WebView2 API 调用失败，`3` 表示预期的导航行为未通过，`4` 表示等待事件超时。夹具必须从仓库根目录运行，以便读取真实 HTML。日志和专用 profile 只用于离线复核，实际效果仍需用户自己启动正式客户端验证；核验结束后请及时清理临时输出目录（`Remove-Item -LiteralPath $fixtureBase -Recurse -Force`）。

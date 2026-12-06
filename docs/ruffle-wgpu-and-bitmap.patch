@@ -1,0 +1,1679 @@
+diff --git a/core/src/bitmap/bitmap_data.rs b/core/src/bitmap/bitmap_data.rs
+index 851671a..e6502ae 100644
+--- a/core/src/bitmap/bitmap_data.rs
++++ b/core/src/bitmap/bitmap_data.rs
+@@ -45,7 +45,9 @@ impl LehmerRng {
+ /// unmultiplied values. Make sure to convert the color to the correct form beforehand.
+ // TODO: Maybe split the type into `PremultipliedColor(u32)` and
+ //   `UnmultipliedColor(u32)`?
+-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, bytemuck::NoUninit)]
++#[derive(
++    Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, bytemuck::Pod, bytemuck::Zeroable,
++)]
+ #[repr(C, align(4))]
+ pub struct Color {
+     // Note: even though AS2/AS3 represent colors as (little-endian) BGRA `u32`s, this is stored
+@@ -977,6 +979,43 @@ fn copy_pixels_to_bitmapdata(
+ ) {
+     let buffer_width_pixels = buffer_width / 4;
+ 
++    // Color is four RGBA bytes, with no padding. Check the complete region first;
++    // otherwise retain the original per-pixel indexing and failure behavior.
++    if write.transparency()
++        && area.x_min < area.x_max
++        && area.y_min < area.y_max
++        && area.x_max <= write.width()
++        && area.y_max <= write.height()
++    {
++        let row_pixels = area.x_max - area.x_min;
++        let source_end = (area.y_max - area.y_min - 1)
++            .checked_mul(buffer_width_pixels)
++            .and_then(|n| n.checked_add(row_pixels - 1))
++            .and_then(|n| usize::try_from(n).ok())
++            .and_then(|n| n.checked_mul(4))
++            .and_then(|n| n.checked_add(4));
++        let destination_end = (area.y_max - 1)
++            .checked_mul(write.width())
++            .and_then(|n| n.checked_add(area.x_max - 1))
++            .and_then(|n| usize::try_from(n).ok())
++            .and_then(|n| n.checked_add(1));
++
++        if let (Some(source_end), Some(destination_end)) = (source_end, destination_end) {
++            if source_end <= buffer.len() && destination_end <= write.raw_pixels().len() {
++                let bitmap_width = write.width();
++                let row_bytes = row_pixels as usize * 4;
++                let destination: &mut [u8] = bytemuck::cast_slice_mut(write.raw_pixels_mut());
++                for y in area.y_min..area.y_max {
++                    let src = ((y - area.y_min) * buffer_width_pixels) as usize * 4;
++                    let dst = (area.x_min + y * bitmap_width) as usize * 4;
++                    destination[dst..dst + row_bytes]
++                        .copy_from_slice(&buffer[src..src + row_bytes]);
++                }
++                return;
++            }
++        }
++    }
++
+     for y in area.y_min..area.y_max {
+         for x in area.x_min..area.x_max {
+             // note: this order of conversions helps llvm realize the index is 4-byte-aligned
+@@ -1001,6 +1040,148 @@ fn copy_pixels_to_bitmapdata(
+     }
+ }
+ 
++#[cfg(test)]
++mod readback_tests {
++    use super::{BitmapRawData, Color, PixelRegion, copy_pixels_to_bitmapdata};
++
++    // The pre-optimization implementation, retained as an independent oracle.
++    fn reference_copy(
++        write: &mut BitmapRawData,
++        buffer: &[u8],
++        buffer_width: u32,
++        area: PixelRegion,
++    ) {
++        let buffer_width_pixels = buffer_width / 4;
++        for y in area.y_min..area.y_max {
++            for x in area.x_min..area.x_max {
++                let ind =
++                    (((x - area.x_min) + (y - area.y_min) * buffer_width_pixels) as usize) * 4;
++                let a = if write.transparency() {
++                    buffer[ind + 3]
++                } else {
++                    255
++                };
++                let color = Color::rgba(buffer[ind], buffer[ind + 1], buffer[ind + 2], a);
++                write.set_pixel32_raw(x, y, color);
++            }
++        }
++    }
++
++    #[test]
++    fn padded_readback_matches_reference_and_preserves_other_pixels() {
++        assert_eq!(std::mem::size_of::<Color>(), 4);
++
++        for width in [1u32, 63, 64, 65] {
++            let height = 4;
++            let bitmap_width = width + 7;
++            let bitmap_height = height + 5;
++            let area = PixelRegion::for_region(3, 2, width, height);
++            let stride = (width * 4 + 255) & !255;
++            let mut buffer = vec![0xa5; (stride * height) as usize];
++
++            for y in 0..height {
++                for x in 0..width {
++                    let alpha = [0u8, 1, 32, 127, 192, 254, 255][((x + 3 * y) % 7) as usize];
++                    let premultiply =
++                        |channel: u32| ((channel * u32::from(alpha) + 127) / 255) as u8;
++                    let i = (y * stride + x * 4) as usize;
++                    buffer[i..i + 4].copy_from_slice(&[
++                        premultiply((x * 37 + y * 11 + 7) % 256),
++                        premultiply((x * 19 + y * 41 + 31) % 256),
++                        premultiply((x * 13 + y * 29 + 53) % 256),
++                        alpha,
++                    ]);
++                }
++            }
++
++            let original: Vec<_> = (0..bitmap_width * bitmap_height)
++                .map(|i| {
++                    Color::rgba(
++                        (i * 17) as u8,
++                        (i * 29) as u8,
++                        (i * 43) as u8,
++                        (i * 61) as u8,
++                    )
++                })
++                .collect();
++            for transparency in [true, false] {
++                let mut expected = BitmapRawData::new_with_pixels(
++                    bitmap_width,
++                    bitmap_height,
++                    transparency,
++                    original.clone(),
++                );
++                let mut actual = BitmapRawData::new_with_pixels(
++                    bitmap_width,
++                    bitmap_height,
++                    transparency,
++                    original.clone(),
++                );
++
++                reference_copy(&mut expected, &buffer, stride, area);
++                copy_pixels_to_bitmapdata(&mut actual, &buffer, stride, area);
++                assert_eq!(
++                    actual.raw_pixels(),
++                    expected.raw_pixels(),
++                    "width={width}, transparent={transparency}"
++                );
++
++                for y in 0..bitmap_height {
++                    for x in 0..bitmap_width {
++                        let pixel = actual.get_pixel32_raw(x, y);
++                        if x < area.x_min || x >= area.x_max || y < area.y_min || y >= area.y_max {
++                            assert_eq!(pixel, original[(x + y * bitmap_width) as usize]);
++                        } else if !transparency {
++                            assert_eq!(pixel.alpha(), 255);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn non_multiple_of_four_stride_matches_reference() {
++        let area = PixelRegion::for_region(1, 1, 3, 2);
++        let buffer: Vec<u8> = (0..24).collect();
++        let mut expected = BitmapRawData::new(5, 4, true, 0);
++        let mut actual = BitmapRawData::new(5, 4, true, 0);
++        reference_copy(&mut expected, &buffer, 15, area);
++        copy_pixels_to_bitmapdata(&mut actual, &buffer, 15, area);
++        assert_eq!(actual.raw_pixels(), expected.raw_pixels());
++    }
++
++    #[test]
++    fn incomplete_readback_preserves_original_partial_write() {
++        let area = PixelRegion::for_region(1, 1, 3, 2);
++        let buffer: Vec<u8> = (0..20).collect();
++        for transparency in [true, false] {
++            let mut expected = BitmapRawData::new(6, 4, transparency, 0x12345678);
++            let mut actual = BitmapRawData::new(6, 4, transparency, 0x12345678);
++            let old_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                reference_copy(&mut expected, &buffer, 12, area)
++            }));
++            let new_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                copy_pixels_to_bitmapdata(&mut actual, &buffer, 12, area)
++            }));
++            assert!(old_result.is_err());
++            assert!(new_result.is_err());
++            assert_eq!(actual.raw_pixels(), expected.raw_pixels());
++        }
++    }
++
++    #[test]
++    fn out_of_bounds_x_keeps_original_linear_indexing() {
++        let area = PixelRegion::for_region(3, 0, 3, 1);
++        let buffer: Vec<u8> = (0..12).collect();
++        let mut expected = BitmapRawData::new(4, 3, true, 0);
++        let mut actual = BitmapRawData::new(4, 3, true, 0);
++        reference_copy(&mut expected, &buffer, 12, area);
++        copy_pixels_to_bitmapdata(&mut actual, &buffer, 12, area);
++        assert_eq!(actual.raw_pixels(), expected.raw_pixels());
++    }
++}
++
+ #[derive(Copy, Clone, Debug)]
+ pub enum ThresholdOperation {
+     Equals,
+diff --git a/render/wgpu/shaders/blend/hardlight.wgsl b/render/wgpu/shaders/blend/hardlight.wgsl
+index 7331b98..c36bfd9 100644
+--- a/render/wgpu/shaders/blend/hardlight.wgsl
++++ b/render/wgpu/shaders/blend/hardlight.wgsl
+@@ -32,6 +32,10 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+     var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
+ 
+     if (src.a > 0.0) {
++        // Pixels are premultiplied. A transparent destination contributes nothing.
++        if (dst.a == 0.0) {
++            return src;
++        }
+         return vec4<f32>(src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * blend_func(src.rgb / src.a, dst.rgb / dst.a), src.a + dst.a * (1.0 - src.a));
+     } else {
+         if (true) {
+diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
+index 0e6995e..d79db27 100644
+--- a/render/wgpu/src/backend.rs
++++ b/render/wgpu/src/backend.rs
+@@ -2,7 +2,7 @@ use crate::buffer_builder::BufferBuilder;
+ use crate::buffer_pool::{BufferPool, TexturePool};
+ use crate::context3d::WgpuContext3D;
+ use crate::filters::FilterSource;
+-use crate::mesh::{CommonGradient, Mesh, PendingDraw};
++use crate::mesh::{CommonGradient, DrawType, Mesh, PendingDraw, as_mesh};
+ use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
+ use crate::surface::buffers::ChunkBuffers;
+ use crate::surface::{LayerRef, Surface};
+@@ -21,7 +21,7 @@ use ruffle_render::backend::{RenderBackend, ShapeHandle, ViewportDimensions};
+ use ruffle_render::bitmap::{
+     Bitmap, BitmapFormat, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle,
+ };
+-use ruffle_render::commands::CommandList;
++use ruffle_render::commands::{Command, CommandList};
+ use ruffle_render::error::Error as BitmapError;
+ use ruffle_render::filters::Filter;
+ use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
+@@ -34,11 +34,19 @@ use std::borrow::Cow;
+ use std::cell::Cell;
+ use std::num::NonZeroU32;
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ use swf::Color;
+ use tracing::instrument;
+ use wgpu::SubmissionIndex;
+ use wgpu_profiler::{GpuProfiler, GpuProfilerSettings};
+ 
++#[inline(always)]
++fn bitmap_has_nonzero_bytes(data: &[u8]) -> bool {
++    let (chunks, tail) = data.as_chunks::<16>();
++    chunks.iter().any(|chunk| u128::from_ne_bytes(*chunk) != 0)
++        || tail.iter().any(|&byte| byte != 0)
++}
++
+ /// Creates a wgpu instance with Ruffle's required configuration.
+ ///
+ /// This disables indirect call validation because wgpu's validation runs a compute
+@@ -83,6 +91,33 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
+     chunk_buffers: ChunkBuffers,
+     active_frame: ActiveFrame,
+     profiler: GpuProfiler,
++    bitmap_stats: BitmapTextureStats,
++}
++
++/// Counts bitmap texture allocations so a play session leaves numbers behind instead of an
++/// impression of whether the map load still stutters.
++#[derive(Debug, Default)]
++pub struct BitmapTextureStats {
++    created: AtomicU64,
++    bytes_created: AtomicU64,
++    frames: AtomicU32,
++}
++
++impl BitmapTextureStats {
++    /// Frames between reports; at the game's 25 fps this is roughly half a minute.
++    const REPORT_INTERVAL: u32 = 600;
++
++    fn note_frame(&self) {
++        let frames = self.frames.fetch_add(1, Ordering::Relaxed) + 1;
++        if frames % Self::REPORT_INTERVAL != 0 {
++            return;
++        }
++        let created = self.created.load(Ordering::Relaxed);
++        let mib = self.bytes_created.load(Ordering::Relaxed) / (1024 * 1024);
++        tracing::info!(
++            "Bitmap textures after {frames} frames: {created} created ({mib} MiB); recycling disabled"
++        );
++    }
+ }
+ 
+ impl WgpuRenderBackend<SwapChainTarget> {
+@@ -238,16 +273,21 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+             target.format(),
+         );
+ 
+-        let offscreen_buffer_pool = BufferPool::new(Box::new(
+-            |descriptors: &Descriptors, dimensions: &BufferDimensions| {
++        // The limit covers idle logical buffer bytes, not in-flight resources or
++        // allocation overhead. Large buffers are dropped instead of kept forever.
++        const MAX_CACHED_READBACK_BYTES: u64 = 64 * 1024 * 1024;
++        let offscreen_buffer_pool = BufferPool::new_bounded(
++            Box::new(|descriptors: &Descriptors, dimensions: &BufferDimensions| {
+                 descriptors.device.create_buffer(&wgpu::BufferDescriptor {
+                     label: None,
+                     size: dimensions.size(),
+                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                     mapped_at_creation: false,
+                 })
+-            },
+-        ));
++            }),
++            MAX_CACHED_READBACK_BYTES,
++            |(buffer, _): &(wgpu::Buffer, BufferDimensions)| buffer.size(),
++        );
+ 
+         let chunk_buffers = ChunkBuffers::new(&descriptors);
+         let active_frame = ActiveFrame::new(&descriptors);
+@@ -267,6 +307,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+         #[cfg(not(feature = "profile-with-tracy"))]
+         let profiler = GpuProfiler::new(&descriptors.device, profiler_settings)?;
+ 
++        let texture_pool = TexturePool::new();
++        let offscreen_texture_pool = texture_pool.with_shared_budget();
++
+         Ok(Self {
+             descriptors,
+             target,
+@@ -274,12 +317,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+             meshes: Vec::new(),
+             shape_tessellator: ShapeTessellator::new(),
+             viewport_scale_factor: 1.0,
+-            texture_pool: TexturePool::new(),
+-            offscreen_texture_pool: TexturePool::new(),
++            texture_pool,
++            offscreen_texture_pool,
+             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
+             chunk_buffers,
+             active_frame,
+             profiler,
++            bitmap_stats: BitmapTextureStats::default(),
+         })
+     }
+ 
+@@ -454,7 +498,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+         );
+ 
+         self.viewport_scale_factor = dimensions.scale_factor;
+-        self.texture_pool = TexturePool::new();
++        self.texture_pool = self.offscreen_texture_pool.with_shared_budget();
+     }
+ 
+     fn create_context3d(
+@@ -551,6 +595,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+         commands: CommandList,
+         cache_entries: Vec<BitmapCacheEntry>,
+     ) {
++        // Keep only constant-time counts on the hot path.
++        let frame_started = std::time::Instant::now();
++        let command_count = commands.commands.len();
++        let cache_entry_count = cache_entries.len();
++
+         let Some(frame_output) = self.target.get_next_texture() else {
+             // Attempt to recreate the swap chain in this case.
+             self.target.resize(
+@@ -561,11 +610,22 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             return;
+         };
+ 
++        // Split the frame into the three things it does, because "slow frame" on its own does
++        // not say whether the time went into re-rasterising bitmap caches, into the main
++        // draw, or into waiting for the queue.
++        let before_caches = std::time::Instant::now();
+         for entry in cache_entries {
+             let texture = as_texture(&entry.handle);
++            // Keep the existing single-sample policy for bitmap caches to limit
++            // large multisampled attachments. Some game resources are supersampled,
++            // but not all caches necessarily are, so this can change edge quality.
++            // Restoring multisampling requires visual comparisons and memory tests
++            // over repeatable map and battle scenarios. The offscreen bitmap path
++            // uses the same policy through MULTISAMPLED_PIXEL_BUDGET.
++            //
+             let surface = Surface::new(
+                 &self.descriptors,
+-                self.surface.quality(),
++                StageQuality::Low,
+                 texture.texture.width(),
+                 texture.texture.height(),
+                 wgpu::TextureFormat::Rgba8Unorm,
+@@ -643,6 +703,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             // but its hundreds of children each have their own bitmap caches).
+             self.active_frame.maybe_flush(&self.descriptors);
+         }
++        let caches_elapsed = before_caches.elapsed();
++        let after_caches = std::time::Instant::now();
+ 
+         self.surface.draw_commands_and_copy_to(
+             frame_output.view(),
+@@ -663,18 +725,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             LayerRef::None,
+             &mut self.texture_pool,
+         );
++        let draw_elapsed = after_caches.elapsed();
++        let after_draw = std::time::Instant::now();
+         self.profiler
+             .resolve_queries(&mut self.active_frame.command_encoder);
+         self.active_frame.staging_belt.finish();
+ 
+         self.active_frame
+             .submit_for_target(&self.descriptors, &self.target, frame_output);
+-        self.offscreen_texture_pool = TexturePool::new();
++        // The offscreen pool used to be replaced here on every frame, which threw away the
++        // render targets the map caches had just paid for and left the pool useless for the
++        // one workload it exists for. Its byte budget in `buffer_pool.rs` keeps it bounded.
++        self.bitmap_stats.note_frame();
+         self.profiler
+             .end_frame()
+             .expect("Frame should end successfully");
+         let timestamp_period = self.descriptors.queue.get_timestamp_period();
+         self.profiler.process_finished_frame(timestamp_period);
++
++        let frame_elapsed = frame_started.elapsed();
++        let submit_elapsed = after_draw.elapsed();
++        if frame_elapsed >= std::time::Duration::from_millis(80) {
++            tracing::warn!(
++                "Slow frame: {frame_elapsed:?} total = {caches_elapsed:?} bitmap caches + {draw_elapsed:?} draw + {submit_elapsed:?} submit, {command_count} commands, {cache_entry_count} caches"
++            );
++        }
+     }
+ 
+     #[instrument(level = "debug", skip_all)]
+@@ -689,6 +764,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             depth_or_array_layers: 1,
+         };
+ 
++        // Bitmap reuse is disabled: dropping the BitmapHandle does not guarantee that
++        // meshes, wgpu texture/view clones, or bind groups have released the resource.
++        // Queue writes for reused textures can also precede older unsubmitted commands.
++        // Observed reuse was only about 1-2.5% in field logs.
+         let texture_label = create_debug_label!("Bitmap");
+         let texture = self
+             .descriptors
+@@ -706,23 +785,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                     | wgpu::TextureUsages::RENDER_ATTACHMENT
+                     | wgpu::TextureUsages::COPY_SRC,
+             });
+-
+-        self.descriptors.queue.write_texture(
+-            wgpu::TexelCopyTextureInfo {
+-                texture: &texture,
+-                mip_level: 0,
+-                origin: Default::default(),
+-                aspect: wgpu::TextureAspect::All,
+-            },
+-            bitmap.data(),
+-            wgpu::TexelCopyBufferLayout {
+-                offset: 0,
+-                bytes_per_row: Some(4 * extent.width),
+-                rows_per_image: None,
+-            },
+-            extent,
++        self.bitmap_stats.created.fetch_add(1, Ordering::Relaxed);
++        self.bitmap_stats.bytes_created.fetch_add(
++            u64::from(extent.width) * u64::from(extent.height) * 4,
++            Ordering::Relaxed,
+         );
+ 
++        // wgpu zero-initializes new textures before use; skip a redundant blank upload.
++        if bitmap_has_nonzero_bytes(bitmap.data()) {
++            self.descriptors.queue.write_texture(
++                wgpu::TexelCopyTextureInfo {
++                    texture: &texture,
++                    mip_level: 0,
++                    origin: Default::default(),
++                    aspect: wgpu::TextureAspect::All,
++                },
++                bitmap.data(),
++                wgpu::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(4 * extent.width),
++                    rows_per_image: None,
++                },
++                extent,
++            );
++        }
++
+         let handle = BitmapHandle(Arc::new(Texture {
+             view: texture.create_view(&Default::default()),
+             texture,
+@@ -797,6 +884,46 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+         quality: StageQuality,
+         bounds: PixelRegion,
+     ) -> Option<Box<dyn SyncHandle>> {
++        // Record CPU wall time only; this does not measure GPU execution time.
++        struct OffscreenProbe {
++            started: std::time::Instant,
++            commands: usize,
++            width: u32,
++            height: u32,
++            direct: Option<bool>,
++            fallback: Option<&'static str>,
++            setup: std::time::Duration,
++            encode: std::time::Duration,
++            flush: std::time::Duration,
++            submitted: bool,
++        }
++
++        impl Drop for OffscreenProbe {
++            fn drop(&mut self) {
++                let elapsed = self.started.elapsed();
++                if elapsed >= std::time::Duration::from_millis(40) {
++                    tracing::warn!(
++                        "Slow offscreen draw: {} commands took {elapsed:?} CPU wall time; target={}x{}, direct={:?}, fallback={:?}, setup={:?}, encode={:?}, flush={:?}, submitted={}",
++                        self.commands, self.width, self.height, self.direct, self.fallback,
++                        self.setup, self.encode, self.flush, self.submitted
++                    );
++                }
++            }
++        }
++
++        let mut probe = OffscreenProbe {
++            started: std::time::Instant::now(),
++            commands: commands.commands.len(),
++            width: 0,
++            height: 0,
++            direct: None,
++            fallback: None,
++            setup: std::time::Duration::ZERO,
++            encode: std::time::Duration::ZERO,
++            flush: std::time::Duration::ZERO,
++            submitted: false,
++        };
++
+         let texture = as_texture(&handle);
+ 
+         let extent = wgpu::Extent3d {
+@@ -804,41 +931,104 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             height: texture.texture.height(),
+             depth_or_array_layers: 1,
+         };
++        probe.width = extent.width;
++        probe.height = extent.height;
++
++        // Offscreen multisampling multiplies the memory needed for GPU attachments.
++        // Some map layers render at twice their logical size, so large targets can
++        // require hundreds of MiB and have previously contributed to GPU OOM.
++        // Keep the existing single-sample policy until actual peak resource use has
++        // been measured across maps and battles on the user's GPU.
++        // This is a trade-off: not every offscreen image is supersampled by the game,
++        // and reducing the sample count can change the quality of some content.
++        // Restore or adapt multisampling only after comparing visual output and
++        // memory use under repeatable scenarios.
++        const MULTISAMPLED_PIXEL_BUDGET: u64 = 0;
++        let pixels = u64::from(extent.width) * u64::from(extent.height);
++        let multisampled_pixels = pixels * u64::from(quality.sample_count());
++        let offscreen_quality = if multisampled_pixels > MULTISAMPLED_PIXEL_BUDGET {
++            tracing::trace!(
++                "Drawing a {}x{} offscreen bitmap without multisampling: {quality:?} quality would allocate {multisampled_pixels} multisampled pixels",
++                extent.width,
++                extent.height
++            );
++            StageQuality::Low
++        } else {
++            quality
++        };
+ 
+-        let mut target = TextureTarget {
++        let target = TextureTarget {
+             size: extent,
+             texture: texture.texture.clone(),
+             format: wgpu::TextureFormat::Rgba8Unorm,
+             buffer: None,
+         };
+ 
+-        let frame_output = target
+-            .get_next_texture()
+-            .expect("TextureTargetFrame.get_next_texture is infallible");
+-
+         let surface = Surface::new(
+             &self.descriptors,
+-            quality,
++            offscreen_quality,
+             texture.texture.width(),
+             texture.texture.height(),
+             wgpu::TextureFormat::Rgba8Unorm,
+         );
+-        surface.draw_commands_and_copy_to(
+-            frame_output.view(),
+-            RenderTargetMode::FreshWithTexture(target.get_texture()),
+-            &self.descriptors,
+-            &mut self.active_frame.staging_belt,
+-            &mut self.chunk_buffers,
+-            &mut self
+-                .profiler
+-                .scope("Offscreen commands", &mut self.active_frame.command_encoder),
+-            &self.meshes,
+-            commands,
+-            LayerRef::Current,
+-            &mut self.offscreen_texture_pool,
+-        );
+-
++        // A plain draw can render straight into the destination texture instead of a
++        // full-size temporary buffer that is copied in and out again. Reject nested
++        // blend/mask commands and any source alias of the target.
++        let fallback = commands.commands.iter().find_map(|command| match command {
++            Command::RenderBitmap { bitmap, .. } if bitmap == &handle => Some("bitmap_alias"),
++            Command::RenderShape { shape, .. }
++                if as_mesh(shape).draws.iter().any(|draw| {
++                    matches!(&draw.draw_type, DrawType::Bitmap { texture: source, .. }
++                        if source == &texture.texture)
++                }) => Some("shape_alias"),
++            Command::RenderBitmap { .. } | Command::RenderShape { .. }
++            | Command::DrawRect { .. } | Command::DrawLine { .. } | Command::DrawLineRect { .. } => None,
++            _ => Some("complex_command"),
++        });
++        let direct = fallback.is_none();
++        probe.direct = Some(direct);
++        probe.fallback = fallback;
++        probe.setup = probe.started.elapsed();
++        let encode_started = std::time::Instant::now();
++        let mode = if direct {
++            RenderTargetMode::ExistingWithTexture(target.get_texture())
++        } else {
++            RenderTargetMode::FreshWithTexture(target.get_texture())
++        };
++        let mut encoder = self.profiler.scope("Offscreen commands", &mut self.active_frame.command_encoder);
++        if direct {
++            let _target = surface.draw_commands(
++                mode,
++                &self.descriptors,
++                &self.meshes,
++                commands,
++                &mut self.active_frame.staging_belt,
++                &mut self.chunk_buffers,
++                &mut encoder,
++                LayerRef::Current,
++                &mut self.offscreen_texture_pool,
++            );
++        } else {
++            surface.draw_commands_and_copy_to(
++                &target.texture.create_view(&Default::default()),
++                mode,
++                &self.descriptors,
++                &mut self.active_frame.staging_belt,
++                &mut self.chunk_buffers,
++                &mut encoder,
++                &self.meshes,
++                commands,
++                LayerRef::Current,
++                &mut self.offscreen_texture_pool,
++            );
++        }
++        drop(encoder);
++        probe.encode = encode_started.elapsed();
++        let flush_started = std::time::Instant::now();
++        probe.submitted =
++            self.active_frame.draws_since_flush >= ActiveFrame::MAX_DRAWS_PER_FLUSH;
+         self.active_frame.maybe_flush(&self.descriptors);
++        probe.flush = flush_started.elapsed();
+         Some(self.make_queue_sync_handle(target, None, handle, bounds))
+     }
+ 
+@@ -1264,6 +1454,8 @@ pub enum RenderTargetMode {
+     FreshWithTexture(wgpu::Texture),
+     // Use the provided texture as our frame buffer, and clear it with the given color.
+     ExistingWithColor(wgpu::Texture, wgpu::Color),
++    // Preserve the provided texture and draw directly into it.
++    ExistingWithTexture(wgpu::Texture),
+ }
+ 
+ impl RenderTargetMode {
+@@ -1272,6 +1464,7 @@ impl RenderTargetMode {
+             RenderTargetMode::FreshWithColor(color) => Some(*color),
+             RenderTargetMode::FreshWithTexture(_) => None,
+             RenderTargetMode::ExistingWithColor(_, color) => Some(*color),
++            RenderTargetMode::ExistingWithTexture(_) => None,
+         }
+     }
+ }
+@@ -1345,3 +1538,95 @@ impl ActiveFrame {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod bitmap_zero_scan_tests {
++    use super::bitmap_has_nonzero_bytes;
++
++    fn assert_matches_scalar(data: &[u8], expected: bool) {
++        let scalar = data.iter().any(|&byte| byte != 0);
++        assert_eq!(scalar, expected);
++        assert_eq!(bitmap_has_nonzero_bytes(data), scalar);
++    }
++
++    #[test]
++    fn every_short_position_bit_and_alignment() {
++        let mut storage = vec![0; 257 + 64];
++        let mut alignments = [false; 16];
++        for offset in 0..32 {
++            for len in (0..=65).chain([127, 128, 129, 255, 256, 257]) {
++                storage.fill(0);
++                if offset > 0 {
++                    storage[offset - 1] = 255;
++                }
++                storage[offset + len] = 255;
++                alignments[storage[offset..].as_ptr() as usize % 16] = true;
++                assert_matches_scalar(&storage[offset..offset + len], false);
++
++                for pos in 0..len {
++                    for value in [1, 2, 4, 8, 16, 32, 64, 128, 255] {
++                        storage[offset + pos] = value;
++                        assert_matches_scalar(&storage[offset..offset + len], true);
++                    }
++                    storage[offset + pos] = 0;
++                }
++            }
++        }
++        assert!(alignments.into_iter().all(|tested| tested));
++    }
++
++    #[test]
++    fn every_nonzero_byte_value_near_chunk_boundaries() {
++        for offset in [0, 1, 15, 31] {
++            for len in [1, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
++                let mut storage = vec![0; offset + len + 1];
++                storage[offset + len] = 255;
++                for pos in 0..len {
++                    for value in 1..=255 {
++                        storage[offset + pos] = value;
++                        assert_matches_scalar(&storage[offset..offset + len], true);
++                    }
++                    storage[offset + pos] = 0;
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn long_buffers_and_mixed_bytes() {
++        for len in [511, 512, 513, 4095, 4096, 4097, 4 * 1024 * 1024] {
++            let mut storage = vec![0; len + 64];
++            for offset in [0, 1, 7, 15, 31] {
++                assert_matches_scalar(&storage[offset..offset + len], false);
++                for pos in [0, 15, 16, len / 2, len - 1] {
++                    storage[offset + pos] = 0x80;
++                    assert_matches_scalar(&storage[offset..offset + len], true);
++                    storage[offset + pos] = 0;
++                }
++            }
++        }
++
++        let mut state = 0xd1b54a32d192ed03_u64;
++        for _ in 0..2_000 {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            let len = state as usize % 1025;
++            let offset = (state >> 20) as usize % 32;
++            let mut storage = vec![0; offset + len + 32];
++            for _ in 0..(state >> 32) % 9 {
++                state ^= state << 13;
++                state ^= state >> 7;
++                state ^= state << 17;
++                if len != 0 {
++                    storage[offset + state as usize % len] = (state >> 40) as u8;
++                }
++            }
++            let data = &storage[offset..offset + len];
++            assert_eq!(
++                bitmap_has_nonzero_bytes(data),
++                data.iter().any(|&byte| byte != 0)
++            );
++        }
++    }
++}
+diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
+index 4239845..134296c 100644
+--- a/render/wgpu/src/buffer_pool.rs
++++ b/render/wgpu/src/buffer_pool.rs
+@@ -1,17 +1,57 @@
+ use crate::descriptors::Descriptors;
+ use crate::globals::Globals;
+-use fnv::FnvHashMap;
++use lru::LruCache;
+ use std::fmt::{Debug, Formatter};
++use std::num::NonZeroUsize;
+ use std::ops::Deref;
+ use std::sync::{Arc, Mutex, Weak};
+ 
+-type PoolInner<T> = Mutex<Vec<T>>;
+ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> Type>;
+ 
+-#[derive(Debug, Default)]
++// Counts logical bytes in idle textures only. It does not bound checked-out
++// textures, driver allocation overhead, or resources still referenced by the GPU.
++const MAX_CACHED_TEXTURE_BYTES: u64 = 192 * 1024 * 1024;
++const MAX_TEXTURE_KEYS: usize = 512;
++const MAX_GLOBALS_KEYS: usize = 128;
++
++#[derive(Debug)]
++struct TextureCacheBudget {
++    cached_bytes: u64,
++    max_bytes: u64,
++}
++
++// wgpu exposes the copy size per block for formats with a known layout. For
++// formats with implementation-defined or combined/multiplanar layouts, decline
++// to cache rather than undercount. The result excludes driver-specific padding.
++fn texture_byte_size(
++    size: wgpu::Extent3d,
++    format: wgpu::TextureFormat,
++    sample_count: u32,
++) -> Option<u64> {
++    let (block_width, block_height) = format.block_dimensions();
++    let block_bytes = u64::from(format.block_copy_size(None)?);
++    u64::from(size.width)
++        .div_ceil(u64::from(block_width))
++        .checked_mul(u64::from(size.height).div_ceil(u64::from(block_height)))?
++        .checked_mul(u64::from(size.depth_or_array_layers))?
++        .checked_mul(block_bytes)?
++        .checked_mul(u64::from(sample_count))
++}
++
++#[derive(Debug)]
+ pub struct TexturePool {
+-    pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
+-    globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
++    pools: LruCache<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
++    globals_cache: LruCache<GlobalsKey, Arc<Globals>>,
++    budget: Arc<Mutex<TextureCacheBudget>>,
++}
++
++impl Default for TexturePool {
++    fn default() -> Self {
++        Self::with_budget(Arc::new(Mutex::new(TextureCacheBudget {
++            cached_bytes: 0,
++            max_bytes: MAX_CACHED_TEXTURE_BYTES,
++        })))
++    }
+ }
+ 
+ impl TexturePool {
+@@ -19,6 +59,19 @@ impl TexturePool {
+         Default::default()
+     }
+ 
++    fn with_budget(budget: Arc<Mutex<TextureCacheBudget>>) -> Self {
++        Self {
++            pools: LruCache::new(NonZeroUsize::new(MAX_TEXTURE_KEYS).unwrap()),
++            globals_cache: LruCache::new(NonZeroUsize::new(MAX_GLOBALS_KEYS).unwrap()),
++            budget,
++        }
++    }
++
++    // Main and offscreen pools belonging to one renderer share this budget.
++    pub fn with_shared_budget(&self) -> Self {
++        Self::with_budget(Arc::clone(&self.budget))
++    }
++
+     pub fn get_texture(
+         &mut self,
+         descriptors: &Descriptors,
+@@ -33,7 +86,7 @@ impl TexturePool {
+             format,
+             sample_count,
+         };
+-        let pool = self.pools.entry(key).or_insert_with(|| {
++        if !self.pools.contains(&key) {
+             let label = if cfg!(feature = "render_debug_labels") {
+                 use std::sync::atomic::{AtomicU32, Ordering};
+                 static ID_COUNT: AtomicU32 = AtomicU32::new(0);
+@@ -42,22 +95,32 @@ impl TexturePool {
+             } else {
+                 None
+             };
+-            BufferPool::new(Box::new(move |descriptors, _description| {
+-                let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
+-                    label: label.as_deref(),
+-                    size,
+-                    mip_level_count: 1,
+-                    sample_count,
+-                    dimension: wgpu::TextureDimension::D2,
+-                    format,
+-                    view_formats: &[format],
+-                    usage,
+-                });
+-                let view = texture.create_view(&Default::default());
+-                (texture, view)
+-            }))
+-        });
+-        pool.take(descriptors, AlwaysCompatible)
++            let bytes = texture_byte_size(size, format, sample_count);
++            let pool = BufferPool::new_budgeted(
++                Box::new(move |descriptors, _description| {
++                    let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
++                        label: label.as_deref(),
++                        size,
++                        mip_level_count: 1,
++                        sample_count,
++                        dimension: wgpu::TextureDimension::D2,
++                        format,
++                        view_formats: &[format],
++                        usage,
++                    });
++                    let view = texture.create_view(&Default::default());
++                    (texture, view)
++                }),
++                Arc::clone(&self.budget),
++                bytes,
++            );
++            // Eviction drops that pool's idle textures and releases their charge.
++            self.pools.put(key, pool);
++        }
++        self.pools
++            .get(&key)
++            .expect("Texture pool was just inserted")
++            .take(descriptors, AlwaysCompatible)
+     }
+ 
+     pub fn get_globals(
+@@ -66,20 +129,21 @@ impl TexturePool {
+         viewport_width: u32,
+         viewport_height: u32,
+     ) -> Arc<Globals> {
+-        self.globals_cache
+-            .entry(GlobalsKey {
+-                viewport_width,
+-                viewport_height,
+-            })
+-            .or_insert_with(|| {
+-                Arc::new(Globals::new(
+-                    &descriptors.device,
+-                    &descriptors.bind_layouts.globals,
+-                    viewport_width,
+-                    viewport_height,
+-                ))
+-            })
+-            .clone()
++        let key = GlobalsKey {
++            viewport_width,
++            viewport_height,
++        };
++        if let Some(globals) = self.globals_cache.get(&key) {
++            return Arc::clone(globals);
++        }
++        let globals = Arc::new(Globals::new(
++            &descriptors.device,
++            &descriptors.bind_layouts.globals,
++            viewport_width,
++            viewport_height,
++        ));
++        self.globals_cache.put(key, Arc::clone(&globals));
++        globals
+     }
+ }
+ 
+@@ -120,6 +184,64 @@ impl BufferDescription for AlwaysCompatible {
+     }
+ }
+ 
++#[derive(Debug)]
++struct PoolBudget<T> {
++    shared: Arc<Mutex<TextureCacheBudget>>,
++    bytes_per_item: Option<u64>,
++    item_bytes: Option<fn(&T) -> u64>,
++}
++
++impl<T> PoolBudget<T> {
++    fn bytes_for(&self, item: &T) -> Option<u64> {
++        self.item_bytes
++            .map(|measure| measure(item))
++            .or(self.bytes_per_item)
++    }
++}
++
++struct PoolInner<T> {
++    available: Mutex<Vec<T>>,
++    budget: Option<PoolBudget<T>>,
++}
++
++impl<T> PoolInner<T> {
++    // All budgeted operations acquire the shared budget before the pool lock.
++    // Unbudgeted buffer pools use only the pool lock.
++    fn with_available<R>(
++        &self,
++        f: impl FnOnce(&mut Vec<T>, Option<(&mut TextureCacheBudget, &PoolBudget<T>)>) -> R,
++    ) -> R {
++        if let Some(budget) = &self.budget {
++            let mut shared = budget.shared.lock().expect("Texture budget lock poisoned");
++            let mut available = self.available.lock().expect("Pool lock poisoned");
++            f(&mut available, Some((&mut shared, budget)))
++        } else {
++            let mut available = self.available.lock().expect("Pool lock poisoned");
++            f(&mut available, None)
++        }
++    }
++}
++
++impl<T> Drop for PoolInner<T> {
++    fn drop(&mut self) {
++        if let Some(budget) = &self.budget {
++            let mut shared = budget.shared.lock().expect("Texture budget lock poisoned");
++            let bytes = self
++                .available
++                .get_mut()
++                .expect("Pool lock poisoned")
++                .iter()
++                .filter_map(|item| budget.bytes_for(item))
++                .try_fold(0u64, u64::checked_add)
++                .expect("Pool charge overflow");
++            shared.cached_bytes = shared
++                .cached_bytes
++                .checked_sub(bytes)
++                .expect("Pool charge underflow");
++        }
++    }
++}
++
+ pub struct BufferPool<Type, Description: BufferDescription> {
+     available: Arc<PoolInner<(Type, Description)>>,
+     constructor: Constructor<Type, Description>,
+@@ -134,7 +256,50 @@ impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Descriptio
+ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+     pub fn new(constructor: Constructor<Type, Description>) -> Self {
+         Self {
+-            available: Arc::new(Mutex::new(vec![])),
++            available: Arc::new(PoolInner {
++                available: Mutex::new(vec![]),
++                budget: None,
++            }),
++            constructor,
++        }
++    }
++
++    fn new_budgeted(
++        constructor: Constructor<Type, Description>,
++        shared: Arc<Mutex<TextureCacheBudget>>,
++        bytes_per_item: Option<u64>,
++    ) -> Self {
++        Self {
++            available: Arc::new(PoolInner {
++                available: Mutex::new(vec![]),
++                budget: Some(PoolBudget {
++                    shared,
++                    bytes_per_item,
++                    item_bytes: None,
++                }),
++            }),
++            constructor,
++        }
++    }
++
++    /// Limit logical bytes of idle entries; checked-out entries are unaffected.
++    pub fn new_bounded(
++        constructor: Constructor<Type, Description>,
++        max_bytes: u64,
++        item_bytes: fn(&(Type, Description)) -> u64,
++    ) -> Self {
++        Self {
++            available: Arc::new(PoolInner {
++                available: Mutex::new(vec![]),
++                budget: Some(PoolBudget {
++                    shared: Arc::new(Mutex::new(TextureCacheBudget {
++                        cached_bytes: 0,
++                        max_bytes,
++                    })),
++                    bytes_per_item: None,
++                    item_bytes: Some(item_bytes),
++                }),
++            }),
+             constructor,
+         }
+     }
+@@ -144,29 +309,43 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+         descriptors: &Descriptors,
+         description: Description,
+     ) -> PoolEntry<Type, Description> {
+-        let mut guard = self
+-            .available
+-            .lock()
+-            .expect("Should not be able to lock recursively");
+-        let mut best: Option<(Description::Cost, usize)> = None;
+-        for i in 0..guard.len() {
+-            if let Some(cost) = description.cost_to_use(&guard[i].1) {
+-                if let Some(best) = &mut best {
+-                    if best.0 > cost {
+-                        *best = (cost, i);
++        self.take_with(description, |description| {
++            (self.constructor)(descriptors, description)
++        })
++    }
++
++    fn take_with(
++        &self,
++        description: Description,
++        construct: impl FnOnce(&Description) -> Type,
++    ) -> PoolEntry<Type, Description> {
++        let reused = self.available.with_available(|available, budget| {
++            let mut best: Option<(Description::Cost, usize)> = None;
++            for (i, (_, candidate)) in available.iter().enumerate() {
++                if let Some(cost) = description.cost_to_use(candidate) {
++                    if best.as_ref().is_none_or(|(best_cost, _)| &cost < best_cost) {
++                        best = Some((cost, i));
+                     }
+-                } else if best.is_none() {
+-                    best = Some((cost, i));
+                 }
+             }
+-        }
+-
+-        let (item, used_description) = if let Some((_, best)) = best {
+-            guard.swap_remove(best)
+-        } else {
+-            let item = (self.constructor)(descriptors, &description);
++            best.map(|(_, index)| {
++                let item = available.swap_remove(index);
++                if let Some((budget, charge)) = budget
++                    && let Some(bytes) = charge.bytes_for(&item)
++                {
++                    budget.cached_bytes = budget
++                        .cached_bytes
++                        .checked_sub(bytes)
++                        .expect("Pool charge underflow");
++                }
++                item
++            })
++        });
++        // Construct outside the locks, including when the pool is empty.
++        let (item, used_description) = reused.unwrap_or_else(|| {
++            let item = construct(&description);
+             (item, description)
+-        };
++        });
+         PoolEntry {
+             item: Some(item),
+             description: used_description,
+@@ -198,12 +377,36 @@ where
+ 
+ impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description> {
+     fn drop(&mut self) {
++        // A failed mapping may leave a buffer pending; do not recycle during unwind.
++        if std::thread::panicking() {
++            return;
++        }
++
+         if let Some(item) = self.item.take()
+             && let Some(pool) = self.pool.upgrade()
+         {
+-            pool.lock()
+-                .expect("Should not be able to lock recursively")
+-                .push((item, self.description.clone()))
++            let mut returned = Some((item, self.description.clone()));
++            pool.with_available(|available, budget| {
++                let cache = match budget {
++                    Some((budget, charge)) => {
++                        if let Some(bytes) =
++                            charge.bytes_for(returned.as_ref().expect("Returned item exists"))
++                            && bytes <= budget.max_bytes - budget.cached_bytes
++                        {
++                            budget.cached_bytes += bytes;
++                            true
++                        } else {
++                            false
++                        }
++                    }
++                    None => true,
++                };
++                if cache {
++                    available.push(returned.take().expect("Returned item exists"));
++                }
++            });
++            // A rejected resource is dropped only after both locks are released.
++            drop(returned);
+         }
+     }
+ }
+@@ -215,3 +418,294 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
+         self.item.as_ref().expect("Item should exist until dropped")
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Barrier;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::thread;
++
++    fn budget(max_bytes: u64) -> Arc<Mutex<TextureCacheBudget>> {
++        Arc::new(Mutex::new(TextureCacheBudget {
++            cached_bytes: 0,
++            max_bytes,
++        }))
++    }
++
++    fn cached(budget: &Arc<Mutex<TextureCacheBudget>>) -> u64 {
++        budget.lock().unwrap().cached_bytes
++    }
++
++    fn pool(
++        budget: &Arc<Mutex<TextureCacheBudget>>,
++        bytes: Option<u64>,
++    ) -> BufferPool<usize, AlwaysCompatible> {
++        BufferPool::new_budgeted(Box::new(|_, _| 0), Arc::clone(budget), bytes)
++    }
++
++    #[test]
++    fn multiple_instances_checkout_and_shared_budget() {
++        let budget = budget(24);
++        let first = pool(&budget, Some(8));
++        let second = pool(&budget, Some(8));
++        let a = first.take_with(AlwaysCompatible, |_| 1);
++        let b = first.take_with(AlwaysCompatible, |_| 2);
++        let c = first.take_with(AlwaysCompatible, |_| 3);
++        let d = second.take_with(AlwaysCompatible, |_| 4);
++        drop(a);
++        drop(b);
++        drop(c);
++        assert_eq!(cached(&budget), 24);
++        drop(d);
++        assert_eq!(cached(&budget), 24);
++        let reused = first.take_with(AlwaysCompatible, |_| panic!("should reuse"));
++        assert_eq!(cached(&budget), 16);
++        let other = second.take_with(AlwaysCompatible, |_| 5);
++        drop(other);
++        assert_eq!(cached(&budget), 24);
++        drop(reused);
++        assert_eq!(cached(&budget), 24);
++        drop(first);
++        assert_eq!(cached(&budget), 8);
++        drop(second);
++        assert_eq!(cached(&budget), 0);
++    }
++
++    #[test]
++    fn oversize_unknown_and_dropped_pool_are_not_cached() {
++        let budget = budget(8);
++        let oversized = pool(&budget, Some(9));
++        let unknown = pool(&budget, None);
++        drop(oversized.take_with(AlwaysCompatible, |_| 1));
++        drop(unknown.take_with(AlwaysCompatible, |_| 2));
++        assert_eq!(cached(&budget), 0);
++        let normal = pool(&budget, Some(8));
++        let returned = normal.take_with(AlwaysCompatible, |_| 3);
++        drop(normal);
++        drop(returned);
++        assert_eq!(cached(&budget), 0);
++    }
++
++    #[test]
++    fn normal_buffer_pool_remains_unbudgeted() {
++        let normal = BufferPool::new(Box::new(|_, _| 0usize));
++        let a = normal.take_with(AlwaysCompatible, |_| 1);
++        let b = normal.take_with(AlwaysCompatible, |_| 2);
++        drop(a);
++        drop(b);
++        let a = normal.take_with(AlwaysCompatible, |_| panic!("should reuse"));
++        let b = normal.take_with(AlwaysCompatible, |_| panic!("should reuse"));
++        assert_eq!((*a, *b), (1, 2));
++    }
++
++    #[test]
++    fn format_size_covers_blocks_layers_samples_and_overflow() {
++        let size = wgpu::Extent3d {
++            width: 5,
++            height: 7,
++            depth_or_array_layers: 2,
++        };
++        assert_eq!(
++            texture_byte_size(size, wgpu::TextureFormat::Rgba16Float, 4),
++            Some(5 * 7 * 2 * 8 * 4)
++        );
++        assert_eq!(
++            texture_byte_size(size, wgpu::TextureFormat::Stencil8, 1),
++            Some(5 * 7 * 2)
++        );
++        assert_eq!(
++            texture_byte_size(size, wgpu::TextureFormat::Bc1RgbaUnorm, 1),
++            Some(2 * 2 * 2 * 8)
++        );
++        assert_eq!(
++            texture_byte_size(size, wgpu::TextureFormat::Depth24Plus, 1),
++            None
++        );
++        let huge = wgpu::Extent3d {
++            width: u32::MAX,
++            height: u32::MAX,
++            depth_or_array_layers: u32::MAX,
++        };
++        assert_eq!(
++            texture_byte_size(huge, wgpu::TextureFormat::Rgba16Float, 4),
++            None
++        );
++    }
++
++    #[test]
++    fn renderer_pools_share_their_budget_but_other_renderers_do_not() {
++        let first = TexturePool::new();
++        let second = first.with_shared_budget();
++        let other_renderer = TexturePool::new();
++        assert!(Arc::ptr_eq(&first.budget, &second.budget));
++        assert!(!Arc::ptr_eq(&first.budget, &other_renderer.budget));
++        assert_eq!(first.budget.lock().unwrap().max_bytes, 192 * 1024 * 1024);
++    }
++
++    #[test]
++    fn concurrent_returns_and_checkouts_keep_accounting_consistent() {
++        let budget = budget(16 * 8);
++        let first = pool(&budget, Some(8));
++        let second = pool(&budget, Some(8));
++        let barrier = Arc::new(Barrier::new(5));
++        let mut threads = Vec::new();
++        for _ in 0..4 {
++            let entries: Vec<_> = (0..32)
++                .map(|i| first.take_with(AlwaysCompatible, |_| i))
++                .collect();
++            let barrier = Arc::clone(&barrier);
++            threads.push(thread::spawn(move || {
++                barrier.wait();
++                drop(entries);
++            }));
++        }
++        barrier.wait();
++        for i in 0..1000 {
++            drop(second.take_with(AlwaysCompatible, |_| i));
++        }
++        for thread in threads {
++            thread.join().unwrap();
++        }
++        let first_count = first.available.available.lock().unwrap().len() as u64;
++        let second_count = second.available.available.lock().unwrap().len() as u64;
++        assert_eq!(cached(&budget), (first_count + second_count) * 8);
++        assert!(cached(&budget) <= 16 * 8);
++        drop(first);
++        drop(second);
++        assert_eq!(cached(&budget), 0);
++    }
++
++    #[test]
++    fn lru_eviction_releases_idle_charge_but_preserves_borrowed_items() {
++        let budget = budget(16);
++        let mut pools = LruCache::new(NonZeroUsize::new(1).unwrap());
++        let first = pool(&budget, Some(8));
++        let idle = first.take_with(AlwaysCompatible, |_| 1);
++        let borrowed = first.take_with(AlwaysCompatible, |_| 2);
++        drop(idle);
++        pools.put(1, first);
++        assert_eq!(cached(&budget), 8);
++        pools.put(2, pool(&budget, Some(8)));
++        assert_eq!(cached(&budget), 0);
++        assert_eq!(*borrowed, 2);
++        drop(borrowed);
++        assert_eq!(cached(&budget), 0);
++        let texture_pool = TexturePool::new();
++        assert_eq!(texture_pool.pools.cap().get(), MAX_TEXTURE_KEYS);
++        assert_eq!(texture_pool.globals_cache.cap().get(), MAX_GLOBALS_KEYS);
++    }
++
++    #[test]
++    fn rejected_items_are_dropped_after_locks_are_released() {
++        struct CheckLocks {
++            shared: Arc<Mutex<TextureCacheBudget>>,
++            available: Weak<PoolInner<(CheckLocks, AlwaysCompatible)>>,
++        }
++        impl Drop for CheckLocks {
++            fn drop(&mut self) {
++                assert!(self.shared.try_lock().is_ok());
++                if let Some(pool) = self.available.upgrade() {
++                    assert!(pool.available.try_lock().is_ok());
++                }
++            }
++        }
++        let shared = budget(0);
++        let pool = BufferPool::new_budgeted(
++            Box::new(|_, _| panic!("unused")),
++            Arc::clone(&shared),
++            Some(8),
++        );
++        let item = pool.take_with(AlwaysCompatible, |_| CheckLocks {
++            shared: Arc::clone(&shared),
++            available: Arc::downgrade(&pool.available),
++        });
++        drop(item);
++        assert_eq!(cached(&shared), 0);
++    }
++
++    #[test]
++    fn panicking_entries_are_discarded_instead_of_reused() {
++        let cache = budget(8);
++        let pool = pool(&cache, Some(8));
++        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            let _entry = pool.take_with(AlwaysCompatible, |_| 1);
++            panic!("simulated failed readback");
++        }));
++        assert!(result.is_err());
++        assert_eq!(cached(&cache), 0);
++
++        let fresh = pool.take_with(AlwaysCompatible, |_| 2);
++        assert_eq!(*fresh, 2);
++        drop(fresh);
++        assert_eq!(cached(&cache), 8);
++    }
++
++    #[test]
++    fn variable_sized_entries_charge_the_actual_cached_resource() {
++        #[derive(Clone, Debug)]
++        struct Size(u64);
++
++        impl BufferDescription for Size {
++            type Cost = u64;
++
++            fn cost_to_use(&self, other: &Self) -> Option<u64> {
++                other.0.checked_sub(self.0)
++            }
++        }
++
++        let pool =
++            BufferPool::new_bounded(Box::new(|_, _| 0u64), 64, |(allocated, _): &(u64, Size)| {
++                *allocated
++            });
++        let budget = Arc::clone(&pool.available.budget.as_ref().unwrap().shared);
++        drop(pool.take_with(Size(48), |_| 48));
++        assert_eq!(cached(&budget), 48);
++
++        // Reusing a larger item for a smaller request still charges its actual size.
++        let reused = pool.take_with(Size(16), |_| panic!("should reuse"));
++        assert_eq!(*reused, 48);
++        assert_eq!(cached(&budget), 0);
++        drop(pool.take_with(Size(32), |_| 32));
++        assert_eq!(cached(&budget), 32);
++        drop(reused);
++        assert_eq!(cached(&budget), 32);
++
++        drop(pool.take_with(Size(65), |_| 65));
++        assert_eq!(cached(&budget), 32);
++        let smaller = pool.take_with(Size(31), |_| panic!("should reuse"));
++        assert_eq!(*smaller, 32);
++        drop(smaller);
++        drop(pool);
++        assert_eq!(cached(&budget), 0);
++    }
++
++    #[test]
++    fn rejected_items_drop_and_a_borrow_survives_eviction() {
++        #[derive(Debug)]
++        struct CountDrop(Arc<AtomicUsize>);
++        impl Drop for CountDrop {
++            fn drop(&mut self) {
++                self.0.fetch_add(1, Ordering::SeqCst);
++            }
++        }
++        let drops = Arc::new(AtomicUsize::new(0));
++        let budget = budget(8);
++        let p = BufferPool::new_budgeted(
++            Box::new(|_, _| panic!("unused")),
++            Arc::clone(&budget),
++            Some(8),
++        );
++        let a = p.take_with(AlwaysCompatible, |_| CountDrop(Arc::clone(&drops)));
++        let b = p.take_with(AlwaysCompatible, |_| CountDrop(Arc::clone(&drops)));
++        drop(a);
++        drop(b);
++        assert_eq!(drops.load(Ordering::SeqCst), 1);
++        let borrowed = p.take_with(AlwaysCompatible, |_| panic!("should reuse"));
++        assert_eq!(cached(&budget), 0);
++        drop(p);
++        assert_eq!(drops.load(Ordering::SeqCst), 1);
++        drop(borrowed);
++        assert_eq!(drops.load(Ordering::SeqCst), 2);
++    }
++}
+diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
+index b6fc744..4598f6d 100644
+--- a/render/wgpu/src/lib.rs
++++ b/render/wgpu/src/lib.rs
+@@ -233,7 +233,19 @@ impl QueueSyncHandle {
+                         depth_or_array_layers: 1,
+                     },
+                 );
++                #[cfg(not(target_family = "wasm"))]
++                let submission_started = std::time::Instant::now();
+                 let index = frame.submit_direct(&descriptors);
++                #[cfg(not(target_family = "wasm"))]
++                {
++                    let elapsed = submission_started.elapsed();
++                    if elapsed >= std::time::Duration::from_millis(40) {
++                        tracing::warn!(
++                            "Slow bitmap readback submission: {}x{}; CPU wall time={elapsed:?}",
++                            copy_area.width(), copy_area.height()
++                        );
++                    }
++                }
+ 
+                 let image = capture_image(
+                     &descriptors.device,
+diff --git a/render/wgpu/src/mesh.rs b/render/wgpu/src/mesh.rs
+index bb2058f..76bf94d 100644
+--- a/render/wgpu/src/mesh.rs
++++ b/render/wgpu/src/mesh.rs
+@@ -141,6 +141,7 @@ pub enum PendingDrawType {
+     },
+     Bitmap {
+         binds: BitmapBinds,
++        texture: wgpu::Texture,
+     },
+ }
+ 
+@@ -189,6 +190,7 @@ impl PendingDrawType {
+ 
+         Some(PendingDrawType::Bitmap {
+             binds: binds.clone(),
++            texture: texture.texture.clone(),
+         })
+     }
+ 
+@@ -235,7 +237,7 @@ impl PendingDrawType {
+                     });
+                 DrawType::Gradient { bind_group }
+             }
+-            PendingDrawType::Bitmap { binds } => DrawType::Bitmap { binds },
++            PendingDrawType::Bitmap { binds, texture } => DrawType::Bitmap { binds, texture },
+         }
+     }
+ }
+@@ -244,7 +246,7 @@ impl PendingDrawType {
+ pub enum DrawType {
+     Color,
+     Gradient { bind_group: wgpu::BindGroup },
+-    Bitmap { binds: BitmapBinds },
++    Bitmap { binds: BitmapBinds, texture: wgpu::Texture },
+ }
+ 
+ #[derive(Debug)]
+diff --git a/render/wgpu/src/surface/commands.rs b/render/wgpu/src/surface/commands.rs
+index 334384e..bf5e0ea 100644
+--- a/render/wgpu/src/surface/commands.rs
++++ b/render/wgpu/src/surface/commands.rs
+@@ -453,7 +453,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+                         }
+                     });
+                 }
+-                DrawType::Bitmap { binds } => {
++                DrawType::Bitmap { binds, .. } => {
+                     self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
+                         DrawCommand::RenderTexture {
+                             _texture: None,
+diff --git a/render/wgpu/src/surface/target.rs b/render/wgpu/src/surface/target.rs
+index 5082d73..05e5870 100644
+--- a/render/wgpu/src/surface/target.rs
++++ b/render/wgpu/src/surface/target.rs
+@@ -233,7 +233,8 @@ impl CommandTarget {
+         };
+ 
+         let (frame_buffer, resolve_buffer) =
+-            if let RenderTargetMode::ExistingWithColor(texture, _) = &render_target_mode {
++            if let RenderTargetMode::ExistingWithColor(texture, _)
++            | RenderTargetMode::ExistingWithTexture(texture) = &render_target_mode {
+                 if sample_count > 1 {
+                     (
+                         make_pooled_frame_buffer(),
+@@ -292,6 +293,21 @@ impl CommandTarget {
+                     size,
+                 );
+             }
++        } else if let RenderTargetMode::ExistingWithTexture(texture) = &render_target_mode {
++            if sample_count > 1 {
++                // The multisampled frame buffer has to start out as a copy of the
++                // existing texture, so that the resolve finishing each pass keeps the
++                // pixels this draw does not touch. The texture is the resolve target
++                // itself, so there is no separate resolve buffer and no copy back.
++                run_copy_pipeline(
++                    descriptors,
++                    format,
++                    frame_buffer.texture.view(),
++                    &texture.create_view(&Default::default()),
++                    sample_count,
++                    encoder,
++                );
++            }
+         }
+ 
+         Self {
+diff --git a/render/wgpu/src/utils.rs b/render/wgpu/src/utils.rs
+index 52b14a4..53533a5 100644
+--- a/render/wgpu/src/utils.rs
++++ b/render/wgpu/src/utils.rs
+@@ -127,6 +127,36 @@ impl BufferDescription for BufferDimensions {
+     }
+ }
+ 
++fn check_buffer_mapping_result<E: std::fmt::Display>(result: Result<(), E>) {
++    if let Err(error) = result {
++        panic!("wgpu error: buffer readback mapping failed: {error}");
++    }
++}
++
++#[cfg(test)]
++mod molehero_buffer_mapping_tests {
++    use super::check_buffer_mapping_result;
++
++    #[test]
++    fn accepts_successful_mapping() {
++        check_buffer_mapping_result::<&str>(Ok(()));
++    }
++
++    #[test]
++    #[should_panic(expected = "wgpu error: buffer readback mapping failed: test mapping error")]
++    fn reports_mapping_error() {
++        check_buffer_mapping_result(Err("test mapping error"));
++    }
++}
++
++struct UnmapOnDrop<'a>(&'a wgpu::Buffer);
++
++impl Drop for UnmapOnDrop<'_> {
++    fn drop(&mut self) {
++        self.0.unmap();
++    }
++}
++
+ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
+     device: &wgpu::Device,
+     buffer: &wgpu::Buffer,
+@@ -134,10 +164,13 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
+     index: Option<wgpu::SubmissionIndex>,
+     with_rgba: F,
+ ) -> R {
++    // These are CPU wall times, not measurements of GPU execution.
++    #[cfg(not(target_family = "wasm"))]
++    let readback_started = std::time::Instant::now();
+     let (sender, receiver) = std::sync::mpsc::channel();
+     let buffer_slice = buffer.slice(..);
+     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
+-        sender.send(result).unwrap();
++        let _ = sender.send(result);
+     });
+     device
+         .poll(wgpu::PollType::Wait {
+@@ -145,13 +178,30 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
+             timeout: None,
+         })
+         .expect("Device must not fail to poll");
+-    let _ = receiver.recv().expect("MPSC channel must not fail");
++    check_buffer_mapping_result(receiver.recv().expect("MPSC channel must not fail"));
++    #[cfg(not(target_family = "wasm"))]
++    let mapping_wait = readback_started.elapsed();
++    // Declare the guard first so mapped views are dropped before unmapping,
++    // including when the callback unwinds.
++    let _unmap = UnmapOnDrop(buffer);
+     let map = buffer_slice
+         .get_mapped_range()
+         .expect("Buffer slice must be mappable");
+-    let result = with_rgba(&map, dimensions.padded_bytes_per_row);
++    let result = with_rgba(
++        &map[..dimensions.size() as usize],
++        dimensions.padded_bytes_per_row,
++    );
+     drop(map);
+-    buffer.unmap();
++    #[cfg(not(target_family = "wasm"))]
++    {
++        let elapsed = readback_started.elapsed();
++        if elapsed >= std::time::Duration::from_millis(40) {
++            tracing::warn!(
++                "Slow bitmap readback: {}x{}; CPU wall time={elapsed:?}, mapping wait={mapping_wait:?}, pixel processing={:?}",
++                dimensions.width, dimensions.height, elapsed.saturating_sub(mapping_wait)
++            );
++        }
++    }
+     result
+ }
+ 

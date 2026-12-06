@@ -1,198 +1,49 @@
-<p align="center">
-  <a href="https://ruffle.rs"><img alt="Ruffle" src="https://ruffle.rs/logo.svg" /></a>
-</p>
-<p align="center">
-  <a href="https://github.com/ruffle-rs/ruffle/actions"><img alt="Rust Build Status" src="https://img.shields.io/github/actions/workflow/status/ruffle-rs/ruffle/test_rust.yml?label=Rust%20Build&logo=github&branch=master" /></a>
-  <a href="https://github.com/ruffle-rs/ruffle/actions/workflows/test_web.yml"><img alt="Web Build Status" src="https://img.shields.io/github/actions/workflow/status/ruffle-rs/ruffle/test_web.yml?label=Web%20Build&logo=github&branch=master" /></a>
-  <a href="https://discord.gg/ruffle"><img alt="Ruffle Discord" src="https://img.shields.io/discord/610531541889581066?label=&color=7389d8&labelColor=6a7ec2&logoColor=ffffff&logo=discord" /></a>
-  <a href="https://crowdin.com/project/ruffle"><img alt="Ruffle translations" src="https://badges.crowdin.net/ruffle/localized.svg" /></a>
-  <br />
-  <a href="https://addons.mozilla.org/en-US/firefox/addon/ruffle_rs/"><img alt="Firefox Extension" src="https://img.shields.io/amo/v/ruffle_rs?logo=firefoxbrowser&logoColor=white&label=firefox" /></a>
-  <a href="https://chromewebstore.google.com/detail/ruffle-flash-emulator/donbcfbmhbcapadipfkeojnmajbakjdc"><img alt="Chrome Extension" src="https://img.shields.io/chrome-web-store/v/donbcfbmhbcapadipfkeojnmajbakjdc?logo=googlechrome&logoColor=white&label=chrome" /></a>
-  <a href="https://flathub.org/apps/rs.ruffle.Ruffle"><img alt="Ruffle Flathub" src="https://img.shields.io/flathub/v/rs.ruffle.Ruffle?color=007acc&logo=flathub" /></a>
-  <a href="https://www.npmjs.com/package/@ruffle-rs/ruffle"><img alt="Ruffle npm" src="https://img.shields.io/npm/v/@ruffle-rs/ruffle?color=007acc&logo=npm" /></a>
-  <a href="https://aur.archlinux.org/packages/ruffle-nightly-bin"><img alt="Ruffle AUR" src="https://img.shields.io/aur/version/ruffle-nightly-bin?logo=archlinux" /></a>
-  <br />
-  <strong><a href="https://ruffle.rs">website</a> | <a href="https://ruffle.rs/demo">demo</a> | <a href="https://github.com/ruffle-rs/ruffle/releases">nightly builds</a> | <a href="https://github.com/ruffle-rs/ruffle/wiki">wiki</a></strong>
-</p>
+# MoleHero Ruffle Desktop
 
-# Ruffle
+基于 **Ruffle Desktop v0.8.0**（`lllcc666/ruffle` `molehero` 分支）与 **C++20 WebView2** 桌面宿主构建的《摩尔勇士》现代单 EXE 启动器。将生成的 `MoleHeroDesktop.exe` 放入原客户端目录即可自动加载同目录 `Client.swf`，支持原生 TCP 联机并复用 `%LOCALAPPDATA%\ruffle\SharedObjects` 既有存档。
 
-Ruffle is an Adobe Flash Player emulator written in the Rust programming language.
-Ruffle targets both the desktop and the web using WebAssembly.
+## 新会话 30 秒速览
 
-## Table of Contents
+1. **本地不存 Ruffle Rust 源码**：Rust 改动保存在 `docs/ruffle-*.patch`，在 GitHub Actions 上基于固定 `v0.8.0` 累积编译；本地仅编译 `launcher/client/` C++ 宿主并把运行时打入单 EXE。
+2. **先看版本横幅再看报错**：用户反馈实机问题时，第一时间核对 `%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\host.log` 的 `runtime-sha256` 与当前 [运行时兼容跟踪](docs/runtime-compatibility.md)。
+3. **直接用 GitHub 插件**：根目录已启用 Git Sparse-Checkout（`origin/molehero`），直接调用 `github_repo` / `github_run` / `github_api` / `github_task` 读写远端与追踪 CI。
 
-* [Project status](#project-status)
-* [Using Ruffle](#using-ruffle)
-* [Building from source](#building-from-source)
-  * [Prerequisites](#prerequisites)
-  * [Linux prerequisites](#linux-prerequisites)
-  * [Desktop](#desktop)
-    * [Build](#build)
-    * [macOS](#macos)
-  * [Web or Extension](#web-or-extension)
-  * [Android](#android)
-  * [Scanner](#scanner)
-  * [Exporter](#exporter)
-* [Structure](#structure)
-* [Sponsors](#sponsors)
-* [License](#license)
-* [Contributing](#contributing)
+## 当前交付（地图与战斗优化）
 
-## Project status
+- **最近已交付桌面包**：`摩尔勇士桌面版-内存与帧优化-f2c86bd1.exe`（对应 [artifacts/MoleHeroDesktop.exe](artifacts/MoleHeroDesktop.exe)，28,169,728 字节；宿主 SHA-256 `f7a1ae0c1b8f1cca5227fb938f09a240341990a1e9dd248dd890ad69a9932622`）。
+- **内嵌原生运行时**：配方 `f2c86bd1` / [Actions 47564808381](https://github.com/lllcc666/ruffle/actions/runs/47564808381)（原 `#01–#24` 补丁），运行时 SHA-256 `e2cb1f60442a6739167dd66ab37705fb5173e6c5a5a59795e684adff023aa74e`；托管编译、五项内嵌资源和 12 项原版输入基线已验证，实机收益待同场景量化。上一版 `bcdf47a5` 保留供对照。
+- **最新待托管编译配方（含原 `#25–#28` 诊断与修复 + 仓库瘦身）**：
+  - 原 28 份历史补丁已按目录域无损等价合并为 **6 份有序子系统补丁**（最终源码目录树哈希 100% 一致，消除跨补丁重复 hunk 冲突），包含透明 `HardLight` 除零修复、`currentLabels` 场景名分配省略，以及慢离屏绘制（`#27`）与慢位图读回（`#28`）分段 CPU 墙钟探针。
+  - 已移除废弃的 WASM WebView2 双重编译工作流、旧版纯 Win32 外壳与 `legacy` 脚本，并为 [build-ruffle-native.yml](.github/workflows/build-ruffle-native.yml) 增加 `workflow_dispatch` 手动触发入口，待远端仓库恢复 GitHub Actions 后即可一键构建新运行时并落地观察日志。
 
-Ruffle supports ActionScript 1, 2 and 3 pretty well, but it's still not finished by any means.
-Please report any issues in the [Issue Tracker](https://github.com/ruffle-rs/ruffle/issues).
+## 上一交付基线（第四版 · 显存与离屏优化）
 
-## Using Ruffle
+| 项 | 值 |
+|---|---|
+| 历史版本记录 | 对应客户端目录 `摩尔勇士桌面版-显存与离屏优化.exe`（28,157,440 字节，已被上方新版取代） |
+| 宿主 EXE SHA-256 | `a805fa822323890783820b008abfe4e2d29903af22e190768349a9ecd54a7f6d` |
+| 内嵌原生运行时 | `runtime/native/aa5b56dacfa819a7ebbe5394fdb7436fbc5b5500/`（历史已清理，27,661,824 字节） |
+| 运行时 SHA-256 | `c3f243a5945def7bcb08aa513a75d3a649ae9d3c2c724e7a668b8f603c7ff363` |
+| 配方提交 / CI | `aa5b56da` / [Run 47541923946](https://github.com/lllcc666/ruffle/actions/runs/47541923946)（17 份有序补丁） |
+| 验证状态 | 托管编译通过 + PE 内嵌资源（1001–1005）校验通过；待用户实机联机验证 |
 
-The easiest way to try out Ruffle is to visit the [web demo page](https://ruffle.rs/demo/), then click the "Select File" button to load a SWF file of your choice.
+## 仓库目录全景
 
-[Nightly builds](https://ruffle.rs/downloads#nightly-releases) of Ruffle are available for desktop and web platforms.
+| 目录 / 文件 | 用途 | Git / 清理说明 |
+|---|---|---|
+| [AGENTS.md](AGENTS.md) | 新会话入口：架构、Git/GitHub 插件、补丁铁律与交付边界 | 规范文档 |
+| [launcher/client/](launcher/client/README.md) | 现行 WebView2 C++20 桌面宿主、HTML UI、`RUFFLE-LICENSE.md` 与离线导航夹具 | 跟踪于 `molehero` |
+| [docs/](docs/runtime-compatibility.md) | 核心文档（开发指南、桌面说明、兼容跟踪）+ 6 份有序子系统补丁 `ruffle-*.patch`（无损涵盖原 `#01–#28`） | 文档与补丁 |
+| [docs/as3-reference/](docs/as3-reference/README.md) | 原版 SWF 定点反编译证据（28 个类 + AS3 分析报告） | `.gitignore` 本地只读证据 |
+| [docs/audit-data/](docs/audit-data/README.md) | 原版客户端全量静态清单、TSV 统计表（120 份）与输入基线 | `.gitignore` 本地只读数据 |
+| [docs/archive/](docs/archive/README.md) | 历史阶段文档与 2026-12-05 完整兼容流水账 | `.gitignore` 本地历史归档 |
+| [tools/](docs/development.md) | Actions 原生构建配方、补丁与本地 Cargo 校验脚本、工件安装器、PE 资源校验脚本 | 跟踪于 `molehero` |
+| [tools/audit/](tools/audit/README.md) | AS3 静态审计脚本、HardLight WGSL/像素校验器与独立回归夹具 | 跟踪于 `molehero` |
+| `runtime/` / `artifacts/` / `build/` | 活跃原生运行时、最新单 EXE、MSVC CMake 编译目录 | `.gitignore` 本地产物 |
 
-For more detailed instructions, see our [wiki page](https://github.com/ruffle-rs/ruffle/wiki/Using-Ruffle).
+## 文档导航
 
-## Building from source
-
-### Prerequisites
-
-* Latest stable channel of [Rust](https://www.rust-lang.org/tools/install)
-* Java, available on your PATH as `java` (required for building the library containing the builtin Flash classes for ActionScript 3)
-
-### Linux prerequisites
-
-The following are typical dependencies for Linux:
-
-* Ubuntu/Debian:
-  ```shell
-  sudo apt install pkg-config libasound2-dev libudev-dev libfontconfig-dev libfreetype6-dev libssl-dev default-jre-headless g++
-  ```
-
-* Fedora/RHEL:
-  ```shell
-  sudo dnf install pkgconf-pkg-config alsa-lib-devel systemd-devel fontconfig-devel freetype-devel openssl-devel java-latest-openjdk-headless gcc-c++
-  ```
-
-### Desktop
-
-#### Build
-
-Use the following command to build and run the desktop app:
-
-`cargo run --release --package=ruffle_desktop`
-
-To run a specific SWF file, pass the SWF path as an argument:
-
-`cargo run --release --package=ruffle_desktop -- test.swf`
-
-To build in debug mode, simply omit `--release` from the command.
-
-Desktop has a few optional features which you can specify via `--features`, comma separated:
-
-* `tracy`: Enables profiling to [Tracy](https://github.com/wolfpld/tracy).
-  You may need to expand the log filter to see everything, e.g. `RUST_LOG="warn,ruffle=debug"`
-* `tracy_images`: Enables Tracy frame captures.
-  Implies `tracy`.
-* `tracy_avm`: Enables profiling AVM execution with Tracy.
-  Implies `tracy`.
-* `render_debug_labels`: Enables debug labels during rendering, useful for debugging graphics with [renderdoc](https://renderdoc.org/) or similar.
-
-#### macOS
-
-Ruffle desktop can be built from our [Homebrew Tap](https://github.com/ruffle-rs/homebrew-ruffle/):
-
-`brew install --HEAD ruffle-rs/ruffle/ruffle`
-
-*Note: because it is HEAD-only, you'll need to run `brew upgrade --fetch-HEAD ruffle` each time you want to update.*
-
-### Web or Extension
-
-Follow [the instructions in the web directory](web/README.md#building-from-source) for building
-either the web or browser extension version of Ruffle.
-
-This project is tested with BrowserStack.
-
-### Android
-
-Follow the [instructions](https://github.com/ruffle-rs/ruffle-android/blob/main/CONTRIBUTING.md#building-from-source) in the `ruffle-android` project for building the Android application of Ruffle.
-
-### Scanner
-
-If you have a collection of "real world" SWFs to test against, the scanner may be used to benchmark
-ruffle's parsing capabilities.
-Provided with a folder and an output filename, it will attempt to read all of the Flash files and
-report on the success of such a task.
-
-`cargo run --release --package=ruffle_scanner -- scan folder/with/swfs/ results.csv`
-
-### Exporter
-
-If you have a SWF file and would like to capture an image of it, you may use the exporter tool.
-This currently requires hardware acceleration, but can be run headless (with no window).
-
-- `cargo run --release --package=exporter -- path/to/file.swf`
-- `cargo run --release --package=exporter -- path/to/file.swf path/to/screenshots --frames 5`
-
-## Structure
-
-- `core` - core emulator and common code
-- `swf` - SWF and ActionScript parser
-- `desktop` - desktop client (uses `wgpu-rs`)
-- `web` - web client and browser extension (uses `wasm-bindgen`)
-- `render` - various rendering backends for both desktop and web
-- `video` - video decoding backends
-- `flv` - Flash Video decoder
-- `wstr` - a Flash-compatible implementation of strings
-- `scanner` - a utility to bulk parse SWF files
-- `exporter` - a utility to generate PNG screenshots of a SWF file
-
-## Sponsors
-
-You can support the development of Ruffle via [GitHub Sponsors](https://github.com/sponsors/ruffle-rs).
-Your sponsorship will help to ensure the accessibility of Flash content for the future.
-Thank you!
-
-Sincere thanks to the diamond level sponsors of Ruffle:
-
-<p align="center">
-  <a href="https://www.newgrounds.com"><img src="https://ruffle.rs/sponsors/newgrounds.png" alt="Newgrounds.com"></a>
-  <a href="https://www.cpmstar.com"><img src="https://ruffle.rs/sponsors/cpmstar.png" alt="CPMStar"></a>
-  <a href="https://deepnight.net"><img src="https://ruffle.rs/sponsors/deepnight.png" alt="Sébastien Bénard"></a>
-  <a href="https://www.crazygames.com"><img src="https://ruffle.rs/sponsors/crazygames.png" alt="Crazy Games"></a>
-  <a href="https://www.coolmathgames.com"><img src="https://ruffle.rs/sponsors/coolmathgames.png" alt="Cool Math Games"></a>
-  <a href="https://www.nytimes.com/"><img src="https://ruffle.rs/sponsors/nyt.png" alt="The New York Times"></a>
-  <a href="https://www.armorgames.com/"><img src="https://ruffle.rs/sponsors/armorgames.png" alt="Armor Games"></a>
-  <a href="https://www.ondaeduca.com/"><img src="https://ruffle.rs/sponsors/ondaeduca.png" alt="Onda Educa"></a>
-  <a href="https://www.twoplayergames.org/"><img src="https://ruffle.rs/sponsors/twoplayergames.png" alt="TwoPlayerGames.org"></a>
-  <a href="https://www.wowgame.jp/"><img src="https://ruffle.rs/sponsors/wowgame.png" alt="wowgame.jp"></a>
-  <a href="http://kupogames.com/"><img src="https://ruffle.rs/sponsors/mattroszak.png" alt="Matt Roszak"></a>
-  <a href="https://www.dolldivine.com/"><img src="https://ruffle.rs/sponsors/dolldivine.png" alt="Doll Divine"></a>
-  <a href="https://movavi.com/"><img src="https://ruffle.rs/sponsors/movavi.svg" alt="Movavi"></a>
-  <a href="https://www.kongregate.com/"><img src="https://ruffle.rs/sponsors/kongregate.svg" alt="Kongregate"></a>
-  <a href="https://www.bubbleshooter.net/"><img src="https://ruffle.rs/sponsors/bubble-shooter.png" alt="Bubble Shooter"></a>
-  <a href="https://www.neopets.com/"><img src="https://ruffle.rs/sponsors/neopets.png" alt="Neopets"></a>
-</p>
-
-## License
-
-Ruffle is licensed under either of
-
-- Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
-- MIT License (http://opensource.org/licenses/MIT)
-
-at your option.
-
-Ruffle depends on third-party libraries under compatible licenses.
-See [LICENSE.md](LICENSE.md) for full information.
-
-### Contributing
-
-Ruffle welcomes contribution from everyone.
-See [CONTRIBUTING.md](CONTRIBUTING.md) for help getting started.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in the work by you shall be dual licensed as above, without any
-additional terms or conditions.
-
-The entire Ruffle community, including the chat room and GitHub project, is expected to abide by the [Code of Conduct](https://www.rust-lang.org/policies/code-of-conduct) that the Rust project itself follows.
+- [AGENTS.md](AGENTS.md) — 新会话必读规则与快速分流
+- [docs/development.md](docs/development.md) — GitHub 插件查询、补丁累积预演、Actions 取包与 CMake 编译全流程
+- [docs/runtime-compatibility.md](docs/runtime-compatibility.md) — 兼容问题总览、28 份补丁冲突矩阵、日志排查法与下一步候选
+- [docs/desktop-webview2-client.md](docs/desktop-webview2-client.md) — WebView2 宿主协议、PE 资源、命令行参数与版本演进

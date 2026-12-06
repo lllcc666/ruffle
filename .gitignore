@@ -19,3 +19,14 @@ RECOVER_*.fla
 
 # A developers local Flash Player harness config
 .flash_players.toml
+
+# MoleHero local build outputs, downloaded runtimes, tools, and static audit data
+/build/
+/runtime/
+/artifacts/
+/tools/ffdec/
+/tools/dependencies/webview2-*/
+/docs/audit-data/
+/docs/as3-reference/
+/docs/archive/
+/.dsh-ops/
