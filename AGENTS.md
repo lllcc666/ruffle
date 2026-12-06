@@ -4,7 +4,7 @@
 
 1. **Ruffle 原生运行时（Rust）**：基于固定上游 `ruffle-rs/ruffle` `v0.8.0`（`cd4cb8f45f144d5a9209f496ee09b60ad136b5b3`），**本地不检出 Rust 源码**。所有运行时修改收敛为 6 份有序子系统补丁（`#01` 宿主子窗口保持原哈希以兼容既有工件校验，`#02–#06` 按正交目录等价合并原 `#01–#28` 全部改动，已由 GitHub Actions 托管编译，`docs/ruffle-*.patch`），通过 GitHub Actions（`lllcc666/ruffle` `molehero` 分支，支持 `push` 与手动 `workflow_dispatch`）编译后安装到 `runtime/native/<commit>/`。
 2. **WebView2 桌面宿主（C++20）**：源码位于 `launcher/client/`（[molehero_client.cpp](launcher/client/molehero_client.cpp)、[shell_navigation.h](launcher/client/shell_navigation.h)、[ui/index.html](launcher/client/ui/index.html)），用本机 MSVC 2022 + CMake + WebView2 SDK 编译为单 EXE（[当前工作区产物](build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe)），内嵌原生运行时、UI 与许可证；放入 `D:\new-molehero\Client\` 后自动加载同目录 `Client.swf` 并支持原生 TCP 联机。
-3. **当前项目进度**：最新交付 `摩尔勇士桌面版-战斗贴图字体修复-1a32276c.exe`（配方 `1a32276c` / 运行时 `04db78d0...` / 宿主 `e4733425...`），针对 `84ee9f4d` 实机反馈的战斗卡顿/贴图异常与任务对话缺字完成修复，已通过托管编译、19 项常规与 13 项 DX12 GPU 回归、宿主夹具、5 项 PE 资源与 12 项原游戏输入校验，待用户实机验证。
+3. **当前项目进度**：最新交付 `摩尔勇士桌面版-地图浮窗与混合层优化-c601d0f2.exe`（配方 `c601d0f2` / 运行时 `a1a6a05d...` / 宿主 `a1c47751...`）。**源码差异已定位**：AVM2 悬停事件与浮窗、混合层边界、`run_goto` 与慢帧诊断；**托管编译通过**：Actions `47689708681`，6 份补丁哈希一致；**离线校验通过**：任务提供的先前 182 项源码校验，以及本次宿主夹具、MSVC 编译、5 项 PE 资源和 12 项原游戏输入校验；**待用户实机验证**。上一版 `f00fd9e1` 会话日志显示一次 290 个顶层混合层的离屏绘制为 149.67 ms CPU 墙钟，`update_drag_mouse` 一个 600 次样本窗口均值 3.012 ms、p95 3.413 ms；不能据此断定单一根因。
 
 ## 2. 新会话快速分流（按用户意图直达）
 
