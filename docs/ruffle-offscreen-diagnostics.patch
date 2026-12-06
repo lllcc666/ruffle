@@ -1,7 +1,7 @@
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
-@@ -884,24 +884,43 @@
+@@ -884,24 +884,45 @@
          quality: StageQuality,
          bounds: PixelRegion,
      ) -> Option<Box<dyn SyncHandle>> {
@@ -12,6 +12,7 @@ diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
 +            width: u32,
 +            height: u32,
 +            direct: Option<bool>,
++            fallback: Option<&'static str>,
 +            setup: std::time::Duration,
 +            encode: std::time::Duration,
 +            flush: std::time::Duration,
@@ -28,8 +29,8 @@ diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
 -                let elapsed = self.0.elapsed();
                  if elapsed >= std::time::Duration::from_millis(40) {
                      tracing::warn!(
-+                        "Slow offscreen draw: {} commands took {elapsed:?} CPU wall time; target={}x{}, direct={:?}, setup={:?}, encode={:?}, flush={:?}, submitted={}",
-+                        self.commands, self.width, self.height, self.direct,
++                        "Slow offscreen draw: {} commands took {elapsed:?} CPU wall time; target={}x{}, direct={:?}, fallback={:?}, setup={:?}, encode={:?}, flush={:?}, submitted={}",
++                        self.commands, self.width, self.height, self.direct, self.fallback,
 +                        self.setup, self.encode, self.flush, self.submitted
 -                        "Slow offscreen draw: {} commands took {elapsed:?} in the renderer",
 -                        self.1
@@ -44,6 +45,7 @@ diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
 +            width: 0,
 +            height: 0,
 +            direct: None,
++            fallback: None,
 +            setup: std::time::Duration::ZERO,
 +            encode: std::time::Duration::ZERO,
 +            flush: std::time::Duration::ZERO,
@@ -53,7 +55,7 @@ diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
  
          let texture = as_texture(&handle);
  
-@@ -910,6 +929,8 @@
+@@ -910,6 +931,8 @@
              height: texture.texture.height(),
              depth_or_array_layers: 1,
          };
@@ -62,17 +64,39 @@ diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
  
          // Offscreen multisampling multiplies the memory needed for GPU attachments.
          // Some map layers render at twice their logical size, so large targets can
-@@ -962,6 +983,9 @@
-                 _ => false,
-             }
+@@ -951,17 +974,22 @@
+         // A plain draw can render straight into the destination texture instead of a
+         // full-size temporary buffer that is copied in and out again. Reject nested
+         // blend/mask commands and any source alias of the target.
++        let fallback = commands.commands.iter().find_map(|command| match command {
++            Command::RenderBitmap { bitmap, .. } if bitmap == &handle => Some("bitmap_alias"),
++            Command::RenderShape { shape, .. }
++                if as_mesh(shape).draws.iter().any(|draw| {
++                    matches!(&draw.draw_type, DrawType::Bitmap { texture: source, .. }
+-        let direct = commands.commands.iter().all(|command| {
+-            match command {
+-                Command::RenderBitmap { bitmap, .. } => bitmap != &handle,
+-                Command::RenderShape { shape, .. } => as_mesh(shape).draws.iter().all(|draw| {
+-                    !matches!(&draw.draw_type, DrawType::Bitmap { texture: source, .. }
+                         if source == &texture.texture)
++                }) => Some("shape_alias"),
++            Command::RenderBitmap { .. } | Command::RenderShape { .. }
++            | Command::DrawRect { .. } | Command::DrawLine { .. } | Command::DrawLineRect { .. } => None,
++            _ => Some("complex_command"),
+-                }),
+-                Command::DrawRect { .. } | Command::DrawLine { .. } | Command::DrawLineRect { .. } => true,
+-                _ => false,
+-            }
          });
++        let direct = fallback.is_none();
 +        probe.direct = Some(direct);
++        probe.fallback = fallback;
 +        probe.setup = probe.started.elapsed();
 +        let encode_started = std::time::Instant::now();
          let mode = if direct {
              RenderTargetMode::ExistingWithTexture(target.get_texture())
          } else {
-@@ -995,7 +1019,11 @@
+@@ -995,7 +1023,11 @@
              );
          }
          drop(encoder);
