@@ -206,6 +206,36 @@ index 851671a..e6502ae 100644
  #[derive(Copy, Clone, Debug)]
  pub enum ThresholdOperation {
      Equals,
+diff --git a/render/wgpu/shaders/blend/darken.wgsl b/render/wgpu/shaders/blend/darken.wgsl
+index 8e534ac..caad659 100644
+--- a/render/wgpu/shaders/blend/darken.wgsl
++++ b/render/wgpu/shaders/blend/darken.wgsl
+@@ -28,6 +28,10 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+     var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
+ 
+     if (src.a > 0.0) {
++        // Pixels are premultiplied. A transparent destination contributes nothing.
++        if (dst.a == 0.0) {
++            return src;
++        }
+         return vec4<f32>(src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * blend_func(src.rgb / src.a, dst.rgb / dst.a), src.a + dst.a * (1.0 - src.a));
+     } else {
+         if (true) {
+diff --git a/render/wgpu/shaders/blend/difference.wgsl b/render/wgpu/shaders/blend/difference.wgsl
+index 1acb660..eab1fec 100644
+--- a/render/wgpu/shaders/blend/difference.wgsl
++++ b/render/wgpu/shaders/blend/difference.wgsl
+@@ -28,6 +28,10 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+     var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
+ 
+     if (src.a > 0.0) {
++        // Pixels are premultiplied. A transparent destination contributes nothing.
++        if (dst.a == 0.0) {
++            return src;
++        }
+         return vec4<f32>(src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * blend_func(src.rgb / src.a, dst.rgb / dst.a), src.a + dst.a * (1.0 - src.a));
+     } else {
+         if (true) {
 diff --git a/render/wgpu/shaders/blend/hardlight.wgsl b/render/wgpu/shaders/blend/hardlight.wgsl
 index 7331b98..c36bfd9 100644
 --- a/render/wgpu/shaders/blend/hardlight.wgsl
@@ -221,8 +251,77 @@ index 7331b98..c36bfd9 100644
          return vec4<f32>(src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * blend_func(src.rgb / src.a, dst.rgb / dst.a), src.a + dst.a * (1.0 - src.a));
      } else {
          if (true) {
+diff --git a/render/wgpu/shaders/blend/invert.wgsl b/render/wgpu/shaders/blend/invert.wgsl
+index 39f4037..60d5715 100644
+--- a/render/wgpu/shaders/blend/invert.wgsl
++++ b/render/wgpu/shaders/blend/invert.wgsl
+@@ -28,6 +28,10 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+     var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
+ 
+     if (src.a > 0.0) {
++        // Pixels are premultiplied. A transparent destination contributes nothing.
++        if (dst.a == 0.0) {
++            return src;
++        }
+         return vec4<f32>(src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * (1.0 - dst.rgb / dst.a), src.a + dst.a * (1.0 - src.a));
+     } else {
+         if (true) {
+diff --git a/render/wgpu/shaders/blend/lighten.wgsl b/render/wgpu/shaders/blend/lighten.wgsl
+index be7f3d0..3bd4b1c 100644
+--- a/render/wgpu/shaders/blend/lighten.wgsl
++++ b/render/wgpu/shaders/blend/lighten.wgsl
+@@ -28,6 +28,10 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+     var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
+ 
+     if (src.a > 0.0) {
++        // Pixels are premultiplied. A transparent destination contributes nothing.
++        if (dst.a == 0.0) {
++            return src;
++        }
+         return vec4<f32>(src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * blend_func(src.rgb / src.a, dst.rgb / dst.a), src.a + dst.a * (1.0 - src.a));
+     } else {
+         if (true) {
+diff --git a/render/wgpu/shaders/blend/overlay.wgsl b/render/wgpu/shaders/blend/overlay.wgsl
+index 78ac6ca..5fd4ec9 100644
+--- a/render/wgpu/shaders/blend/overlay.wgsl
++++ b/render/wgpu/shaders/blend/overlay.wgsl
+@@ -32,6 +32,10 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+     var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
+ 
+     if (src.a > 0.0) {
++        // Pixels are premultiplied. A transparent destination contributes nothing.
++        if (dst.a == 0.0) {
++            return src;
++        }
+         return vec4<f32>(src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * blend_func(src.rgb / src.a, dst.rgb / dst.a), src.a + dst.a * (1.0 - src.a));
+     } else {
+         if (true) {
+diff --git a/render/wgpu/shaders/filter/color_matrix.wgsl b/render/wgpu/shaders/filter/color_matrix.wgsl
+index b30fc1a..accd303 100644
+--- a/render/wgpu/shaders/filter/color_matrix.wgsl
++++ b/render/wgpu/shaders/filter/color_matrix.wgsl
+@@ -39,11 +39,15 @@ fn main_vertex(in: filter__VertexInput) -> filter__VertexOutput {
+ fn main_fragment(in: filter__VertexOutput) -> @location(0) vec4<f32> {
+     var src = textureSample(texture, texture_sampler, in.uv);
+     var f = filter_args;
++    var rgb = vec3<f32>(0.0);
++    if (src.a > 0.0) {
++        rgb = src.rgb / src.a;
++    }
+     var color = vec4<f32>(
+-        clamp((f.r_to_r * src.r / src.a) + (f.g_to_r * src.g / src.a) + (f.b_to_r * src.b / src.a) + (f.a_to_r * src.a) + (f.r_extra / 255.0), 0.0, 1.0),
+-        clamp((f.r_to_g * src.r / src.a) + (f.g_to_g * src.g / src.a) + (f.b_to_g * src.b / src.a) + (f.a_to_g * src.a) + (f.g_extra / 255.0), 0.0, 1.0),
+-        clamp((f.r_to_b * src.r / src.a) + (f.g_to_b * src.g / src.a) + (f.b_to_b * src.b / src.a) + (f.a_to_b * src.a) + (f.b_extra / 255.0), 0.0, 1.0),
+-        clamp((f.r_to_a * src.r / src.a) + (f.g_to_a * src.g / src.a) + (f.b_to_a * src.b / src.a) + (f.a_to_a * src.a) + (f.a_extra / 255.0), 0.0, 1.0),
++        clamp((f.r_to_r * rgb.r) + (f.g_to_r * rgb.g) + (f.b_to_r * rgb.b) + (f.a_to_r * src.a) + (f.r_extra / 255.0), 0.0, 1.0),
++        clamp((f.r_to_g * rgb.r) + (f.g_to_g * rgb.g) + (f.b_to_g * rgb.b) + (f.a_to_g * src.a) + (f.g_extra / 255.0), 0.0, 1.0),
++        clamp((f.r_to_b * rgb.r) + (f.g_to_b * rgb.g) + (f.b_to_b * rgb.b) + (f.a_to_b * src.a) + (f.b_extra / 255.0), 0.0, 1.0),
++        clamp((f.r_to_a * rgb.r) + (f.g_to_a * rgb.g) + (f.b_to_a * rgb.b) + (f.a_to_a * src.a) + (f.a_extra / 255.0), 0.0, 1.0),
+     );
+     return vec4<f32>(color.rgb * color.a, color.a);
+ }
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 0e6995e..9355099 100644
+index 0e6995e..772ad36 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
 @@ -2,7 +2,7 @@ use crate::buffer_builder::BufferBuilder;
@@ -689,8 +788,7 @@ index 0e6995e..9355099 100644
 +        } else {
 +            quality
 +        };
- 
--        let mut target = TextureTarget {
++
 +        // The production budget above currently selects single-sample rendering.
 +        // Explicit GPU tests override it to compare the paths under true MSAA too.
 +        #[cfg(test)]
@@ -698,7 +796,8 @@ index 0e6995e..9355099 100644
 +            let _ = offscreen_quality;
 +            quality
 +        };
-+
+ 
+-        let mut target = TextureTarget {
 +        let target = TextureTarget {
              size: extent,
              texture: texture.texture.clone(),
@@ -812,7 +911,7 @@ index 0e6995e..9355099 100644
          }
      }
  }
-@@ -1345,3 +1657,761 @@ impl ActiveFrame {
+@@ -1345,3 +1657,886 @@ impl ActiveFrame {
          }
      }
  }
@@ -1356,6 +1455,131 @@ index 0e6995e..9355099 100644
 +        let original = run_frame_fixture(true, clear, true, true);
 +        let normal = run_frame_fixture(false, clear, true, false);
 +        assert_eq!(normal, original);
++    }
++
++    #[test]
++    #[ignore = "requires a DX12 device"]
++    fn gpu_complex_blends_and_color_matrix_on_transparent_target_avoid_nan() {
++        let mut backend = WgpuRenderBackend::for_offscreen(
++            (32, 32),
++            wgpu::Backends::DX12,
++            wgpu::PowerPreference::HighPerformance,
++        )
++        .expect("A DX12 device is required for this offline GPU fixture");
++        let src = backend
++            .register_bitmap(Bitmap::new(
++                8,
++                8,
++                BitmapFormat::Rgba,
++                [180u8, 90, 40, 200].repeat(64),
++            ))
++            .unwrap();
++        for mode in [
++            swf::BlendMode::Overlay,
++            swf::BlendMode::Darken,
++            swf::BlendMode::Lighten,
++            swf::BlendMode::Difference,
++            swf::BlendMode::Invert,
++            swf::BlendMode::HardLight,
++            swf::BlendMode::Multiply,
++        ] {
++            let dst = backend
++                .register_bitmap(Bitmap::new(16, 16, BitmapFormat::Rgba, vec![0u8; 16 * 16 * 4]))
++                .unwrap();
++            let mut inner = CommandList::new();
++            inner.render_bitmap(
++                src.clone(),
++                Transform::default(),
++                false,
++                PixelSnapping::Never,
++                PixelRegion::for_whole_size(8, 8),
++            );
++            let mut cmds = CommandList::new();
++            cmds.blend(inner, ruffle_render::commands::RenderBlendMode::Builtin(mode));
++            let sync = backend
++                .render_offscreen(dst.clone(), cmds, StageQuality::Low, PixelRegion::for_whole_size(16, 16))
++                .expect("offscreen blend");
++            let mut out = vec![0u8; 16 * 16 * 4];
++            backend
++                .resolve_sync_handle(
++                    sync,
++                    Box::new(|buf, stride| {
++                        for y in 0..16 {
++                            out[y * 64..(y + 1) * 64].copy_from_slice(&buf[y * stride as usize..y * stride as usize + 64]);
++                        }
++                    }),
++                )
++                .unwrap();
++            assert_eq!(&out[0..4], &[180, 90, 40, 200], "blend {mode:?} corrupted transparent dst");
++            assert_eq!(&out[(15 * 16 + 15) * 4..], &[0, 0, 0, 0], "blend {mode:?} touched outside src");
++        }
++        // ColorMatrixFilter on a transparent bitmap with non-zero matrix entries must stay transparent.
++        let src_cm = backend
++            .register_bitmap(Bitmap::new(16, 16, BitmapFormat::Rgba, vec![0u8; 16 * 16 * 4]))
++            .unwrap();
++        let dst_cm = backend
++            .register_bitmap(Bitmap::new(16, 16, BitmapFormat::Rgba, vec![0u8; 16 * 16 * 4]))
++            .unwrap();
++        let mut cm = swf::ColorMatrixFilter::default();
++        cm.matrix[0] = 1.5;
++        cm.matrix[15] = 0.5; // r_to_a != 0 would amplify NaN if src.r / 0.0 occurs
++        cm.matrix[18] = 1.0;
++        let sync = backend
++            .apply_filter(src_cm, (0, 0), (16, 16), dst_cm, (0, 0), Filter::ColorMatrixFilter(cm))
++            .expect("apply color matrix");
++        let mut out = vec![0xffu8; 16 * 16 * 4];
++        backend
++            .resolve_sync_handle(
++                sync,
++                Box::new(|buf, stride| {
++                    for y in 0..16 {
++                        out[y * 64..(y + 1) * 64].copy_from_slice(&buf[y * stride as usize..y * stride as usize + 64]);
++                    }
++                }),
++            )
++            .unwrap();
++        assert!(out.iter().all(|&b| b == 0), "ColorMatrixFilter corrupted transparent pixels: {:?}", &out[0..8]);
++    }
++
++    #[test]
++    #[ignore = "requires a DX12 device"]
++    fn gpu_large_bitmap_cache_streams_in_batches_without_pool_thrash() {
++        const W: u32 = 1024;
++        const H: u32 = 1024;
++        let mut backend = WgpuRenderBackend::for_offscreen(
++            (64, 64),
++            wgpu::Backends::DX12,
++            wgpu::PowerPreference::HighPerformance,
++        )
++        .expect("A DX12 device is required for this offline GPU fixture");
++        let source = backend
++            .register_bitmap(Bitmap::new(16, 16, BitmapFormat::Rgba, vec![96u8; 16 * 16 * 4]))
++            .unwrap();
++        let cache = backend
++            .register_bitmap(Bitmap::new(W, H, BitmapFormat::Rgba, vec![0u8; W as usize * H as usize * 4]))
++            .unwrap();
++        // 32 layers at 1024x1024 RGBA = 128 MiB > 96 MiB trigger; batches into <= 8 layers/segment.
++        let make_entry = || BitmapCacheEntry {
++            handle: cache.clone(),
++            commands: layered_fixture(source.clone(), W, H, 32),
++            clear: color(0, 0, 0, 0),
++            filters: vec![],
++        };
++        backend.submit_frame(color(0, 0, 0, 255), CommandList::new(), vec![make_entry()]);
++        let (created_warm, _, evicted_warm, _, streamed_surfaces, streamed_segments) =
++            backend.offscreen_texture_pool.statistics();
++        assert_eq!(streamed_surfaces, 1, "large 128 MiB cache must auto-stream");
++        assert!(
++            streamed_segments >= 4 && streamed_segments <= 16,
++            "expected batched segments (4..=16), got {streamed_segments}"
++        );
++        // Second redraw must reuse pooled textures with zero new allocations and zero evictions.
++        backend.submit_frame(color(0, 0, 0, 255), CommandList::new(), vec![make_entry()]);
++        let (created_after, reused_after, evicted_after, _, _, _) =
++            backend.offscreen_texture_pool.statistics();
++        assert_eq!(created_after, created_warm, "warm redraw should not allocate new textures");
++        assert_eq!(evicted_after, evicted_warm, "warm redraw should not evict pooled textures");
++        assert!(reused_after > 0, "warm redraw should reuse pooled textures");
 +    }
 +
 +    #[test]
@@ -2838,70 +3062,8 @@ index 4239845..5b5113c 100644
 +        assert_eq!(drops.load(Ordering::SeqCst), 2);
 +    }
 +}
-diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
-index b6fc744..4598f6d 100644
---- a/render/wgpu/src/lib.rs
-+++ b/render/wgpu/src/lib.rs
-@@ -233,7 +233,19 @@ impl QueueSyncHandle {
-                         depth_or_array_layers: 1,
-                     },
-                 );
-+                #[cfg(not(target_family = "wasm"))]
-+                let submission_started = std::time::Instant::now();
-                 let index = frame.submit_direct(&descriptors);
-+                #[cfg(not(target_family = "wasm"))]
-+                {
-+                    let elapsed = submission_started.elapsed();
-+                    if elapsed >= std::time::Duration::from_millis(40) {
-+                        tracing::warn!(
-+                            "Slow bitmap readback submission: {}x{}; CPU wall time={elapsed:?}",
-+                            copy_area.width(), copy_area.height()
-+                        );
-+                    }
-+                }
- 
-                 let image = capture_image(
-                     &descriptors.device,
-diff --git a/render/wgpu/src/mesh.rs b/render/wgpu/src/mesh.rs
-index bb2058f..76bf94d 100644
---- a/render/wgpu/src/mesh.rs
-+++ b/render/wgpu/src/mesh.rs
-@@ -141,6 +141,7 @@ pub enum PendingDrawType {
-     },
-     Bitmap {
-         binds: BitmapBinds,
-+        texture: wgpu::Texture,
-     },
- }
- 
-@@ -189,6 +190,7 @@ impl PendingDrawType {
- 
-         Some(PendingDrawType::Bitmap {
-             binds: binds.clone(),
-+            texture: texture.texture.clone(),
-         })
-     }
- 
-@@ -235,7 +237,7 @@ impl PendingDrawType {
-                     });
-                 DrawType::Gradient { bind_group }
-             }
--            PendingDrawType::Bitmap { binds } => DrawType::Bitmap { binds },
-+            PendingDrawType::Bitmap { binds, texture } => DrawType::Bitmap { binds, texture },
-         }
-     }
- }
-@@ -244,7 +246,7 @@ impl PendingDrawType {
- pub enum DrawType {
-     Color,
-     Gradient { bind_group: wgpu::BindGroup },
--    Bitmap { binds: BitmapBinds },
-+    Bitmap { binds: BitmapBinds, texture: wgpu::Texture },
- }
- 
- #[derive(Debug)]
 diff --git a/render/wgpu/src/surface.rs b/render/wgpu/src/surface.rs
-index 7d40e07..8fb9162 100644
+index 7d40e07..8f77bc7 100644
 --- a/render/wgpu/src/surface.rs
 +++ b/render/wgpu/src/surface.rs
 @@ -4,11 +4,13 @@ mod commands;
@@ -2927,7 +3089,7 @@ index 7d40e07..8fb9162 100644
  use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
  use ruffle_render::quality::StageQuality;
  use std::sync::Arc;
-@@ -28,6 +30,137 @@ use wgpu_profiler::Scope;
+@@ -28,6 +30,159 @@ use wgpu_profiler::Scope;
  use crate::surface::mask::MaskState;
  use chunk::ChunkBlendMode;
  
@@ -3020,40 +3182,62 @@ index 7d40e07..8fb9162 100644
 +            _ => {}
 +        }
 +    }
-+    let estimated_bytes = u64::from(target.width())
++    let layer_bytes = u64::from(target.width())
 +        .saturating_mul(u64::from(target.height()))
-+        .saturating_mul(4)
-+        .saturating_mul(layer_textures);
-+    let exceeds_budget = estimated_bytes > crate::buffer_pool::MAX_CACHED_TEXTURE_BYTES;
++        .saturating_mul(4);
++    let estimated_bytes = layer_bytes.saturating_mul(layer_textures);
++    let budget_exceeded = estimated_bytes > crate::buffer_pool::MAX_CACHED_TEXTURE_BYTES / 2;
 +    #[cfg(test)]
-+    let exceeds_budget = exceeds_budget || FORCE_STREAMING.with(|force| force.get());
++    let forced_streaming = FORCE_STREAMING.with(|force| force.get());
++    #[cfg(not(test))]
++    let forced_streaming = false;
 +    if sample_count != 1
 +        || mask.count != 0
 +        || safe_boundaries < 2
 +        || layer_textures < 4
-+        || !exceeds_budget
++        || !(budget_exceeded || forced_streaming)
 +        || !independent_layers(&commands, target)
 +    {
 +        return vec![commands];
 +    }
 +
++    // Batch multiple independent layers per segment within a quarter of the shared
++    // idle-cache budget so repeated redraws reuse pooled textures with far fewer passes.
++    let max_layers_per_segment = if !budget_exceeded && forced_streaming {
++        1
++    } else {
++        let segment_budget = crate::buffer_pool::MAX_CACHED_TEXTURE_BYTES / 4;
++        (segment_budget / layer_bytes.max(1)).clamp(1, 8)
++    };
++
 +    let mut segments = Vec::new();
 +    let mut current = CommandList::new();
 +    let mut mask_depth = 0u32;
++    let mut segment_layers = 0u64;
 +    for command in commands.commands {
-+        let end_layer = mask_depth == 0
-+            && matches!(
-+                command,
-+                Command::Blend(..) | Command::RenderAlphaMask { .. }
-+            );
++        let layer_cost = match command {
++            Command::Blend(..) => 1u64,
++            Command::RenderAlphaMask { .. } => 2u64,
++            _ => 0u64,
++        };
++        if mask_depth == 0
++            && layer_cost > 0
++            && segment_layers > 0
++            && segment_layers.saturating_add(layer_cost) > max_layers_per_segment
++        {
++            segments.push(std::mem::take(&mut current));
++            segment_layers = 0;
++        }
 +        match command {
 +            Command::PushMask => mask_depth += 1,
 +            Command::PopMask => mask_depth -= 1,
 +            _ => {}
 +        }
 +        current.commands.push(command);
-+        if end_layer {
++        segment_layers = segment_layers.saturating_add(layer_cost);
++        if mask_depth == 0 && layer_cost > 0 && segment_layers >= max_layers_per_segment {
 +            segments.push(std::mem::take(&mut current));
++            segment_layers = 0;
 +        }
 +    }
 +    if !current.is_empty() {
@@ -3065,22 +3249,24 @@ index 7d40e07..8fb9162 100644
  #[derive(Debug)]
  pub struct Surface {
      size: wgpu::Extent3d,
-@@ -117,6 +250,14 @@ impl Surface {
+@@ -117,6 +272,16 @@ impl Surface {
          nearest_layer: LayerRef<'encoder>,
          texture_pool: &'encoder mut TexturePool,
      ) -> CommandTarget {
-+        // Repeated frame/cache redraws can be slower with extra passes once warm.
-+        // Restrict streaming to explicit BitmapData offscreen draws.
++        // Stream both explicit BitmapData offscreen draws and large bitmap caches
++        // whenever concurrent intermediate layers would exceed the pool budget.
 +        let allow_streaming = matches!(
 +            &render_target_mode,
-+            RenderTargetMode::ExistingWithTexture(_) | RenderTargetMode::FreshWithTexture(_)
++            RenderTargetMode::ExistingWithTexture(_)
++                | RenderTargetMode::FreshWithTexture(_)
++                | RenderTargetMode::ExistingWithColor(..)
 +        );
 +        #[cfg(test)]
 +        let allow_streaming = allow_streaming || FORCE_STREAMING.with(|force| force.get());
          let target = CommandTarget::new(
              descriptors,
              texture_pool,
-@@ -128,132 +269,178 @@ impl Surface {
+@@ -128,132 +293,178 @@ impl Surface {
          );
  
          let mut mask_state = MaskState::empty();
@@ -3319,12 +3505,16 @@ index 7d40e07..8fb9162 100644
 -                    };
 +                            _ => &target,
 +                        };
-+
-+                        let parent_blend_buffer =
-+                            parent.update_blend_buffer(descriptors, texture_pool, draw_encoder);
  
 -                    let parent_blend_buffer =
 -                        parent.update_blend_buffer(descriptors, texture_pool, draw_encoder);
++                        let parent_blend_buffer =
++                            parent.update_blend_buffer(descriptors, texture_pool, draw_encoder);
+ 
+-                    let blend_bind_group =
+-                        descriptors
+-                            .device
+-                            .create_bind_group(&wgpu::BindGroupDescriptor {
 +                        let blend_bind_group =
 +                            descriptors
 +                                .device
@@ -3363,11 +3553,7 @@ index 7d40e07..8fb9162 100644
 +                                        },
 +                                    ],
 +                                });
- 
--                    let blend_bind_group =
--                        descriptors
--                            .device
--                            .create_bind_group(&wgpu::BindGroupDescriptor {
++
 +                        let mut render_pass =
 +                            draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                  label: create_debug_label!(
@@ -3376,7 +3562,7 @@ index 7d40e07..8fb9162 100644
                                      blend_mode,
                                      if needs_stencil {
                                          "(with stencil)"
-@@ -262,77 +449,44 @@ impl Surface {
+@@ -262,77 +473,44 @@ impl Surface {
                                      }
                                  )
                                  .as_deref(),

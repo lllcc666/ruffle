@@ -396,10 +396,10 @@ index 0000000..d3669fb
 +    }
 +}
 diff --git a/core/src/html/layout.rs b/core/src/html/layout.rs
-index 367e4ad..418992e 100644
+index 367e4ad..edf1f28 100644
 --- a/core/src/html/layout.rs
 +++ b/core/src/html/layout.rs
-@@ -508,7 +508,54 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
+@@ -508,7 +508,51 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
          }
      }
  
@@ -435,11 +435,8 @@ index 367e4ad..418992e 100644
 +        mut fonts: Vec<Font<'gc>>,
 +        span: &TextSpan,
 +    ) -> Vec<Font<'gc>> {
-+        if cfg!(target_os = "windows")
-+            && self.font_type == FontType::Device
-+            && !fonts.is_empty()
-+        {
-+            for fallback in ["Microsoft YaHei", "SimHei"] {
++        if cfg!(target_os = "windows") && !fonts.is_empty() {
++            for fallback in ["Microsoft YaHei", "SimSun", "SimHei"] {
 +                fonts.extend(self.context.get_or_sort_device_fonts(
 +                    fallback,
 +                    span.style.bold,
@@ -454,7 +451,15 @@ index 367e4ad..418992e 100644
          fn new_empty_font<'gc>(
              context: &mut dyn LayoutContext<'gc>,
              span: &TextSpan,
-@@ -591,6 +638,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
+@@ -575,6 +619,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
+                 let fonts =
+                     self.context
+                         .default_font(default_font, span.style.bold, span.style.italic);
++                let fonts = self.with_cjk_fallback(fonts, span);
+                 if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
+                     return font_sort;
+                 } else {
+@@ -591,6 +636,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
                  span.style.bold,
                  span.style.italic,
              );
@@ -462,12 +467,8 @@ index 367e4ad..418992e 100644
              if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
                  return font_sort;
              }
-@@ -624,9 +672,12 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
-             }
-         };
- 
--        let fonts = self
-+        let mut fonts = self
+@@ -627,6 +673,9 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
+         let fonts = self
              .context
              .default_font(default_font, span.style.bold, span.style.italic);
 +        // Every device-font path appends the CJK fallbacks now, so the old

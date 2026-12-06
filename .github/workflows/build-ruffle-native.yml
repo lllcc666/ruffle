@@ -42,11 +42,24 @@ jobs:
             /docs/ruffle-frame-and-diagnostics.patch
             /docs/ruffle-wgpu-and-bitmap.patch
 
+      - name: Cache Cargo registry and release target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/molehero-cargo-target
+          key: molehero-win64-v0.8.0-1.99.0-${{ hashFiles('native-recipe/docs/ruffle-*.patch') }}
+          restore-keys: |
+            molehero-win64-v0.8.0-1.99.0-
+
       - name: Compile the patched Windows x64 runtime without launching it
         shell: pwsh
         working-directory: native-recipe
         env:
           MOLEHERO_INSTALL_ARTIFACTS: 'true'
+          MOLEHERO_CARGO_TARGET_DIR: ${{ runner.temp }}/molehero-cargo-target
         run: ./tools/build-ruffle-native.ps1
 
       # Short-lived project-install artifact, not a Release. No game files or workspace data.
