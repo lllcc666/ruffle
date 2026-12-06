@@ -3062,6 +3062,68 @@ index 4239845..5b5113c 100644
 +        assert_eq!(drops.load(Ordering::SeqCst), 2);
 +    }
 +}
+diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
+index b6fc744..4598f6d 100644
+--- a/render/wgpu/src/lib.rs
++++ b/render/wgpu/src/lib.rs
+@@ -233,7 +233,19 @@ impl QueueSyncHandle {
+                         depth_or_array_layers: 1,
+                     },
+                 );
++                #[cfg(not(target_family = "wasm"))]
++                let submission_started = std::time::Instant::now();
+                 let index = frame.submit_direct(&descriptors);
++                #[cfg(not(target_family = "wasm"))]
++                {
++                    let elapsed = submission_started.elapsed();
++                    if elapsed >= std::time::Duration::from_millis(40) {
++                        tracing::warn!(
++                            "Slow bitmap readback submission: {}x{}; CPU wall time={elapsed:?}",
++                            copy_area.width(), copy_area.height()
++                        );
++                    }
++                }
+ 
+                 let image = capture_image(
+                     &descriptors.device,
+diff --git a/render/wgpu/src/mesh.rs b/render/wgpu/src/mesh.rs
+index bb2058f..76bf94d 100644
+--- a/render/wgpu/src/mesh.rs
++++ b/render/wgpu/src/mesh.rs
+@@ -141,6 +141,7 @@ pub enum PendingDrawType {
+     },
+     Bitmap {
+         binds: BitmapBinds,
++        texture: wgpu::Texture,
+     },
+ }
+ 
+@@ -189,6 +190,7 @@ impl PendingDrawType {
+ 
+         Some(PendingDrawType::Bitmap {
+             binds: binds.clone(),
++            texture: texture.texture.clone(),
+         })
+     }
+ 
+@@ -235,7 +237,7 @@ impl PendingDrawType {
+                     });
+                 DrawType::Gradient { bind_group }
+             }
+-            PendingDrawType::Bitmap { binds } => DrawType::Bitmap { binds },
++            PendingDrawType::Bitmap { binds, texture } => DrawType::Bitmap { binds, texture },
+         }
+     }
+ }
+@@ -244,7 +246,7 @@ impl PendingDrawType {
+ pub enum DrawType {
+     Color,
+     Gradient { bind_group: wgpu::BindGroup },
+-    Bitmap { binds: BitmapBinds },
++    Bitmap { binds: BitmapBinds, texture: wgpu::Texture },
+ }
+ 
+ #[derive(Debug)]
 diff --git a/render/wgpu/src/surface.rs b/render/wgpu/src/surface.rs
 index 7d40e07..8f77bc7 100644
 --- a/render/wgpu/src/surface.rs
