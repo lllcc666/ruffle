@@ -1,0 +1,62 @@
+diff --git a/render/wgpu/src/utils.rs b/render/wgpu/src/utils.rs
+--- a/render/wgpu/src/utils.rs
++++ b/render/wgpu/src/utils.rs
+@@ -164,6 +164,9 @@
+     index: Option<wgpu::SubmissionIndex>,
+     with_rgba: F,
+ ) -> R {
++    // These are CPU wall times, not measurements of GPU execution.
++    #[cfg(not(target_family = "wasm"))]
++    let readback_started = std::time::Instant::now();
+     let (sender, receiver) = std::sync::mpsc::channel();
+     let buffer_slice = buffer.slice(..);
+     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
+@@ -176,6 +179,8 @@
+         })
+         .expect("Device must not fail to poll");
+     check_buffer_mapping_result(receiver.recv().expect("MPSC channel must not fail"));
++    #[cfg(not(target_family = "wasm"))]
++    let mapping_wait = readback_started.elapsed();
+     // Declare the guard first so mapped views are dropped before unmapping,
+     // including when the callback unwinds.
+     let _unmap = UnmapOnDrop(buffer);
+@@ -187,6 +192,16 @@
+         dimensions.padded_bytes_per_row,
+     );
+     drop(map);
++    #[cfg(not(target_family = "wasm"))]
++    {
++        let elapsed = readback_started.elapsed();
++        if elapsed >= std::time::Duration::from_millis(40) {
++            tracing::warn!(
++                "Slow bitmap readback: {}x{}; CPU wall time={elapsed:?}, mapping wait={mapping_wait:?}, pixel processing={:?}",
++                dimensions.width, dimensions.height, elapsed.saturating_sub(mapping_wait)
++            );
++        }
++    }
+     result
+ }
+ 
+diff --git a/render/wgpu/src/lib.rs b/render/wgpu/src/lib.rs
+--- a/render/wgpu/src/lib.rs
++++ b/render/wgpu/src/lib.rs
+@@ -233,7 +233,19 @@
+                         depth_or_array_layers: 1,
+                     },
+                 );
++                #[cfg(not(target_family = "wasm"))]
++                let submission_started = std::time::Instant::now();
+                 let index = frame.submit_direct(&descriptors);
++                #[cfg(not(target_family = "wasm"))]
++                {
++                    let elapsed = submission_started.elapsed();
++                    if elapsed >= std::time::Duration::from_millis(40) {
++                        tracing::warn!(
++                            "Slow bitmap readback submission: {}x{}; CPU wall time={elapsed:?}",
++                            copy_area.width(), copy_area.height()
++                        );
++                    }
++                }
+ 
+                 let image = capture_image(
+                     &descriptors.device,

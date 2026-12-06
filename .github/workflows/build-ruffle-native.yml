@@ -61,6 +61,7 @@ jobs:
             /docs/ruffle-hardlight-transparent.patch
             /docs/ruffle-current-label-allocation.patch
             /docs/ruffle-offscreen-diagnostics.patch
+            /docs/ruffle-readback-diagnostics.patch
 
       - name: Compile the patched Windows x64 runtime without launching it
         shell: pwsh
