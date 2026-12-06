@@ -41,6 +41,7 @@ if(NOT _actual_runtime_sha STREQUAL _runtime_sha OR _exe_record EQUAL -1 OR _pat
 endif()
 
 file(SHA256 "${_runtime_license}" _runtime_license_sha)
+file(SHA256 "${_ui}" _ui_sha)
 file(SHA256 "${_web_license}" _web_license_sha)
 file(SHA256 "${_web_notice}" _web_notice_sha)
 file(TO_CMAKE_PATH "${MOLEHERO_RUFFLE_EXE}" _runtime_rc)
@@ -52,7 +53,7 @@ file(TO_CMAKE_PATH "${_web_notice}" _web_notice_rc)
 set(_rc "${CMAKE_CURRENT_BINARY_DIR}/client_embedded.rc")
 set(_generated_header "${CMAKE_CURRENT_BINARY_DIR}/client_embedded.h")
 file(GENERATE OUTPUT "${_rc}" CONTENT
-    "#pragma code_page(65001)\n1001 RCDATA \"${_runtime_rc}\"\n1002 RCDATA \"${_license_rc}\"\n1003 RCDATA \"${_ui_rc}\"\n1004 RCDATA \"${_web_license_rc}\"\n1005 RCDATA \"${_web_notice_rc}\"\n")
+    "// sha256: ${_runtime_sha} ${_runtime_license_sha} ${_ui_sha} ${_web_license_sha} ${_web_notice_sha}\n#pragma code_page(65001)\n1001 RCDATA \"${_runtime_rc}\"\n1002 RCDATA \"${_license_rc}\"\n1003 RCDATA \"${_ui_rc}\"\n1004 RCDATA \"${_web_license_rc}\"\n1005 RCDATA \"${_web_notice_rc}\"\n")
 file(GENERATE OUTPUT "${_generated_header}" CONTENT
     "#pragma once\ninline constexpr wchar_t kRuntimeSha[] = L\"${_runtime_sha}\";\ninline constexpr wchar_t kRuntimeLicenseSha[] = L\"${_runtime_license_sha}\";\ninline constexpr wchar_t kWebLicenseSha[] = L\"${_web_license_sha}\";\ninline constexpr wchar_t kWebNoticeSha[] = L\"${_web_notice_sha}\";\n")
 set_source_files_properties("${_rc}" "${_generated_header}" PROPERTIES GENERATED TRUE)
@@ -61,7 +62,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set_property(SOURCE "${_rc}" PROPERTY OBJECT_DEPENDS
     "${MOLEHERO_RUFFLE_EXE};${_runtime_license};${_ui};${_web_license};${_web_notice}")
 
-add_executable(MoleHeroDesktop WIN32 molehero_client.cpp shell_navigation.h "${_rc}" "${_generated_header}")
+add_executable(MoleHeroDesktop WIN32 molehero_client.cpp shell_navigation.h shell_paths.h shell_viewport.h "${_rc}" "${_generated_header}")
 set_target_properties(MoleHeroDesktop PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO MSVC_RUNTIME_LIBRARY MultiThreaded)
 target_compile_definitions(MoleHeroDesktop PRIVATE UNICODE _UNICODE)

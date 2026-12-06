@@ -87,23 +87,23 @@ Remove-Item -LiteralPath "$env:TEMP\ruffle-native.zip"
 
 ## 4. 本机编译 WebView2 桌面单 EXE 与离线校验
 
-前置工具：本机 MSVC 2022（x64）、Windows SDK、CMake ≥ 3.24、WebView2 SDK（位于 `tools/dependencies/webview2-1.0.3595.46/`）。
+前置工具：本机 MSVC 2022（x64）、Windows SDK、CMake ≥ 3.24、WebView2 SDK（位于 `tools/dependencies/webview2-1.0.3595.46/`）。复用现有 `build/desktop-f2c86bd1-01`；目录名称为历史遗留，其内容已更新为最新配方，避免创建平行构建。
 
 ```powershell
 $commit = '<40位配方提交SHA>'
 $exe = "runtime/native/$commit/ruffle-molehero-native-v0.8.0-win64.exe"
 $sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 
-cmake -S launcher/client -B build/desktop -G "Visual Studio 17 2022" -A x64 `
+cmake -S launcher/client -B build/desktop-f2c86bd1-01 -G "Visual Studio 17 2022" -A x64 `
   -DMOLEHERO_RUFFLE_EXE="$PWD/$exe" `
   -DMOLEHERO_RUFFLE_SHA="$sha" `
   -DMOLEHERO_WEBVIEW2_SDK="$PWD/tools/dependencies/webview2-1.0.3595.46"
 
-cmake --build build/desktop --config Release --parallel
+cmake --build build/desktop-f2c86bd1-01 --config Release --parallel
 
 # 逐项核对 PE 内嵌 RCDATA 资源 1001-1005 的 SHA-256
 pwsh -NoProfile -File ./tools/verify-embedded-resources.ps1 `
-  -Exe build/desktop/Release/MoleHeroDesktop.exe `
+  -Exe build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe `
   -RuntimeExe $exe `
   -RuntimeLicense launcher/client/RUFFLE-LICENSE.md `
   -UiHtml launcher/client/ui/index.html `
@@ -111,9 +111,11 @@ pwsh -NoProfile -File ./tools/verify-embedded-resources.ps1 `
   -WebNotice tools/dependencies/webview2-1.0.3595.46/NOTICE.txt
 ```
 
+如果编辑工具保留了源码原修改时间，增量构建可能跳过已修改的文件；此时使用 `cmake --build build/desktop-f2c86bd1-01 --config Release --clean-first --parallel` 强制重建，再核对输出确实编译了宿主源码。
+
 CMake 配置期会自动校验运行时 SHA-256、`native-build-provenance.txt` 与本地 [ruffle-native-host-child.patch](ruffle-native-host-child.patch) 三方一致。核验通过后：
 
-1. 将 `build/desktop/Release/MoleHeroDesktop.exe` 复制覆盖到 [artifacts/MoleHeroDesktop.exe](../artifacts/MoleHeroDesktop.exe)；
+1. 将 `build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe` 复制覆盖到 [artifacts/MoleHeroDesktop.exe](../artifacts/MoleHeroDesktop.exe)；
 2. 以独立新文件名复制到 `D:\new-molehero\Client\`（不覆盖已有文件），并核对 12 项原版输入与 [输入基线](audit-data/desktop-client-input-baseline.tsv) 一致；
 3. 若改动了 `launcher/client/ui/index.html` 或 `launcher/client/shell_navigation.h`，按 [launcher/client/tests/README.md](../launcher/client/tests/README.md) 编译运行离线 WebView2 导航夹具。
 4. **任务结束前清理纪律**：`build/desktop*` 仅保留当前最新交付对应的 1 份构建目录（新版核验通过后立即删除旧版）；删去 `build/ruffle-patch-check`、`$env:TEMP\molehero-webview2-fixture-*` 及所有一次性探针（`*-probe.*`、临时 `.ps1`、日志、ZIP）。

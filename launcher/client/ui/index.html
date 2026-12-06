@@ -6,142 +6,77 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
   <title>摩尔勇士</title>
   <style>
-    :root {
-      color-scheme: light;
-      font-family: "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
-      font-size: 13px;
-      color: #23334a;
-      background: #eef3f8;
-    }
-    * { box-sizing: border-box; }
-    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
-    button { font: inherit; }
-    button:focus-visible { outline: 2px solid #1986e8; outline-offset: 2px; }
-    button:disabled { cursor: default; opacity: .48; }
-    .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
-    .icon { display: block; width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-    .app { display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; }
-
-    .topbar {
-      display: flex; align-items: stretch; flex: 0 0 48px; min-width: 0;
-      padding-left: 11px; background: #fff; border-bottom: 1px solid #dde7f0;
-      user-select: none; app-region: drag; -webkit-app-region: drag;
-    }
-    .brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
-    .brand-mark {
-      display: grid; place-items: center; width: 30px; height: 30px; flex: none;
-      color: #fff; background: linear-gradient(145deg, #1599ef, #1476da);
-      border: 1px solid #0d7bd7; border-radius: 9px; box-shadow: 0 2px 5px #1689dc25;
-    }
-    .brand-mark .icon { width: 19px; height: 19px; stroke-width: 1.8; }
-    .brand-title { color: #1c2e46; font-size: 15px; font-weight: 700; letter-spacing: .03em; white-space: nowrap; }
-    .top-spacer { flex: 1; min-width: 12px; }
-    .connection {
-      display: inline-flex; align-items: center; gap: 7px; max-width: min(31vw, 300px);
-      padding: 5px 9px; color: #6b7d91; background: #f4f7fa; border: 1px solid #e8edf3;
-      border-radius: 999px; white-space: nowrap; align-self: center;
-    }
-    .connection .text { overflow: hidden; text-overflow: ellipsis; }
-    .dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: #99aabc; }
-    [data-state="loading"] .dot { background: #e8ad50; box-shadow: 0 0 0 3px #fbefdc; }
-    [data-state="ready"] .dot { background: #41bb8b; box-shadow: 0 0 0 3px #e4f6ee; }
-    [data-state="error"] .dot { background: #e27676; box-shadow: 0 0 0 3px #fbe9e9; }
-    .top-actions { display: flex; align-items: center; gap: 5px; margin-left: 12px; }
-    .top-actions, .caption-buttons { app-region: no-drag; -webkit-app-region: no-drag; }
-    .caption-buttons { display: flex; margin-left: 13px; border-left: 1px solid #e4eaf1; }
-    .caption-button {
-      display: grid; place-items: center; width: 43px; padding: 0;
-      color: #4b5e75; background: transparent; border: 0; cursor: pointer;
-    }
-    .caption-button:hover { background: #eef4fa; color: #182a42; }
-    .caption-button[data-command="close"]:hover { color: #fff; background: #c42b3b; }
-    .caption-button:focus-visible { outline-offset: -3px; }
-    .caption-button .icon { width: 14px; height: 14px; }
-    .caption-button .restore, .caption-button[aria-pressed="true"] .maximize { display: none; }
-    .caption-button[aria-pressed="true"] .restore { display: block; }
-    .icon-button, .quiet-button {
-      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-      min-height: 30px; padding: 0 9px; color: #53667b; background: transparent;
-      border: 1px solid transparent; border-radius: 6px; cursor: pointer; white-space: nowrap;
-    }
-    .icon-button:hover, .quiet-button:hover { color: #167ad4; background: #f0f7fe; border-color: #d9eafa; }
-    .icon-button:active, .quiet-button:active { background: #e6f2fd; }
-    .primary-action { color: #1479d3; background: #eef7ff; border-color: #d9ebfa; }
-
-    .game-area {
-      display: grid; place-items: center; flex: 1 1 0; min-height: 0;
-      margin: 10px 11px 0; container-type: size;
-    }
-    .game-frame {
-      width: min(100cqw, calc(100cqh * 990 / 560)); aspect-ratio: 990 / 560;
-      outline: 1px solid #b9cbdc; box-shadow: 0 4px 16px #25476320;
-    }
-    #game-viewport {
-      position: relative; display: grid; place-items: center; width: 100%; height: 100%; min-width: 0; min-height: 0;
-      overflow: hidden; background: #f9fbfd; color: #334b67;
-    }
-    .placeholder { display: flex; flex-direction: column; align-items: center; gap: 9px; padding: 20px; text-align: center; }
-    .placeholder-icon { display: grid; place-items: center; width: 37px; height: 37px; color: #3478b4; background: #edf5fc; border: 1px solid #dfedf8; border-radius: 11px; }
-    .placeholder-icon .icon { width: 20px; height: 20px; }
-    .placeholder-title { color: #233c59; font-size: 15px; font-weight: 650; }
-    .placeholder-copy { max-width: 360px; color: #5d728a; font-size: 12px; line-height: 1.6; white-space: pre-line; }
-
-    .workspace {
-      display: flex; flex: 0 0 116px; flex-direction: column; min-height: 0;
-      margin: 10px 11px 8px; overflow: hidden; background: #fff;
-      border: 1px solid #dde6ee; border-radius: 6px;
-      box-shadow: 0 2px 8px #34587e08;
-    }
-    .workspace-bar { display: flex; flex: 0 0 39px; align-items: stretch; min-width: 0; border-bottom: 1px solid #e7edf3; }
-    .tabs { display: flex; align-items: stretch; min-width: 0; padding-left: 10px; }
-    .tab {
-      display: inline-flex; align-items: center; justify-content: center; gap: 6px; position: relative;
-      min-width: 83px; padding: 0 10px; color: #75869a; background: transparent;
-      border: 0; cursor: pointer; white-space: nowrap;
-    }
-    .tab .icon { width: 15px; height: 15px; }
-    .tab:hover { color: #147ed8; }
-    .tab[aria-selected="true"] { color: #137ed9; font-weight: 600; }
-    .tab[aria-selected="true"]::after { position: absolute; right: 8px; bottom: 0; left: 8px; height: 2px; background: #168be8; content: ""; }
-    .workspace-actions { display: flex; align-items: center; gap: 3px; margin-left: auto; padding: 0 9px; }
-    .workspace-actions .quiet-button { min-height: 27px; padding: 0 7px; font-size: 12px; }
-
-    .panels { flex: 1; min-height: 0; }
-    .panel { height: 100%; }
-    .panel[hidden] { display: none !important; }
-    .overview { display: flex; align-items: center; }
-    .pane { position: relative; min-width: 0; padding: 11px 15px; }
-    .pane-main { display: flex; align-items: center; gap: 9px; min-width: 0; }
-    .pane-icon { display: grid; place-items: center; width: 32px; height: 32px; flex: none; color: #4190d2; background: #edf7ff; border-radius: 9px; }
-    .pane-icon .icon { width: 17px; height: 17px; }
-    .pane-copy { min-width: 0; }
-    .pane-title { overflow: hidden; color: #485d73; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-    .pane-description { overflow: hidden; margin-top: 4px; color: #98a6b5; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-    .empty-panel { display: flex; align-items: center; justify-content: center; gap: 12px; height: 100%; padding: 16px; }
-    .empty-panel .pane-icon { width: 38px; height: 38px; }
-    .empty-panel .pane-title { font-size: 13px; }
-    .empty-panel .pane-description { white-space: normal; }
-
-    @media (max-width: 760px) {
-      .top-actions { margin-left: 5px; }
-      .top-actions .button-label { display: none; }
-      .top-actions .icon-button { width: 31px; padding: 0; }
-      .connection { max-width: 28vw; }
-      .workspace-actions .button-label { display: none; }
-      .workspace-actions .quiet-button { width: 29px; padding: 0; }
-      .pane { padding-right: 9px; padding-left: 10px; }
-    }
-    @media (max-width: 540px) {
-      .connection { max-width: 25vw; }
-      .tab { min-width: 68px; padding: 0 6px; }
-      .workspace-actions { padding-right: 3px; }
-    }
-    @media (max-height: 620px) {
-      .topbar { flex-basis: 44px; }
-      .workspace { flex-basis: 98px; margin-top: 7px; }
-      .workspace-bar { flex-basis: 35px; }
-      .game-area { margin-top: 7px; }
-    }
+    :root{color-scheme:light;font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;font-size:13px;color:#23334a;background:#eef3f8}
+    *{box-sizing:border-box}
+    html,body{width:100%;height:100%;margin:0;overflow:hidden}
+    button{font:inherit}
+    button:focus-visible{outline:2px solid #1986e8;outline-offset:2px}
+    button:disabled{cursor:default;opacity:.48}
+    .symbols{position:absolute;width:0;height:0;overflow:hidden}
+    .icon{display:block;width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+    .app{display:flex;flex-direction:column;width:100%;height:100%;min-width:0}
+    .topbar{display:flex;align-items:stretch;flex:0 0 48px;min-width:0;padding-left:11px;background:#fff;border-bottom:1px solid #dde7f0;user-select:none;app-region:drag;-webkit-app-region:drag}
+    .brand{display:flex;align-items:center;gap:9px;min-width:0}
+    .brand-mark{display:grid;place-items:center;width:30px;height:30px;flex:none;color:#fff;background:linear-gradient(145deg,#1599ef,#1476da);border:1px solid #0d7bd7;border-radius:9px;box-shadow:0 2px 5px #1689dc25}
+    .brand-mark .icon{width:19px;height:19px;stroke-width:1.8}
+    .brand-title{color:#1c2e46;font-size:15px;font-weight:700;letter-spacing:.03em;white-space:nowrap}
+    .top-spacer{flex:1;min-width:12px}
+    .connection{display:inline-flex;align-items:center;gap:7px;max-width:min(31vw,300px);padding:5px 9px;color:#6b7d91;background:#f4f7fa;border:1px solid #e8edf3;border-radius:999px;white-space:nowrap;align-self:center}
+    .connection .text{overflow:hidden;text-overflow:ellipsis}
+    .dot{width:7px;height:7px;flex:none;border-radius:50%;background:#99aabc}
+    [data-state="loading"] .dot{background:#e8ad50;box-shadow:0 0 0 3px #fbefdc}
+    [data-state="ready"] .dot{background:#41bb8b;box-shadow:0 0 0 3px #e4f6ee}
+    [data-state="error"] .dot{background:#e27676;box-shadow:0 0 0 3px #fbe9e9}
+    .top-actions{display:flex;align-items:center;gap:5px;margin-left:12px}
+    .top-actions,.caption-buttons{app-region:no-drag;-webkit-app-region:no-drag}
+    .caption-buttons{display:flex;margin-left:13px;border-left:1px solid #e4eaf1}
+    .caption-button{display:grid;place-items:center;width:43px;padding:0;color:#4b5e75;background:transparent;border:0;cursor:pointer}
+    .caption-button:hover{background:#eef4fa;color:#182a42}
+    .caption-button[data-command="close"]:hover{color:#fff;background:#c42b3b}
+    .caption-button:focus-visible{outline-offset:-3px}
+    .caption-button .icon{width:14px;height:14px}
+    .caption-button .restore,.caption-button[aria-pressed="true"] .maximize{display:none}
+    .caption-button[aria-pressed="true"] .restore{display:block}
+    .icon-button,.quiet-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:30px;padding:0 9px;color:#53667b;background:transparent;border:1px solid transparent;border-radius:6px;cursor:pointer;white-space:nowrap}
+    .icon-button:hover,.quiet-button:hover{color:#167ad4;background:#f0f7fe;border-color:#d9eafa}
+    .icon-button:active,.quiet-button:active{background:#e6f2fd}
+    .primary-action{color:#1479d3;background:#eef7ff;border-color:#d9ebfa}
+    .game-area{display:grid;place-items:center;flex:1 1 0;min-height:0;margin:10px 11px 0;container-type:size}
+    .game-frame{width:min(100cqw,calc(100cqh * 990 / 560));aspect-ratio:990 / 560;outline:1px solid #b9cbdc;box-shadow:0 4px 16px #25476320}
+    #game-viewport{position:relative;display:grid;place-items:center;width:100%;height:100%;min-width:0;min-height:0;overflow:hidden;background:#f9fbfd;color:#334b67}
+    .placeholder{display:flex;flex-direction:column;align-items:center;gap:9px;padding:20px;text-align:center}
+    .placeholder-icon{display:grid;place-items:center;width:37px;height:37px;color:#3478b4;background:#edf5fc;border:1px solid #dfedf8;border-radius:11px}
+    .placeholder-icon .icon{width:20px;height:20px}
+    .placeholder-title{color:#233c59;font-size:15px;font-weight:650}
+    .placeholder-copy{max-width:360px;color:#5d728a;font-size:12px;line-height:1.6;white-space:pre-line}
+    .workspace{display:flex;flex:0 0 116px;flex-direction:column;min-height:0;margin:10px 11px 8px;overflow:hidden;background:#fff;border:1px solid #dde6ee;border-radius:6px;box-shadow:0 2px 8px #34587e08}
+    .workspace-bar{display:flex;flex:0 0 39px;align-items:stretch;min-width:0;border-bottom:1px solid #e7edf3}
+    .tabs{display:flex;align-items:stretch;min-width:0;padding-left:10px}
+    .tab{display:inline-flex;align-items:center;justify-content:center;gap:6px;position:relative;min-width:83px;padding:0 10px;color:#75869a;background:transparent;border:0;cursor:pointer;white-space:nowrap}
+    .tab .icon{width:15px;height:15px}
+    .tab:hover{color:#147ed8}
+    .tab[aria-selected="true"]{color:#137ed9;font-weight:600}
+    .tab[aria-selected="true"]::after{position:absolute;right:8px;bottom:0;left:8px;height:2px;background:#168be8;content:""}
+    .workspace-actions{display:flex;align-items:center;gap:3px;margin-left:auto;padding:0 9px}
+    .workspace-actions .quiet-button{min-height:27px;padding:0 7px;font-size:12px}
+    .panels{flex:1;min-height:0}
+    .panel{height:100%}
+    .panel[hidden]{display:none!important}
+    .overview{display:flex;align-items:center}
+    .pane{position:relative;min-width:0;padding:11px 15px}
+    .pane-main{display:flex;align-items:center;gap:9px;min-width:0}
+    .pane-icon{display:grid;place-items:center;width:32px;height:32px;flex:none;color:#4190d2;background:#edf7ff;border-radius:9px}
+    .pane-icon .icon{width:17px;height:17px}
+    .pane-copy{min-width:0}
+    .pane-title{overflow:hidden;color:#485d73;font-size:12px;font-weight:600;text-overflow:ellipsis;white-space:nowrap}
+    .pane-description{overflow:hidden;margin-top:4px;color:#98a6b5;font-size:11px;text-overflow:ellipsis;white-space:nowrap}
+    .empty-panel{display:flex;align-items:center;justify-content:center;gap:12px;height:100%;padding:16px}
+    .empty-panel .pane-icon{width:38px;height:38px}
+    .empty-panel .pane-title{font-size:13px}
+    .empty-panel .pane-description{white-space:normal}
+    @media (max-width:760px){.top-actions{margin-left:5px}.top-actions .button-label,.workspace-actions .button-label{display:none}.top-actions .icon-button{width:31px;padding:0}.connection{max-width:28vw}.workspace-actions .quiet-button{width:29px;padding:0}.pane{padding-right:9px;padding-left:10px}}
+    @media (max-width:540px){.connection{max-width:25vw}.tab{min-width:68px;padding:0 6px}.workspace-actions{padding-right:3px}}
+    @media (max-height:620px){.topbar{flex-basis:44px}.workspace{flex-basis:98px;margin-top:7px}.workspace-bar{flex-basis:35px}.game-area{margin-top:7px}}
   </style>
 </head>
 <body data-state="loading">
@@ -162,34 +97,23 @@
   </svg>
   <div class="app">
     <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
-        <span class="brand-title">摩尔勇士</span>
-      </div>
+      <div class="brand"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span><span class="brand-title">摩尔勇士</span></div>
       <div class="top-spacer"></div>
       <div class="connection" role="status" aria-live="polite" aria-atomic="true"><span class="dot"></span><span class="text" id="status-top">正在准备客户端</span></div>
-      <div class="top-actions">
-        <button class="icon-button primary-action" data-command="restart" type="button" title="重新加载游戏" aria-label="重新加载游戏"><svg class="icon" aria-hidden="true"><use href="#i-reload"></use></svg><span class="button-label">重新加载</span></button>
-      </div>
+      <div class="top-actions"><button class="icon-button primary-action" data-command="restart" type="button" title="重新加载游戏" aria-label="重新加载游戏"><svg class="icon" aria-hidden="true"><use href="#i-reload"></use></svg><span class="button-label">重新加载</span></button></div>
       <div class="caption-buttons" role="group" aria-label="窗口控制">
         <button class="caption-button" data-command="minimize" type="button" title="最小化" aria-label="最小化"><svg class="icon" aria-hidden="true"><use href="#i-minimize"></use></svg></button>
         <button class="caption-button" data-command="maximize" type="button" title="最大化" aria-label="最大化" aria-pressed="false"><svg class="icon maximize" aria-hidden="true"><use href="#i-maximize"></use></svg><svg class="icon restore" aria-hidden="true"><use href="#i-restore"></use></svg></button>
         <button class="caption-button" data-command="close" type="button" title="关闭" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
       </div>
     </header>
-
     <main class="game-area" aria-label="游戏区域">
-      <div class="game-frame">
-        <div id="game-viewport">
-          <div class="placeholder" aria-hidden="true">
-            <span class="placeholder-icon"><svg class="icon"><use href="#i-game"></use></svg></span>
-            <span class="placeholder-title" id="placeholder-title">正在准备游戏画面</span>
-            <span class="placeholder-copy" id="placeholder-copy">请稍候，客户端将自动载入。</span>
-          </div>
-        </div>
-      </div>
+      <div class="game-frame"><div id="game-viewport"><div class="placeholder" aria-hidden="true">
+        <span class="placeholder-icon"><svg class="icon"><use href="#i-game"></use></svg></span>
+        <span class="placeholder-title" id="placeholder-title">正在准备游戏画面</span>
+        <span class="placeholder-copy" id="placeholder-copy">请稍候，客户端将自动载入。</span>
+      </div></div></div>
     </main>
-
     <section class="workspace" aria-label="功能面板">
       <div class="workspace-bar">
         <div class="tabs" role="tablist" aria-label="功能面板">
@@ -203,109 +127,60 @@
         </div>
       </div>
       <div class="panels">
-        <div class="panel overview" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
-          <div class="pane">
-            <div class="pane-main"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span><div class="pane-copy"><div class="pane-title" id="status-panel">正在准备客户端</div></div></div>
-          </div>
-        </div>
-        <div class="panel" id="panel-data" role="tabpanel" aria-labelledby="tab-data" hidden>
-          <div class="empty-panel"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-chart"></use></svg></span><div class="pane-copy"><div class="pane-title">游戏数据尚未接入</div><div class="pane-description">后续可在这里扩展角色、战斗等信息。</div></div></div>
-        </div>
-        <div class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
-          <div class="empty-panel"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-tools"></use></svg></span><div class="pane-copy"><div class="pane-title">功能区</div><div class="pane-description">尚未添加功能，可在此继续扩展。</div></div></div>
-        </div>
+        <div class="panel overview" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview"><div class="pane"><div class="pane-main"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span><div class="pane-copy"><div class="pane-title" id="status-panel">正在准备客户端</div></div></div></div></div>
+        <div class="panel" id="panel-data" role="tabpanel" aria-labelledby="tab-data" hidden><div class="empty-panel"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-chart"></use></svg></span><div class="pane-copy"><div class="pane-title">游戏数据尚未接入</div><div class="pane-description">后续可在这里扩展角色、战斗等信息。</div></div></div></div>
+        <div class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" hidden><div class="empty-panel"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-tools"></use></svg></span><div class="pane-copy"><div class="pane-title">功能区</div><div class="pane-description">尚未添加功能，可在此继续扩展。</div></div></div></div>
       </div>
     </section>
   </div>
   <script>
     (() => {
       "use strict";
-      const viewport = document.getElementById("game-viewport");
-      const bridge = window.chrome && window.chrome.webview;
-      const statusTop = document.getElementById("status-top");
-      const statusPanel = document.getElementById("status-panel");
-      const maximize = document.querySelector('[data-command="maximize"]');
-      const placeholderTitle = document.getElementById("placeholder-title");
-      const placeholderCopy = document.getElementById("placeholder-copy");
-      const tabs = Array.from(document.querySelectorAll("[data-tab]"));
-      let viewportFrame = 0;
-
-      function post(message) {
-        if (bridge) bridge.postMessage(message);
-      }
-      function reportViewport() {
-        viewportFrame = 0;
-        const rect = viewport.getBoundingClientRect();
-        const css = value => (Number.isFinite(value) ? value : 0).toFixed(2);
-        const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
-        post(`viewport ${css(rect.left)} ${css(rect.top)} ${css(Math.max(0, rect.width))} ${css(Math.max(0, rect.height))} ${dpr.toFixed(4)}`);
-      }
-      function scheduleViewport() {
-        if (!viewportFrame) viewportFrame = requestAnimationFrame(reportViewport);
-      }
-      function updateStatus(message) {
-        const state = String(message.state || "loading");
-        const visualState = state === "error" || state === "failed" ? "error" :
-          state === "ready" || state === "running" ? "ready" :
-          state === "stopped" ? "stopped" : "loading";
-        const text = typeof message.message === "string" && message.message ? message.message :
-          visualState === "error" ? "客户端加载失败" :
-          visualState === "ready" ? "客户端已启动" :
-          visualState === "stopped" ? "客户端已停止" : "正在准备客户端";
-        document.body.dataset.state = visualState;
-        statusTop.textContent = text;
-        statusTop.title = text;
-        statusPanel.textContent = text;
-        statusPanel.title = text;
-        placeholderTitle.textContent = visualState === "error" ? "游戏画面中断" :
-          visualState === "stopped" ? "游戏画面已关闭" : "正在准备游戏画面";
-        placeholderCopy.textContent = visualState === "error" ? text :
-          visualState === "stopped" ? "点击“重新加载”可再次打开客户端。" : "请稍候，客户端将自动载入。";
-      }
-      function selectTab(tab) {
-        for (const item of tabs) {
-          const selected = item === tab;
-          item.setAttribute("aria-selected", String(selected));
-          item.tabIndex = selected ? 0 : -1;
-          document.getElementById(item.getAttribute("aria-controls")).hidden = !selected;
-        }
-        scheduleViewport();
-      }
-      for (const tab of tabs) {
-        tab.addEventListener("click", () => selectTab(tab));
-        tab.addEventListener("keydown", event => {
-          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-          event.preventDefault();
-          const offset = event.key === "ArrowRight" ? 1 : -1;
-          const next = tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length];
-          selectTab(next);
-          next.focus();
+      const $ = id => document.getElementById(id), vp = $("game-viewport"), bridge = window.chrome && window.chrome.webview;
+      const topS = $("status-top"), panelS = $("status-panel"), maxB = document.querySelector('[data-command="maximize"]');
+      const phT = $("placeholder-title"), phC = $("placeholder-copy"), tabs = [...document.querySelectorAll("[data-tab]")];
+      let raf = 0;
+      const post = m => bridge && bridge.postMessage(m);
+      const report = () => {
+        raf = 0;
+        const r = vp.getBoundingClientRect(), f = v => (Number.isFinite(v) ? v : 0).toFixed(2);
+        const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+        post(`viewport ${f(r.left)} ${f(r.top)} ${f(Math.max(0, r.width))} ${f(Math.max(0, r.height))} ${dpr.toFixed(4)}`);
+      };
+      const sched = () => { if (!raf) raf = requestAnimationFrame(report); };
+      const setStatus = m => {
+        const s = String(m.state || "loading"), v = s === "error" || s === "failed" ? "error" : s === "ready" || s === "running" ? "ready" : s === "stopped" ? "stopped" : "loading";
+        const t = typeof m.message === "string" && m.message ? m.message : {error:"客户端加载失败",ready:"客户端已启动",stopped:"客户端已停止",loading:"正在准备客户端"}[v];
+        document.body.dataset.state = v;
+        topS.textContent = topS.title = panelS.textContent = panelS.title = t;
+        phT.textContent = v === "error" ? "游戏画面中断" : v === "stopped" ? "游戏画面已关闭" : "正在准备游戏画面";
+        phC.textContent = v === "error" ? t : v === "stopped" ? "点击“重新加载”可再次打开客户端。" : "请稍候，客户端将自动载入。";
+      };
+      const pickTab = tab => {
+        tabs.forEach(x => { const on = x === tab; x.setAttribute("aria-selected", String(on)); x.tabIndex = on ? 0 : -1; $(x.getAttribute("aria-controls")).hidden = !on; });
+        sched();
+      };
+      tabs.forEach(t => {
+        t.addEventListener("click", () => pickTab(t));
+        t.addEventListener("keydown", e => {
+          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+          e.preventDefault();
+          const n = tabs[(tabs.indexOf(t) + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+          pickTab(n); n.focus();
         });
-      }
-      document.addEventListener("click", event => {
-        const button = event.target.closest("button[data-command]");
-        if (button) post(`command ${button.dataset.command}`);
       });
-      if (bridge) bridge.addEventListener("message", event => {
-        let message = event.data;
-        if (typeof message === "string") {
-          try { message = JSON.parse(message); } catch { return; }
-        }
-        if (!message || typeof message !== "object") return;
-        if (message.type === "status") updateStatus(message);
-        else if (message.type === "windowState") {
-          const label = message.maximized ? "还原" : "最大化";
-          maximize.setAttribute("aria-pressed", String(Boolean(message.maximized)));
-          maximize.setAttribute("aria-label", label);
-          maximize.title = label;
-        }
-        else if (message.type === "requestViewport") scheduleViewport();
+      document.addEventListener("click", e => { const b = e.target.closest("button[data-command]"); if (b) post("command " + b.dataset.command); });
+      if (bridge) bridge.addEventListener("message", e => {
+        let m = e.data;
+        if (typeof m === "string") { try { m = JSON.parse(m); } catch { return; } }
+        if (!m || typeof m !== "object") return;
+        if (m.type === "status") setStatus(m);
+        else if (m.type === "windowState") { const l = m.maximized ? "还原" : "最大化"; maxB.setAttribute("aria-pressed", String(Boolean(m.maximized))); maxB.setAttribute("aria-label", l); maxB.title = l; }
+        else if (m.type === "requestViewport") sched();
       });
-      window.addEventListener("resize", scheduleViewport);
-      window.addEventListener("scroll", scheduleViewport, true);
-      document.addEventListener("visibilitychange", scheduleViewport);
-      if (typeof ResizeObserver !== "undefined") new ResizeObserver(scheduleViewport).observe(viewport);
-      scheduleViewport();
+      addEventListener("resize", sched); addEventListener("scroll", sched, true); document.addEventListener("visibilitychange", sched);
+      if (typeof ResizeObserver !== "undefined") new ResizeObserver(sched).observe(vp);
+      sched();
     })();
   </script>
 </body>

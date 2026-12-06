@@ -4,10 +4,9 @@
 #include <wrl.h>
 #include <WebView2.h>
 #include <WebView2EnvironmentOptions.h>
-
 #include "../shell_navigation.h"
-
-#include <algorithm>
+#include "../shell_paths.h"
+#include "../shell_viewport.h"
 #include <cmath>
 #include <cwchar>
 #include <locale>
@@ -18,365 +17,230 @@
 using namespace Microsoft::WRL;
 
 namespace {
-HWND window_handle = nullptr;
-ComPtr<ICoreWebView2Environment> environment;
-ComPtr<ICoreWebView2Controller> controller;
-ComPtr<ICoreWebView2> view;
-ShellNavigationGuard guard;
-std::wstring log_path;
-std::wstring profile_path;
-bool completed = false;
-bool got_viewport = false;
-bool second_requested = false;
-bool second_rejected = false;
-bool second_completed = false;
-bool got_post_rejection_viewport = false;
-bool got_wide_viewport = false;
-bool got_tall_viewport = false;
-bool got_caption_styles = false;
-unsigned window_commands = 0;
-UINT64 rejected_id = 0;
+HWND hwnd_ = nullptr;
+ComPtr<ICoreWebView2Environment> env_;
+ComPtr<ICoreWebView2Controller> ctrl_;
+ComPtr<ICoreWebView2> view_;
+ShellNavigationGuard guard_;
+std::wstring logPath_, profilePath_;
+bool completed_ = false, gotVp_ = false, secReq_ = false, secRej_ = false, secDone_ = false;
+bool gotPostRejVp_ = false, gotWide_ = false, gotTall_ = false, gotCaption_ = false;
+unsigned cmds_ = 0;
+UINT64 rejId_ = 0;
 
-void Log(const std::wstring& line) {
-    HANDLE file = CreateFileW(log_path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(file, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &written, nullptr);
-    constexpr wchar_t newline = L'\n';
-    WriteFile(file, &newline, sizeof(newline), &written, nullptr);
-    CloseHandle(file);
+void Log(const std::wstring& s) {
+    HANDLE f = CreateFileW(logPath_.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    const std::wstring line = s + L"\n";
+    DWORD w = 0;
+    WriteFile(f, line.data(), static_cast<DWORD>(line.size() * sizeof(wchar_t)), &w, nullptr);
+    CloseHandle(f);
 }
 
-std::wstring UriKind(const wchar_t* uri) {
-    if (!uri) return L"null";
-    if (!_wcsicmp(uri, L"about:blank")) return L"about:blank";
-    if (!_wcsnicmp(uri, L"data:", 5)) {
-        const wchar_t* comma = wcschr(uri, L',');
-        const size_t prefix_size = comma ? static_cast<size_t>(comma - uri) : 0;
-        const std::wstring metadata = prefix_size && prefix_size <= 80
-            ? std::wstring(uri, prefix_size) : L"data: (metadata omitted)";
-        return metadata + L" (characters=" + std::to_wstring(wcslen(uri)) + L")";
+std::wstring UriKind(const wchar_t* u) {
+    if (!u) return L"null";
+    if (!_wcsicmp(u, L"about:blank")) return L"about:blank";
+    if (!_wcsnicmp(u, L"data:", 5)) {
+        const wchar_t* c = wcschr(u, L',');
+        const size_t n = c ? static_cast<size_t>(c - u) : 0;
+        return (n && n <= 80 ? std::wstring(u, n) : L"data: (metadata omitted)") + L" (characters=" + std::to_wstring(wcslen(u)) + L")";
     }
-    return L"other scheme (characters=" + std::to_wstring(wcslen(uri)) + L")";
+    return L"other scheme (characters=" + std::to_wstring(wcslen(u)) + L")";
 }
 
-LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (message == WM_TIMER) {
-        Log(L"timeout");
-        PostQuitMessage(4);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, message, wparam, lparam);
+LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_TIMER) { Log(L"timeout"); PostQuitMessage(4); return 0; }
+    return DefWindowProcW(w, m, wp, lp);
 }
 
 void MaybeDone() {
-    if (completed && got_viewport && !second_requested) {
-        second_requested = true;
-        const HRESULT result = view->Navigate(L"data:text/html,blocked");
-        Log(L"attempt second data navigation hr=" + std::to_wstring(static_cast<long>(result)));
-        if (FAILED(result)) PostQuitMessage(2);
+    if (completed_ && gotVp_ && !secReq_) {
+        secReq_ = true;
+        const HRESULT hr = view_->Navigate(L"data:text/html,blocked");
+        Log(L"attempt second data navigation hr=" + std::to_wstring(static_cast<long>(hr)));
+        if (FAILED(hr)) PostQuitMessage(2);
     }
-    if (completed && got_viewport && second_rejected && second_completed && got_post_rejection_viewport &&
-        got_wide_viewport && got_tall_viewport && got_caption_styles && window_commands == 7) {
-        Log(L"PASS");
-        PostQuitMessage(0);
+    if (completed_ && gotVp_ && secRej_ && secDone_ && gotPostRejVp_ && gotWide_ && gotTall_ && gotCaption_ && cmds_ == 7) {
+        Log(L"PASS"); PostQuitMessage(0);
     }
 }
 
-// Mirrors the host's private viewport parser and bounds checks. This tests the
-// real page's message against those rules, not the host method itself.
-bool ValidateViewport(const wchar_t* text, bool& fills_width) {
-    if (!text || wcslen(text) > 512) return false;
-    std::wistringstream input{std::wstring(text)};
-    input.imbue(std::locale::classic());
-    std::wstring message_kind;
-    input >> message_kind;
-    double x = 0, y = 0, width = 0, height = 0, dpr = 0;
-    if (message_kind != L"viewport" || !(input >> x >> y >> width >> height >> dpr)) return false;
-    input >> std::ws;
-    if (!input.eof() || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) ||
-        !std::isfinite(height) || !std::isfinite(dpr) || x < 0 || y < 0 || width < 16 || height < 16 ||
-        dpr < 0.5 || dpr > 8 || x > 10000 || y > 10000 || width > 10000 || height > 10000) return false;
+bool VerifyViewportBoundaries() {
+    const RECT b{10, 20, 210, 220}, bad{10, 20, 9, 220}, exp{26, 52, 126, 152};
+    auto p = [](const wchar_t* t, const RECT& r, ShellViewport& v) {
+        std::wistringstream in(t); in.imbue(std::locale::classic()); return ParseShellViewport(in, r, v);
+    };
+    ShellViewport v;
+    return p(L"16 32 100 100 1", b, v) && EqualRect(&v.rect, &exp) &&
+           p(L"0 0 32 32 0.5", b, v) && p(L"0 0 16 16 8", b, v) &&
+           !p(L"0 0 16 16 8.001", b, v) && !p(L"0 0 16 16 0.49", b, v) &&
+           !p(L"-1 0 16 16 1", b, v) && !p(L"0 0 15.99 16 1", b, v) &&
+           !p(L"10001 0 16 16 1", b, v) && !p(L"0 0 16 16 1 extra", b, v) &&
+           !p(L"0 0 nan 16 1", b, v) && !p(L"0 0 16 16 1", bad, v) && !p(L"195 0 16 16 1", b, v);
+}
 
-    RECT client{};
-    GetClientRect(window_handle, &client);
-    const auto coordinate = [](double value) { return static_cast<LONG>(std::lround(value)); };
-    const LONG left = std::clamp(coordinate(x * dpr), 0L, client.right);
-    const LONG top = std::clamp(coordinate(y * dpr), 0L, client.bottom);
-    const LONG right = std::clamp(coordinate((x + width) * dpr), left, client.right);
-    const LONG bottom = std::clamp(coordinate((y + height) * dpr), top, client.bottom);
-    const bool stage_aspect = std::abs(width - height * 990.0 / 560.0) < 0.1;
-    fills_width = std::abs(x - 11.0) < 0.1;
-    const bool valid = right - left >= 16 && bottom - top >= 16 && stage_aspect;
-    Log(L"viewport x=" + std::to_wstring(x) + L" y=" + std::to_wstring(y) +
-        L" width=" + std::to_wstring(width) + L" height=" + std::to_wstring(height) +
-        L" dpr=" + std::to_wstring(dpr) + L" rect=" + std::to_wstring(left) + L"," +
-        std::to_wstring(top) + L"," + std::to_wstring(right) + L"," + std::to_wstring(bottom) +
-        L" valid=" + std::to_wstring(valid));
-    return valid;
+bool ValidateViewport(const wchar_t* t, bool& fillsWidth) {
+    if (!t || wcslen(t) > 512) return false;
+    std::wistringstream in{std::wstring(t)}; in.imbue(std::locale::classic());
+    std::wstring kind; in >> kind;
+    RECT cr{}; ShellViewport v;
+    if (kind != L"viewport" || !GetClientRect(hwnd_, &cr) || !ParseShellViewport(in, cr, v)) return false;
+    const bool ok = std::abs(v.width - v.height * 990.0 / 560.0) < 0.1;
+    fillsWidth = std::abs(v.x - 11.0) < 0.1;
+    Log(L"viewport x=" + std::to_wstring(v.x) + L" y=" + std::to_wstring(v.y) + L" width=" + std::to_wstring(v.width) +
+        L" height=" + std::to_wstring(v.height) + L" dpr=" + std::to_wstring(v.dpr) + L" valid=" + std::to_wstring(ok));
+    return ok;
 }
 
 std::wstring ReadRealHtml() {
-    HANDLE file = CreateFileW(L"launcher\\client\\ui\\index.html", GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return {};
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 1000000) {
-        CloseHandle(file);
-        return {};
-    }
-    std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
-    DWORD count = 0;
-    if (!ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) || count != bytes.size()) {
-        CloseHandle(file);
-        return {};
-    }
-    CloseHandle(file);
-    const int size_wide = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
-                                               static_cast<int>(bytes.size()), nullptr, 0);
-    if (!size_wide) return {};
-    std::wstring result(static_cast<size_t>(size_wide), L'\0');
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(),
-                             static_cast<int>(bytes.size()), result.data(), size_wide)) return {};
-    return result;
+    HANDLE f = CreateFileW(L"launcher\\client\\ui\\index.html", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER sz{}; DWORD rd = 0;
+    const bool okSz = GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 1000000;
+    std::string bytes(okSz ? static_cast<size_t>(sz.QuadPart) : 0, '\0');
+    const bool okRd = okSz && ReadFile(f, bytes.data(), static_cast<DWORD>(bytes.size()), &rd, nullptr) && rd == bytes.size();
+    CloseHandle(f);
+    if (!okRd) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    std::wstring r(n > 0 ? static_cast<size_t>(n) : 0, L'\0');
+    return n > 0 && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), static_cast<int>(bytes.size()), r.data(), n) ? r : std::wstring{};
 }
 
 bool PrepareOutput() {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv || argc != 2 || !argv[1][0]) {
-        if (argv) LocalFree(argv);
-        return false;
-    }
-    const DWORD needed = GetFullPathNameW(argv[1], 0, nullptr, nullptr);
-    if (!needed) { LocalFree(argv); return false; }
-    std::vector<wchar_t> absolute(needed);
-    const DWORD length = GetFullPathNameW(argv[1], needed, absolute.data(), nullptr);
+    int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv || argc != 2 || !argv[1][0]) { if (argv) LocalFree(argv); return false; }
+    const DWORD need = GetFullPathNameW(argv[1], 0, nullptr, nullptr);
+    std::vector<wchar_t> abs(need);
+    const DWORD len = need ? GetFullPathNameW(argv[1], need, abs.data(), nullptr) : 0;
     LocalFree(argv);
-    if (!length || length >= needed) return false;
-    const std::wstring output(absolute.data(), length);
-    // CreateDirectory fails if the target already exists: never reuse a profile or log.
-    if (!CreateDirectoryW(output.c_str(), nullptr)) return false;
-    log_path = output + L"\\fixture.log";
-    profile_path = output + L"\\profile";
-    HANDLE file = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(file);
-    // WebView2 environment overrides are process-local and cannot redirect the
-    // fixture into the user's normal browser or application profile.
-    return SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER", profile_path.c_str()) &&
+    if (!len || len >= need) return false;
+    const std::wstring out(abs.data(), len);
+    if (!CreateDirectoryW(out.c_str(), nullptr)) return false;
+    logPath_ = out + L"\\fixture.log"; profilePath_ = out + L"\\profile";
+    HANDLE f = CreateFileW(logPath_.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(f);
+    return SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER", profilePath_.c_str()) &&
            SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
                L"--disable-background-networking --disable-component-update --disable-sync --no-first-run --no-pings");
 }
 
-bool IsFixtureProfile(ICoreWebView2Environment* env) {
-    ComPtr<ICoreWebView2Environment7> env7;
-    if (FAILED(env->QueryInterface(IID_PPV_ARGS(env7.GetAddressOf())))) return false;
-    LPWSTR actual = nullptr;
-    if (FAILED(env7->get_UserDataFolder(&actual)) || !actual) return false;
-    std::wstring path(actual);
-    CoTaskMemFree(actual);
-    while (!path.empty() && (path.back() == L'\\' || path.back() == L'/')) path.pop_back();
-    return _wcsicmp(path.c_str(), profile_path.c_str()) == 0;
+bool IsFixtureProfile(ICoreWebView2Environment* e) {
+    ComPtr<ICoreWebView2Environment7> e7; LPWSTR act = nullptr;
+    const bool ok = SUCCEEDED(e->QueryInterface(IID_PPV_ARGS(e7.GetAddressOf()))) &&
+                    SUCCEEDED(e7->get_UserDataFolder(&act)) && act && shell_paths::IsExpectedProfile(act, profilePath_);
+    if (act) CoTaskMemFree(act);
+    return ok;
 }
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (!PrepareOutput()) return 2;
     Log(L"mode=production-navigation-guard-real-ui-and-viewport");
+    if (!VerifyViewportBoundaries()) { Log(L"viewport boundary check failed"); return 3; }
+    Log(L"viewport boundary checks passed");
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 2;
-
-    WNDCLASSW wc{};
-    wc.hInstance = instance;
-    wc.lpfnWndProc = WindowProc;
-    wc.lpszClassName = L"MoleHero.NavFixture";
+    WNDCLASSW wc{}; wc.hInstance = inst; wc.lpfnWndProc = WndProc; wc.lpszClassName = L"MoleHero.NavFixture";
     RegisterClassW(&wc);
-    window_handle = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"",
-        WS_POPUP, -32000, -32000, 700, 500, nullptr, nullptr, instance, nullptr);
-    if (!window_handle) { Log(L"create window failed"); CoUninitialize(); return 2; }
-    // Consume the launcher-supplied show state before showing offscreen and without activation.
-    ShowWindow(window_handle, SW_HIDE);
-    ShowWindow(window_handle, SW_SHOWNOACTIVATE);
-    if (!SetTimer(window_handle, 1, 25000, nullptr)) { DestroyWindow(window_handle); CoUninitialize(); return 2; }
+    hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP, -32000, -32000, 700, 500, nullptr, nullptr, inst, nullptr);
+    if (!hwnd_) { CoUninitialize(); return 2; }
+    ShowWindow(hwnd_, SW_HIDE); ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    if (!SetTimer(hwnd_, 1, 25000, nullptr)) { DestroyWindow(hwnd_); CoUninitialize(); return 2; }
 
-    auto options = Make<CoreWebView2EnvironmentOptions>();
-    options->put_AdditionalBrowserArguments(L"--disable-background-networking --disable-component-update --disable-sync --no-first-run --no-pings");
-    auto ready = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-        [](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
-            if (FAILED(hr) || !env || !IsFixtureProfile(env)) {
-                Log(L"environment or fixture profile error=" + std::to_wstring(static_cast<long>(hr)));
-                PostQuitMessage(2);
-                return S_OK;
+    auto opts = Make<CoreWebView2EnvironmentOptions>();
+    opts->put_AdditionalBrowserArguments(L"--disable-background-networking --disable-component-update --disable-sync --no-first-run --no-pings");
+    auto ready = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+        if (FAILED(hr) || !env || !IsFixtureProfile(env)) { Log(L"environment or fixture profile error"); PostQuitMessage(2); return S_OK; }
+        env_ = env; Log(L"isolated fixture profile verified");
+        auto created = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([](HRESULT hr2, ICoreWebView2Controller* c) -> HRESULT {
+            ComPtr<ICoreWebView2Settings> s; ComPtr<ICoreWebView2Settings9> s9;
+            if (FAILED(hr2) || !c || FAILED(c->get_CoreWebView2(view_.GetAddressOf())) || !view_ ||
+                FAILED(view_->get_Settings(s.GetAddressOf())) || FAILED(s.As(&s9)) || FAILED(s9->put_IsNonClientRegionSupportEnabled(TRUE))) {
+                PostQuitMessage(2); return S_OK;
             }
-            environment = env;
-            Log(L"isolated fixture profile verified");
-            auto created = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                [](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
-                    if (FAILED(hr2) || !ctrl) { Log(L"controller error"); PostQuitMessage(2); return S_OK; }
-                    controller = ctrl;
-                    if (FAILED(controller->get_CoreWebView2(view.GetAddressOf())) || !view) { PostQuitMessage(2); return S_OK; }
-                    ComPtr<ICoreWebView2Settings> settings;
-                    ComPtr<ICoreWebView2Settings9> settings9;
-                    if (FAILED(view->get_Settings(settings.GetAddressOf())) || FAILED(settings.As(&settings9)) ||
-                        FAILED(settings9->put_IsNonClientRegionSupportEnabled(TRUE))) {
-                        Log(L"WebView2 custom caption API unavailable"); PostQuitMessage(2); return S_OK;
-                    }
-                    RECT bounds{0, 0, 700, 500};
-                    controller->put_Bounds(bounds);
-                    EventRegistrationToken token{};
-                    auto start = Callback<ICoreWebView2NavigationStartingEventHandler>(
-                        [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
-                            LPWSTR uri = nullptr;
-                            BOOL user = FALSE, redirected = FALSE;
-                            UINT64 id = 0;
-                            args->get_Uri(&uri);
-                            args->get_IsUserInitiated(&user);
-                            args->get_IsRedirected(&redirected);
-                            args->get_NavigationId(&id);
-                            const auto decision = guard.Starting(args);
-                            const bool allowed = decision == ShellNavigationGuard::Decision::Allow;
-                            Log(L"start id=" + std::to_wstring(id) + L" uri=" + UriKind(uri) +
-                                L" allowed=" + std::to_wstring(allowed) + L" user=" + std::to_wstring(user) +
-                                L" redirected=" + std::to_wstring(redirected));
-                            if (uri) CoTaskMemFree(uri);
-                            if (second_requested) {
-                                if (decision != ShellNavigationGuard::Decision::Reject) {
-                                    args->put_Cancel(TRUE);
-                                    PostQuitMessage(3);
-                                    return S_OK;
-                                }
-                                second_rejected = true;
-                                rejected_id = id;
-                            } else if (!allowed) {
-                                args->put_Cancel(TRUE);
-                                PostQuitMessage(3);
-                                return S_OK;
-                            }
-                            if (!allowed && FAILED(args->put_Cancel(TRUE))) PostQuitMessage(2);
+            ctrl_ = c; ctrl_->put_Bounds(RECT{0, 0, 700, 500});
+            EventRegistrationToken tok{};
+            auto onStart = Callback<ICoreWebView2NavigationStartingEventHandler>([](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* a) -> HRESULT {
+                LPWSTR u = nullptr; BOOL usr = FALSE, redir = FALSE; UINT64 id = 0;
+                a->get_Uri(&u); a->get_IsUserInitiated(&usr); a->get_IsRedirected(&redir); a->get_NavigationId(&id);
+                const auto d = guard_.Starting(a); const bool ok = d == ShellNavigationGuard::Decision::Allow;
+                Log(L"start id=" + std::to_wstring(id) + L" uri=" + UriKind(u) + L" allowed=" + std::to_wstring(ok));
+                if (u) CoTaskMemFree(u);
+                if (secReq_) {
+                    if (d != ShellNavigationGuard::Decision::Reject) { a->put_Cancel(TRUE); PostQuitMessage(3); return S_OK; }
+                    secRej_ = true; rejId_ = id;
+                } else if (!ok) { a->put_Cancel(TRUE); PostQuitMessage(3); return S_OK; }
+                if (!ok && FAILED(a->put_Cancel(TRUE))) PostQuitMessage(2);
+                return S_OK;
+            });
+            auto onDone = Callback<ICoreWebView2NavigationCompletedEventHandler>([](ICoreWebView2* snd, ICoreWebView2NavigationCompletedEventArgs* a) -> HRESULT {
+                BOOL ok = FALSE; UINT64 id = 0; LPWSTR src = nullptr;
+                if (FAILED(a->get_NavigationId(&id)) || FAILED(a->get_IsSuccess(&ok))) { PostQuitMessage(2); return S_OK; }
+                snd->get_Source(&src); const bool blank = src && !_wcsicmp(src, L"about:blank");
+                if (src) CoTaskMemFree(src);
+                const auto cl = guard_.ClassifyCompletion(a);
+                if (cl == ShellNavigationGuard::Completion::QueryFailed || !blank) { PostQuitMessage(3); return S_OK; }
+                if (cl == ShellNavigationGuard::Completion::Initial) {
+                    completed_ = true; guard_.Finish(ok != FALSE);
+                    if (!ok) { PostQuitMessage(3); return S_OK; }
+                    if (FAILED(snd->PostWebMessageAsJson(LR"({"type":"windowState","maximized":true})"))) { PostQuitMessage(2); return S_OK; }
+                } else {
+                    if (!secRej_ || id != rejId_ || ok) { PostQuitMessage(3); return S_OK; }
+                    secDone_ = true;
+                }
+                if (FAILED(snd->PostWebMessageAsJson(LR"({"type":"requestViewport"})"))) { PostQuitMessage(2); return S_OK; }
+                MaybeDone(); return S_OK;
+            });
+            auto onMsg = Callback<ICoreWebView2WebMessageReceivedEventHandler>([](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* a) -> HRESULT {
+                LPWSTR src = nullptr, txt = nullptr; a->get_Source(&src);
+                const bool trusted = src && !_wcsicmp(src, L"about:blank") && guard_.AllowsMessages();
+                const std::wstring msg = trusted && SUCCEEDED(a->TryGetWebMessageAsString(&txt)) && txt ? txt : L"";
+                if (txt) CoTaskMemFree(txt);
+                if (src) CoTaskMemFree(src);
+                if (msg == L"command minimize") cmds_ |= 1;
+                if (msg == L"command maximize") cmds_ |= 2;
+                if (msg == L"command close") cmds_ |= 4;
+                bool fillsW = false;
+                if (msg.starts_with(L"viewport ") && ValidateViewport(msg.c_str(), fillsW)) {
+                    gotVp_ = true;
+                    if (!secDone_ && !fillsW) gotWide_ = true;
+                    if (secDone_ && !gotPostRejVp_) {
+                        gotPostRejVp_ = true;
+                        const RECT tall{0, 0, 600, 800};
+                        if (!SetWindowPos(hwnd_, nullptr, 0, 0, 600, 800, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) || FAILED(ctrl_->put_Bounds(tall))) {
+                            PostQuitMessage(2); return S_OK;
+                        }
+                        auto done = Callback<ICoreWebView2ExecuteScriptCompletedHandler>([](HRESULT r, LPCWSTR val) -> HRESULT {
+                            if (FAILED(r) || !val || wcscmp(val, L"true") != 0) { Log(L"caption styles or restore state failed"); PostQuitMessage(3); }
+                            else { gotCaption_ = true; MaybeDone(); }
                             return S_OK;
                         });
-                    auto finish = Callback<ICoreWebView2NavigationCompletedEventHandler>(
-                        [](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
-                            BOOL success = FALSE;
-                            UINT64 id = 0;
-                            COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-                            if (FAILED(args->get_NavigationId(&id)) || FAILED(args->get_IsSuccess(&success))) {
-                                PostQuitMessage(2); return S_OK;
-                            }
-                            args->get_WebErrorStatus(&status);
-                            LPWSTR source = nullptr;
-                            sender->get_Source(&source);
-                            const bool blank = source && !_wcsicmp(source, L"about:blank");
-                            Log(L"completed id=" + std::to_wstring(id) + L" success=" + std::to_wstring(success) +
-                                L" status=" + std::to_wstring(static_cast<int>(status)) + L" source=" + UriKind(source));
-                            if (source) CoTaskMemFree(source);
-                            const auto classification = guard.ClassifyCompletion(args);
-                            if (classification == ShellNavigationGuard::Completion::QueryFailed || !blank) {
-                                PostQuitMessage(3); return S_OK;
-                            }
-                            if (classification == ShellNavigationGuard::Completion::Initial) {
-                                completed = true;
-                                guard.Finish(success != FALSE);
-                                if (!success) { PostQuitMessage(3); return S_OK; }
-                                Log(L"initial completion accepted");
-                                if (FAILED(sender->PostWebMessageAsJson(LR"({"type":"windowState","maximized":true})"))) {
-                                    PostQuitMessage(2); return S_OK;
-                                }
-                            } else {
-                                if (!second_rejected || id != rejected_id || success) { PostQuitMessage(3); return S_OK; }
-                                second_completed = true;
-                                Log(L"rejected completion ignored");
-                            }
-                            const HRESULT request = sender->PostWebMessageAsJson(L"{\"type\":\"requestViewport\"}");
-                            Log(L"requested viewport hr=" + std::to_wstring(static_cast<long>(request)));
-                            if (FAILED(request)) { PostQuitMessage(2); return S_OK; }
-                            MaybeDone();
-                            return S_OK;
-                        });
-                    auto message = Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-                        [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
-                            LPWSTR source = nullptr, text = nullptr;
-                            args->get_Source(&source);
-                            const HRESULT result = args->TryGetWebMessageAsString(&text);
-                            const bool trusted = source && !_wcsicmp(source, L"about:blank") && guard.AllowsMessages();
-                            const std::wstring msg = trusted && SUCCEEDED(result) && text ? text : L"";
-                            if (msg == L"command minimize") window_commands |= 1;
-                            if (msg == L"command maximize") window_commands |= 2;
-                            if (msg == L"command close") window_commands |= 4;
-                            bool fills_width = false;
-                            const bool valid = msg.starts_with(L"viewport ") && ValidateViewport(msg.c_str(), fills_width);
-                            Log(L"webmessage source=" + UriKind(source) + L" trusted=" + std::to_wstring(trusted) +
-                                L" viewport_valid=" + std::to_wstring(valid));
-                            if (text) CoTaskMemFree(text);
-                            if (source) CoTaskMemFree(source);
-                            if (valid) {
-                                got_viewport = true;
-                                if (!second_completed && !fills_width) got_wide_viewport = true;
-                                if (second_completed && !got_post_rejection_viewport) {
-                                    got_post_rejection_viewport = true;
-                                    Log(L"valid viewport received after rejected navigation");
-                                    const RECT tall{0, 0, 600, 800};
-                                    if (!SetWindowPos(window_handle, nullptr, 0, 0, tall.right, tall.bottom,
-                                                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) ||
-                                        FAILED(controller->put_Bounds(tall))) {
-                                        PostQuitMessage(2); return S_OK;
-                                    }
-                                    auto parsed = Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-                                        [](HRESULT script_result, LPCWSTR value) -> HRESULT {
-                                            if (FAILED(script_result) || !value || wcscmp(value, L"true") != 0) {
-                                                Log(L"caption styles or restore state failed"); PostQuitMessage(3);
-                                            } else {
-                                                got_caption_styles = true;
-                                                Log(L"caption drag/no-drag styles and restore state verified");
-                                                MaybeDone();
-                                            }
-                                            return S_OK;
-                                        });
-                                    constexpr wchar_t script[] = LR"JS((() => {
-                                        const bar = document.querySelector('.topbar');
-                                        const buttons = [...document.querySelectorAll('.caption-button')];
-                                        const region = element => getComputedStyle(element).getPropertyValue('app-region') ||
-                                            getComputedStyle(element).getPropertyValue('-webkit-app-region');
-                                        if (region(bar) !== 'drag' || region(buttons[0].parentElement) !== 'no-drag' ||
-                                            buttons.length !== 3 || buttons[1].getAttribute('aria-label') !== '还原') return false;
-                                        for (const button of buttons) button.click();
-                                        return true;
-                                    })())JS";
-                                    if (!parsed || FAILED(view->ExecuteScript(script, parsed.Get()))) PostQuitMessage(2);
-                                } else if (got_post_rejection_viewport && fills_width) got_tall_viewport = true;
-                            }
-                            MaybeDone();
-                            return S_OK;
-                        });
-                    if (!start || !finish || !message ||
-                        FAILED(view->add_NavigationStarting(start.Get(), &token)) ||
-                        FAILED(view->add_NavigationCompleted(finish.Get(), &token)) ||
-                        FAILED(view->add_WebMessageReceived(message.Get(), &token))) {
-                        Log(L"event registration failed"); PostQuitMessage(2); return S_OK;
-                    }
-                    const std::wstring html = ReadRealHtml();
-                    if (html.empty()) { Log(L"real HTML could not be read"); PostQuitMessage(2); return S_OK; }
-                    guard.Arm();
-                    const HRESULT result = view->NavigateToString(html.c_str());
-                    Log(L"NavigateToString hr=" + std::to_wstring(static_cast<long>(result)));
-                    if (FAILED(result)) { guard.Abort(); PostQuitMessage(2); }
-                    return S_OK;
-                });
-            const HRESULT result = environment->CreateCoreWebView2Controller(window_handle, created.Get());
-            if (FAILED(result)) { Log(L"create controller failed"); PostQuitMessage(2); }
+                        constexpr wchar_t js[] = LR"JS((()=>{const b=document.querySelector('.topbar'),c=[...document.querySelectorAll('.caption-button')],r=e=>getComputedStyle(e).getPropertyValue('app-region')||getComputedStyle(e).getPropertyValue('-webkit-app-region');if(r(b)!=='drag'||r(c[0].parentElement)!=='no-drag'||c.length!==3||c[1].getAttribute('aria-label')!=='还原')return false;c.forEach(x=>x.click());return true;})())JS";
+                        if (!done || FAILED(view_->ExecuteScript(js, done.Get()))) PostQuitMessage(2);
+                    } else if (gotPostRejVp_ && fillsW) gotTall_ = true;
+                }
+                MaybeDone(); return S_OK;
+            });
+            const std::wstring html = ReadRealHtml();
+            if (!onStart || !onDone || !onMsg || html.empty() ||
+                FAILED(view_->add_NavigationStarting(onStart.Get(), &tok)) ||
+                FAILED(view_->add_NavigationCompleted(onDone.Get(), &tok)) ||
+                FAILED(view_->add_WebMessageReceived(onMsg.Get(), &tok))) { PostQuitMessage(2); return S_OK; }
+            guard_.Arm();
+            if (FAILED(view_->NavigateToString(html.c_str()))) { guard_.Abort(); PostQuitMessage(2); }
             return S_OK;
         });
-    const HRESULT result = CreateCoreWebView2EnvironmentWithOptions(nullptr, profile_path.c_str(), options.Get(), ready.Get());
-    if (FAILED(result)) { Log(L"create environment failed"); DestroyWindow(window_handle); CoUninitialize(); return 2; }
-    MSG msg{};
-    BOOL next = 0;
+        if (FAILED(env_->CreateCoreWebView2Controller(hwnd_, created.Get()))) PostQuitMessage(2);
+        return S_OK;
+    });
+    if (FAILED(CreateCoreWebView2EnvironmentWithOptions(nullptr, profilePath_.c_str(), opts.Get(), ready.Get()))) {
+        DestroyWindow(hwnd_); CoUninitialize(); return 2;
+    }
+    MSG msg{}; BOOL next = 0;
     while ((next = GetMessageW(&msg, nullptr, 0, 0)) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-    const int exit_code = next < 0 ? 2 : static_cast<int>(msg.wParam);
-    if (controller) controller->Close();
-    view.Reset(); controller.Reset(); environment.Reset();
-    DestroyWindow(window_handle);
-    CoUninitialize();
-    return exit_code;
+    const int rc = next < 0 ? 2 : static_cast<int>(msg.wParam);
+    if (ctrl_) ctrl_->Close();
+    view_.Reset(); ctrl_.Reset(); env_.Reset();
+    DestroyWindow(hwnd_); CoUninitialize();
+    return rc;
 }

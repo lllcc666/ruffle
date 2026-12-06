@@ -18,7 +18,6 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
-      # Keep the checked-out patch bytes identical to their recipe Git blobs on Windows.
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: 'false'
@@ -42,17 +41,24 @@ jobs:
             /docs/ruffle-frame-and-diagnostics.patch
             /docs/ruffle-wgpu-and-bitmap.patch
 
-      - name: Cache Cargo registry and release target
+      - name: Cache immutable Rust toolchain, Cargo registry, and upstream v0.8.0 mirror
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
+            ~/.rustup/toolchains/1.99.0-x86_64-pc-windows-msvc
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ${{ runner.temp }}/molehero-cargo-target
-          key: molehero-win64-v0.8.0-1.99.0-${{ hashFiles('native-recipe/docs/ruffle-*.patch') }}
+            ${{ runner.temp }}/mrn-upstream.git
+          key: molehero-static-v0.8.0-1.99.0-cd4cb8f4
+
+      - name: Cache incremental Cargo release target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/molehero-cargo-target
+          key: molehero-target-v0.8.0-1.99.0-${{ hashFiles('native-recipe/docs/ruffle-*.patch') }}
           restore-keys: |
-            molehero-win64-v0.8.0-1.99.0-
+            molehero-target-v0.8.0-1.99.0-
 
       - name: Compile the patched Windows x64 runtime without launching it
         shell: pwsh
@@ -62,7 +68,6 @@ jobs:
           MOLEHERO_CARGO_TARGET_DIR: ${{ runner.temp }}/molehero-cargo-target
         run: ./tools/build-ruffle-native.ps1
 
-      # Short-lived project-install artifact, not a Release. No game files or workspace data.
       - name: Upload the Windows executable and its compile provenance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

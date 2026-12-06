@@ -33,14 +33,24 @@ $recipe = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $expectedRecipe = [IO.Path]::GetFullPath((Join-Path $env:GITHUB_WORKSPACE 'native-recipe'))
 if ($recipe -ine $expectedRecipe -or (Read-Git $recipe @('rev-parse', '--verify', 'HEAD')) -cne $env:GITHUB_SHA) { throw 'Recipe checkout mismatch.' }
 if ($stageArtifact -and (Test-Path -LiteralPath $stage)) { throw "Artifact staging path already exists: $stage" }
-$work = Join-Path $env:RUNNER_TEMP ('mrn-' + [Guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory($work)
+
+# Reuse cached bare upstream mirror + deterministic source path so Cargo fingerprints stay valid across CI runs.
+$mirror = Join-Path $env:RUNNER_TEMP 'mrn-upstream.git'; $tagRef = "refs/tags/$tag"
+$mirrorOk = (Test-Path -LiteralPath $mirror -PathType Container) -and ((& git.exe -C $mirror rev-parse --verify "$tagRef^{commit}" 2>$null) -ceq $commit)
+if (-not $mirrorOk) {
+    if (Test-Path -LiteralPath $mirror) { Remove-Item -LiteralPath $mirror -Recurse -Force }
+    Invoke-Native 'git.exe' @('init', '--bare', $mirror)
+    Invoke-Native 'git.exe' @('-C', $mirror, 'fetch', '--depth=1', '--no-tags', $upstream, "$tagRef`:$tagRef")
+    if ((Read-Git $mirror @('rev-parse', '--verify', "$tagRef^{commit}")) -cne $commit) { throw "Upstream $tag commit mismatch." }
+}
+
+$source = Join-Path $env:RUNNER_TEMP 'mrn-src'
+if (Test-Path -LiteralPath $source) { Remove-Item -LiteralPath $source -Recurse -Force }
 try {
-    $source = Join-Path $work 'src'; $tagRef = "refs/tags/$tag"
-    $targetDir = if ($env:MOLEHERO_CARGO_TARGET_DIR) { $env:MOLEHERO_CARGO_TARGET_DIR } else { Join-Path $work 'target' }
-    Invoke-Native 'git.exe' @('init', '--initial-branch=build', $source)
+    $targetDir = if ($env:MOLEHERO_CARGO_TARGET_DIR) { $env:MOLEHERO_CARGO_TARGET_DIR } else { Join-Path $env:RUNNER_TEMP 'molehero-cargo-target' }
+    Invoke-Native 'git.exe' @('clone', '--no-checkout', '--shared', $mirror, $source)
     Invoke-Native 'git.exe' @('-C', $source, 'config', '--local', 'core.longpaths', 'true')
-    Invoke-Native 'git.exe' @('-C', $source, 'fetch', '--depth=1', '--no-tags', $upstream, "$tagRef`:$tagRef")
-    if ((Read-Git $source @('rev-parse', '--verify', "$tagRef^{commit}")) -cne $commit) { throw "Upstream $tag commit mismatch." }
+    Invoke-Native 'git.exe' @('-C', $source, 'sparse-checkout', 'set', '--no-cone', '/*', '!/tests/tests/swfs/')
     Invoke-Native 'git.exe' @('-C', $source, 'checkout', '--detach', $commit)
     $env:SOURCE_DATE_EPOCH = Read-Git $source @('show', '--no-patch', '--format=%ct', 'HEAD')
     $patchRecords = [Collections.Generic.List[string]]::new()
@@ -60,7 +70,9 @@ try {
     & (Join-Path $vs[0] 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
     $sdkVersion = $env:WindowsSDKVersion -replace '[\\/]+$', ''
     $cl = [IO.Path]::GetFullPath((Get-Command cl.exe -CommandType Application | Select-Object -First 1).Path)
-    Invoke-Native 'rustup.exe' @('toolchain', 'install', $toolchain, '--profile', 'minimal')
+    if (-not ((& rustup.exe toolchain list 2>$null) -match [regex]::Escape($toolchain))) {
+        Invoke-Native 'rustup.exe' @('toolchain', 'install', $toolchain, '--profile', 'minimal')
+    }
     Push-Location -LiteralPath $source
     try { Invoke-Native 'rustup.exe' @('run', $toolchain, 'cargo', 'build', '--locked', '--release', '--manifest-path', (Join-Path $source 'Cargo.toml'), '--package', 'ruffle_desktop', '--bin', 'ruffle_desktop', '--target', $target, '--target-dir', $targetDir) }
     finally { Pop-Location }
@@ -82,4 +94,4 @@ try {
         $provenance | Set-Content -LiteralPath (Join-Path $stage 'native-build-provenance.txt') -Encoding utf8NoBOM
     }
     (@('### MoleHero native Ruffle (compile only)', '', '```text') + $provenance + @('```')) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8NoBOM
-} finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Continue }
+} finally { Remove-Item -LiteralPath $source -Recurse -Force -ErrorAction Continue }
