@@ -2,9 +2,9 @@
 
 ## 1. 两层架构与当前基线（10 秒建立全局观）
 
-1. **Ruffle 原生运行时（Rust）**：基于固定上游 `ruffle-rs/ruffle` `v0.8.0`（`cd4cb8f45f144d5a9209f496ee09b60ad136b5b3`），**本地不检出 Rust 源码**。所有运行时修改收敛为 6 份有序子系统补丁（`#01` 宿主子窗口保持原哈希以兼容既有工件校验，`#02–#06` 按正交目录等价合并原 `#01–#28` 全部改动，待 GitHub Actions 恢复后托管编译，`docs/ruffle-*.patch`），通过 GitHub Actions（`lllcc666/ruffle` `molehero` 分支，支持 `push` 与手动 `workflow_dispatch`）编译后安装到 `runtime/native/<commit>/`。
+1. **Ruffle 原生运行时（Rust）**：基于固定上游 `ruffle-rs/ruffle` `v0.8.0`（`cd4cb8f45f144d5a9209f496ee09b60ad136b5b3`），**本地不检出 Rust 源码**。所有运行时修改收敛为 6 份有序子系统补丁（`#01` 宿主子窗口保持原哈希以兼容既有工件校验，`#02–#06` 按正交目录等价合并原 `#01–#28` 全部改动，已由 GitHub Actions 托管编译，`docs/ruffle-*.patch`），通过 GitHub Actions（`lllcc666/ruffle` `molehero` 分支，支持 `push` 与手动 `workflow_dispatch`）编译后安装到 `runtime/native/<commit>/`。
 2. **WebView2 桌面宿主（C++20）**：源码位于 `launcher/client/`（[molehero_client.cpp](launcher/client/molehero_client.cpp)、[shell_navigation.h](launcher/client/shell_navigation.h)、[ui/index.html](launcher/client/ui/index.html)），用本机 MSVC 2022 + CMake + WebView2 SDK 编译为单 EXE（[当前工作区产物](build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe)），内嵌原生运行时、UI 与许可证；放入 `D:\new-molehero\Client\` 后自动加载同目录 `Client.swf` 并支持原生 TCP 联机。
-3. **当前项目进度**：最新交付 `摩尔勇士桌面版-内存与帧优化-f2c86bd1.exe`（配方 `f2c86bd1` / 运行时 `e2cb1f60...` / 宿主 `f7a1ae0c...`），已通过托管编译、资源核验和原游戏输入校验，实机收益尚未量化；`bcdf47a5` 用户反馈有所优化但 CPU、内存占用仍偏高，保留供对照。
+3. **当前项目进度**：最新交付 `摩尔勇士桌面版-战斗贴图字体修复-1a32276c.exe`（配方 `1a32276c` / 运行时 `04db78d0...` / 宿主 `e4733425...`），针对 `84ee9f4d` 实机反馈的战斗卡顿/贴图异常与任务对话缺字完成修复，已通过托管编译、19 项常规与 13 项 DX12 GPU 回归、宿主夹具、5 项 PE 资源与 12 项原游戏输入校验，待用户实机验证。
 
 ## 2. 新会话快速分流（按用户意图直达）
 

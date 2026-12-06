@@ -1,9 +1,10 @@
 # Ruffle 运行时兼容跟踪
 
 > **上游基线**：Ruffle Desktop `v0.8.0`（`cd4cb8f45f144d5a9209f496ee09b60ad136b5b3`）  
-> **工作区待交付**：原 28 份补丁（含新增 `#25–#28`）已按子系统无损合并为 **6 份有序补丁**（源码目录树哈希 `4b6654cc...` 100% 一致），本地 `ruffle_core`、`ruffle_render_wgpu` 编译检查与 24 项单元测试、HardLight Naga 校验全部通过；已移除重复消耗额度的旧 WASM WebView2 工作流并开放 `workflow_dispatch`。截图因果、帧率与实际加速尚未实机验证。  
-> **托管构建阻碍**：远端仓库触发 Actions 返回 HTTP 422：`Actions has been disabled for this repository`（仓库 Actions 权限接口仍显示 `enabled=true`，通常为账号 Actions 额度/计费限制或仓库开关挂起）。待在 GitHub 恢复 Actions 后可直接手动触发 `build-ruffle-native.yml` 产出新运行时并封装交付。  
-> **最近已交付**：`f2c86bd1f20ddb49da18a73391ab980efc883fda`（[Actions 47564808381](https://github.com/lllcc666/ruffle/actions/runs/47564808381)，24 份补丁）；运行时 `e2cb1f60...`，宿主 `f7a1ae0c...`。24 份补丁累积应用、核心编译、5 项内嵌资源及交付后 12 项原版输入校验通过，实机收益尚未量化。  
+> **最新交付**：`1a32276c45397164d32402375eb3e4056fb6aac6` 的六份补丁经 [Actions 47665377031](https://github.com/lllcc666/ruffle/actions/runs/47665377031) 托管编译，工件与六份本地补丁哈希一致；运行时 `04db78d0...`，桌面 EXE `e4733425...`。19 项常规测试、13 项 DX12 GPU 回归、宿主夹具、5 项 PE 资源和交付后 12 项原版输入校验通过；待用户实机验证。<br>
+> **上一交付**：`84ee9f4d0f290a5ade996ef405570d58df817e71`（[Actions 47649170805](https://github.com/lllcc666/ruffle/actions/runs/47649170805)），运行时 `251c8b46...`，桌面 EXE `a21f769b...`。实机日志确认切图慢离屏绘制归零、零崩溃，但战斗中 `root_layers=124` 的大位图缓存触发纹理池抖动（4 秒内创建 384→2282 张、淘汰 395 张），同时用户反馈战斗贴图错误与任务对话部分字体无法加载。<br>
+> **补丁验证**：六份补丁按顺序累积应用；本次生产代码检查、19 项常规测试与 13 项显式 DX12 GPU 回归测试（含透明目标复杂混合/滤镜防 NaN 与大位图缓存批式分段复用）全部通过。<br>
+> **上一交付**：`f2c86bd1f20ddb49da18a73391ab980efc883fda`（[Actions 47564808381](https://github.com/lllcc666/ruffle/actions/runs/47564808381)，24 份补丁）；运行时 `e2cb1f60...`，宿主 `f7a1ae0c...`。24 份补丁累积应用、核心编译、5 项内嵌资源及交付后 12 项原版输入校验通过，实机收益尚未量化。<br>
 > **上一交付**：`3b942238f6d0e4d613488769ee3bb69876bee431`（[Actions 47562410820](https://github.com/lllcc666/ruffle/actions/runs/47562410820)，23 份补丁）；本地 11 项缓冲池测试、资源与原版输入校验通过。  
 > **上一交付对照**：`bcdf47a5` 用户反馈有所优化、CPU 和内存占用仍偏高，暂无同场景量化对照。  
 > **上一对照版**：`6f5eb53c537799b57f945d80a97880e6e8267906`（[Actions 47552797217](https://github.com/lllcc666/ruffle/actions/runs/47552797217)，18 份补丁），运行时 `4510722d...`，宿主 `68fb63d7...`。  
@@ -26,7 +27,7 @@
 
 ## 2. 补丁顺序与子系统划分矩阵（原 28 份补丁无损收敛）
 
-配方定义于 [tools/build-ruffle-native.ps1](../tools/build-ruffle-native.ps1)，每次构建在固定 `v0.8.0` 上按 `#01 → #06` **顺序累积应用**。其中 `#01` 保持原字节不变以兼容既有 `native-build-provenance.txt` 的 CMake 校验；`#02` 叠加在 `#01` 的 `desktop/` 之上；`#02–#06` 五份子系统补丁按目录域**完全正交、零跨补丁冲突**，且与原 `#01–#28` 叠加后的源码树（`4b6654ccc656a0b632d663ebd28f0a84502d237d`）逐字节一致：
+配方定义于 [tools/build-ruffle-native.ps1](../tools/build-ruffle-native.ps1)，每次构建在固定 `v0.8.0` 上按 `#01 → #06` **顺序累积应用**。其中 `#01` 保持原字节不变以兼容既有 `native-build-provenance.txt` 的 CMake 校验；`#02` 叠加在 `#01` 的 `desktop/` 之上；`#02–#06` 五份子系统补丁按目录域正交。最初合并版与原 `#01–#28` 叠加后的源码树（`4b6654ccc656a0b632d663ebd28f0a84502d237d`）逐字节一致，本轮 `#06` 又包含新的渲染优化：
 
 | # | 补丁文件 | 独占 / 触及的上游路径域 | 合并涵盖的原补丁与核心改动 |
 |---|---|---|---|
@@ -35,7 +36,7 @@
 | 03 | [ruffle-text-and-fonts.patch](ruffle-text-and-fonts.patch) | `core/src/html/layout.rs`, `core/src/font.rs`, `core/src/font/*`, `core/src/display_object/edit_text.rs` | 原 `#03`, `#08`, `#15(layout)`：HTML 布局全路径设备字体 CJK 回退与字体探针、Windows 12–17 ppem 宋体原生点阵绘制 |
 | 04 | [ruffle-avm2-and-loader.patch](ruffle-avm2-and-loader.patch) | `core/src/avm2/**`, `core/src/display_object/movie_clip.rs`, `core/src/loader.rs`, `frontend-utils/src/backends/navigator.rs` | 原 `#01`, `#04`, `#06`, `#07`, `#09`, `#22`, `#24`, `#26`：`cn-gb` 编码、`Dictionary` 弱键、`Loader` 停止边界、`MovieClip` 标签缓存与免场景名分配、`URLLoader` 取消/分块进度、事件派发栈内快照与只读免写屏障 |
 | 05 | [ruffle-frame-and-diagnostics.patch](ruffle-frame-and-diagnostics.patch) | `core/src/player.rs`, `core/src/frame_lifecycle.rs`, `core/src/frame_diagnostics.rs` | 原 `#05`, `#18`：`run_frame` 浮点毫秒补帧预算、按 Player 独立统计帧/AVM2/update/render CPU 墙钟分位数 |
-| 06 | [ruffle-wgpu-and-bitmap.patch](ruffle-wgpu-and-bitmap.patch) | `core/src/bitmap/bitmap_data.rs`, `render/wgpu/**` | 原 `#02`, `#11–#13`, `#15(wgpu)`, `#19–#21(wgpu)`, `#23`, `#25`, `#27`, `#28`：按块空位图跳过上传、离屏单采样直绘与 0 MSAA 预算、192 MiB 纹理池与 64 MiB 读回池、透明位图按行读回、透明 `HardLight` 防除零、慢离屏与慢读回分段计时探针 |
+| 06 | [ruffle-wgpu-and-bitmap.patch](ruffle-wgpu-and-bitmap.patch) | `core/src/bitmap/bitmap_data.rs`, `render/wgpu/**` | 原 `#02`, `#11–#13`, `#15(wgpu)`, `#19–#21(wgpu)`, `#23`, `#25`, `#27`, `#28`：按块空位图跳过上传、离屏单采样直绘与 0 MSAA 预算、192 MiB 纹理池与 64 MiB 读回池、透明位图按行读回、透明 `HardLight` 防除零、慢离屏与慢读回分段计时探针，以及本版的安全直接绘制、共享纹理缓存和大混合层分段 |
 
 ---
 
@@ -43,12 +44,13 @@
 
 当用户提供实机反馈或日志（目录：`%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\`）时，按顺序核对：
 
-1. **先读 `host.log`（UTF-16LE）确认版本**：核对末条 `[YYYY-MM-DD HH:MM:SS] runtime-sha256=... host=...` 是否匹配预期交付版本（最近交付的运行时为 `e2cb1f60…`，6f 版为 `4510722d…`，第四版为 `c3f243a5…`），避免拿旧版 EXE 日志误判。
+1. **先读 `host.log`（UTF-16LE）确认版本**：核对末条 `[YYYY-MM-DD HH:MM:SS] runtime-sha256=... host=...` 是否匹配预期交付版本（最新交付的运行时为 `04db78d0…`，84 版为 `251c8b46…`，78 版为 `b89f6133…`，f2 版为 `e2cb1f60…`，6f 版为 `4510722d…`，第四版为 `c3f243a5…`），避免拿旧版 EXE 日志误判。
 2. **再读 `runtime-panic.log` 查致命崩溃**：确认是否仍出现 `wgpu error: Out of Memory`（`wgpu_core.rs:1637:26`）或 `0x887A0005` 设备移除。
 3. **最后在 `ruffle.log` 检索诊断探针**：
    - `Bitmap textures after` — 每 600 帧输出累计新建纹理数量和估算字节；不是当前显存占用。第四版还报告回收命中。
    - `Slow offscreen draw` — 离屏绘制命令数和 CPU 墙钟耗时；
-   - `Slow frame:` — 统计 `bitmap caches + draw + submit` 的 CPU 墙钟耗时；第四版额外统计绘制命令类型。
+   - `Slow frame:` — 统计渲染获取、缓存更新、绘制和提交的 CPU 墙钟耗时；本版额外记录纹理池累计创建、复用与淘汰等指标。
+   - `Slow bitmap cache:` — 本版按低频率记录慢缓存的尺寸、命令、滤镜及分段情况。
    - `Font resolution:` — 检查字体回退命中。
    - `frame diagnostics` — 各阶段独立窗口的 CPU 墙钟均值、p95 和最大值；update 包含所有 update 调用，各阶段可能重叠。
 
@@ -64,13 +66,25 @@
 - 标签优化后的上游回归：四项 `movieclip_currentlabels`（含重复标签）、一项 `movieclip_currentscene` 和一项 `movieclip_scenes` 均通过。
 - [独立标签身份夹具](../tools/audit/ruffle-currentlabels-identity/README.md) 构造两个场景、四个标签；优化前与 28 份补丁后的源码分别以独立构建目录运行，输出均符合同一预期。验证范围包括数组与标签对象身份、快照修改隔离、场景对象身份、只读标签赋值的 `ReferenceError #1074` 和原型读取；这些不是 Flash Player 实测。
 - 像素反预乘候选的局部合成对照覆盖 65,536 种 alpha/通道组合，输出一致；六轮每轮约 210 万像素的中位耗时，全透明 5.530→4.707 ms、全不透明 7.075→5.338 ms、混合 6.054→6.569 ms、半透明 5.138→6.002 ms。混合输入未见稳定收益且缺少游戏像素分布，未加入运行时。
-- 用户对 21 补丁版反馈有所优化；当前 24 补丁桌面包由工作区宿主源码构建，托管编译、运行时来源、五项内嵌资源及交付后 12 项原版输入基线均已核对。尚无同场景的帧率、内存或长期稳定性量化对照。
+- 用户对 21 补丁版反馈有所优化；此前 24 补丁桌面包和最新六补丁桌面包均经过托管编译、运行时来源、五项内嵌资源及交付后 12 项原版输入核对。尚无同场景的帧率、内存或长期稳定性量化对照。
 
 ### 2026-12-06 区域地图与长帧线索
 
 区域地图资源 `MapAllModule.swf` 的 `RES_map1/RES_map2 → Sprite153 → Shape152` 含 938 条低透明度白色线段，其上有半透明 HardLight 位图图层。HardLight 在源像素不透明而目标完全透明时原先计算 `dst.rgb / dst.a`；#25 避免此处除以零，但尚无证据证明它导致截图中的线条。图层内容和原版呈现需实机对照，不应删除原始线条。
 
-最新 `e2cb1f60…` 会话曾记录 459 条命令约 394 ms、647 条命令约 616 ms 的离屏绘制，以及 189 ms 的渲染慢帧。现有日志未标记游戏场景，时间均为 CPU 墙钟，不能推断 GPU 执行时间或直接归因切图、战斗。#27 对超过 40 ms 的离屏绘制记录目标尺寸、直接路径、回退原因、准备、命令编码与 flush 时间；#28 对慢读回分别记录提交、映射等待与数据处理时间。这些均为 CPU 墙钟，需在相同场景复测后进一步定位。
+旧版 `e2cb1f60…` 会话曾记录 459 条命令约 394 ms、647 条命令约 616 ms 的离屏绘制，以及 189 ms 的渲染慢帧。现有日志未标记游戏场景，时间均为 CPU 墙钟，不能推断 GPU 执行时间或直接归因切图、战斗。#27 对超过 40 ms 的离屏绘制记录目标尺寸、直接路径、回退原因、准备、命令编码与 flush 时间；#28 对慢读回分别记录提交、映射等待与数据处理时间。这些均为 CPU 墙钟，需在相同场景复测后进一步定位。
+
+### 2026-12-06 18:23 会话的切图与战斗线索
+
+- host.log 核对本次使用 b89f6133 运行时；ruffle.log 的相关记录覆盖 UTC 10:23–10:25。一次 3200×2240 离屏绘制的 647 条命令编码耗时 3.245 秒，另一次 459 条命令耗时 416 毫秒；原路径因复杂命令回退到整幅临时纹理。1609×1127 位图读回耗时 2.804 秒，其中映射等待 2.802 秒、像素处理 2.1 毫秒；另一次 1599×1177 读回等待 1.630 秒。这些均为 CPU 墙钟，记录之间可能相互关联，不应简单相加，也不能当作 GPU 耗时。
+- 慢帧日志中有多次仅更新 3 个位图缓存却耗时约 69–159 毫秒的记录；某次渲染提交还耗时 141 毫秒。日志没有可靠的场景标签，也不足以区分滤镜、纹理创建和队列背压，不能声称单一根因。原游戏 [SystemFrameRateManager](as3-reference/NewDLL/com/mole2/core/manager/SystemFrameRateManager.as) 将舞台帧率设为 25，[BattleProgressManager](as3-reference/NewDLL/com/mole2/core/battle/BattleProgressManager.as) 在战斗中也临时设置 25；不通过修改游戏时序制造 30 FPS。
+- 本版第六个补丁允许在递归检查目标纹理别名后对内建混合及遮罩命令直接离屏绘制；主画面与离屏纹理池共享空闲资源，并为同时借出的可缓存纹理预留归还空间；需要新尺寸时按最近使用顺序淘汰旧的空闲纹理。仅在离屏位图绘制预计中间纹理超出 192 MiB 缓存预算时，在完整遮罩边界之间分段；主画面和普通位图缓存维持原路径。预算限制的是空闲资源及预留缓存额度，不是实际 GPU 显存上限。未知着色器、Stage3D、目标纹理别名等保守回退；分段路径不用于多重采样和存在跨层 Alpha/Erase 依赖的命令。另增加慢缓存、取帧及纹理池命中诊断。
+- 本地生产代码 cargo check 通过，19 项常规单元测试和 11 项显式 DX12 GPU 测试通过；像素对照覆盖遮罩、混合、缓存、滤镜与清屏颜色。多重采样对照使用测试配置，生产版继续沿用原有单采样策略，不能由此推断实机画质。1600×1120、24 个合成层的三轮测试中，原路径累计创建纹理分别为 39/52/65 张，分段路径均为 6 张；首轮耗时约 184.7→121.9 毫秒，后两轮分别约 70.8→75.2、46.5→49.4 毫秒，因此分段仅限离屏位图绘制。测试结果受场景与缓存状态影响，既不是显存峰值，也不是游戏帧率；该版本已通过托管编译、工件校验、桌面封装和交付后 12 项原版输入核验；实际效果仍待用户实机验证。
+
+- **本版 `1a32276c` 针对 `84ee9f4d` 实机问题的三项修复**：
+  1. **战斗复杂混合与滤镜贴图异常（`#06`）**：修复 `overlay` / `darken` / `lighten` / `difference` / `invert` 混合着色器在 `dst.a == 0.0` 处因 `dst.rgb / dst.a` 产生 `NaN` 并在后续混合中污染贴图的问题，以及 `color_matrix.wgsl` 在 `color.a == 0.0` 处因 `color.rgb / color.a` 产生 `NaN` 的问题（战斗背景与特效 SWF 含大量透明目标滤镜与混合层）；新增 DX12 回归测试 `gpu_complex_blends_and_color_matrix_on_transparent_target_avoid_nan` 通过。
+  2. **战斗 124 层大位图缓存卡顿与纹理池抖动（`#06`）**：当单次位图缓存/离屏目标的顶层混合纹理估算超过 96 MiB（纹理池半数预算）时，按每批最多 8 个独立层（上限 48 MiB）分批分段绘制并立即归还复用纹理，避免 124 层同时占用超预算而反复创建/淘汰；新增 DX12 回归测试 `gpu_large_bitmap_cache_streams_in_batches_without_pool_thrash` 验证热重绘零新建、零淘汰。
+  3. **任务对话部分字体无法加载（`#03`）**：`core/src/html/layout.rs` 在匹配 `_sans` / `_serif` / `_typewriter` 默认字体时此前绕过了 `with_cjk_fallback`，且嵌入字体（`useOutlines=true` 但仅含子集字形的 SWF 文本框）也因 `font_type == FontType::Device` 限制未追加系统 CJK 字体；现已放开这两处路径并补全 `Microsoft YaHei` / `SimSun` / `SimHei` 回退链。
 
 ## 4. 继续排查的方向
 
@@ -88,3 +102,4 @@
 - 在相近战斗场景分别观察至少 3 场，记录帧时间或帧率分布、最低值和卡顿位置；结合运行日志的阶段统计比较中位数及高分位耗时。
 - 核对文字和边缘画质；由用户自行操作，分享日志前先删除账号、网络地址等敏感内容。
 - 对比相同指标后再计算提升倍数；补丁通过检查、编译成功或累计纹理创建量都不能代替实机帧率和稳定性结果。
+- [帧诊断对照工具](../tools/audit/FRAME-DIAGNOSTICS.md) 可以按场景区间比较两个版本的阶段耗时，并标明样本数、丢弃窗口及统计口径。

@@ -1,16 +1,16 @@
 # 摩尔勇士 WebView2 桌面客户端
 
-## 1. 当前交付版（地图与战斗优化）
+## 1. 当前交付版（战斗贴图/缓存分段与任务对话字体修复）
 
 | 项目 | 当前值 |
 |---|---|
-| 客户端安装路径 | `D:\new-molehero\Client\摩尔勇士桌面版-内存与帧优化-f2c86bd1.exe`（独立文件，原游戏文件未改写） |
-| 工作区构建产物 | [MoleHeroDesktop.exe](../build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe)（28,169,728 字节） |
-| 宿主 EXE SHA-256 | `f7a1ae0c1b8f1cca5227fb938f09a240341990a1e9dd248dd890ad69a9932622` |
-| 内嵌原生运行时 | `e2cb1f60442a6739167dd66ab37705fb5173e6c5a5a59795e684adff023aa74e`（配方 `f2c86bd1`，[Run 47564808381](https://github.com/lllcc666/ruffle/actions/runs/47564808381)） |
+| 客户端安装路径 | `D:\new-molehero\Client\摩尔勇士桌面版-战斗贴图字体修复-1a32276c.exe`（独立文件，原游戏文件未改写） |
+| 工作区最新验证构建 | [MoleHeroDesktop.exe](../build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe)（28,180,992 字节；复用固定构建目录） |
+| 已交付宿主 EXE SHA-256 | `e4733425e5c418d2cab378e51253dc91fc9da2fe2d953303271e8706ae292a7c` |
+| 内嵌原生运行时 | `04db78d0e044b5c0cb8a4bb9896da7303d85b10d2549969843ad7a7ba0d4bbb2`（配方 `1a32276c`，[Run 47665377031](https://github.com/lllcc666/ruffle/actions/runs/47665377031)） |
 | 核心宿主源码 | [molehero_client.cpp](../launcher/client/molehero_client.cpp)、[shell_navigation.h](../launcher/client/shell_navigation.h)、[ui/index.html](../launcher/client/ui/index.html)、[CMakeLists.txt](../launcher/client/CMakeLists.txt)、[RUFFLE-LICENSE.md](../launcher/client/RUFFLE-LICENSE.md) |
 
-> **宿主源码同步说明**：包含会话横幅、状态栏运行时短哈希与临时 `--graphics dx12` 对照参数的宿主与导航头源码已随本次清理一并纳入 `molehero` 分支版本控制。
+> 新包包含离屏绘制与纹理缓存优化，已交付并完成离线构建及资源核验，尚未由用户实机验证；宿主隔离修复详情见 [工程审查记录](engineering-review.md)。
 
 ---
 
@@ -31,8 +31,8 @@
 ## 3. 校验状态与版本演进
 
 - **第四版已通过离线校验**：17 份补丁在 `v0.8.0` 上 `17/17` 干净应用；Actions 编译产物与 `native-build-provenance.txt` 一致；MSVC 2022 Release x64 编译通过；PE 内嵌资源 `1001–1005` 校验通过；12 项原版输入核验与 [输入基线](audit-data/desktop-client-input-baseline.tsv) 一致。
-- **当前版已通过离线校验**：24 份补丁累积应用，本地核心与托管编译、5 项内嵌资源和交付后 12 项原版输入核验均通过；事件行为运行验证与新版本实机收益尚未量化。前一配方的 11 项池测试通过。
-- **尚无量化对照**：长时间稳定性、相同场景的帧率及 CPU/内存变化尚未量化；后续分析不依赖用户手动测试。
+- **当前版已通过离线校验**：六份补丁的托管工件来源与本地哈希一致，宿主离线夹具、5 项内嵌资源和交付后 12 项原版输入核验均通过；实机效果尚未量化。此前核心、wgpu 与相关单元测试结果见 [运行时兼容跟踪](runtime-compatibility.md)。
+- **尚无量化对照**：长时间稳定性、相同场景的帧率及 CPU/内存变化尚未量化；由用户实机操作，并按 [对照说明](../tools/audit/FRAME-DIAGNOSTICS.md) 记录后分析。
 
 | 阶段 | 配方提交 | 核心变化 | 状态 |
 |---|---|---|---|
@@ -43,4 +43,7 @@
 | 第一阶段交付 | `6f5eb53c` | 纹理池逐项计费、停用不安全复用、帧诊断 | 保留供对照 |
 | 上一交付 | `bcdf47a5` | 读回复制、空图检测与 GPU 错误诊断 | 用户反馈有所优化，CPU 和内存占用仍偏高 |
 | 上一交付 | `3b942238` | 事件派发快照和空闲读回池预算 | 本地测试、托管编译、资源和原版输入核验通过 |
-| 当前交付 | `f2c86bd1` | 避免只读事件监听器时触发 GC 写屏障 | 本地核心与托管编译、补丁累积应用、资源和原版输入核验通过 |
+| 上一交付 | `f2c86bd1` | 避免只读事件监听器时触发 GC 写屏障 | 本地核心与托管编译、补丁累积应用、资源和原版输入核验通过 |
+| 上一交付 | `78b040a8` | HardLight 透明目标修复、标签与离屏/读回诊断，以及宿主目录隔离修复 | 用户反馈切图卡顿和战斗掉帧 |
+| 上一交付 | `84ee9f4d` | 安全离屏直绘、纹理缓存复用与大层分段 | 实机切图离屏慢帧归零；战斗中 124 层位图缓存仍抖动，且有贴图异常与任务对话缺字 |
+| 当前交付 | `1a32276c` | 复杂混合/滤镜透明目标防除零、大位图缓存批式分段复用、`_sans`/`_serif`/`_typewriter` 与嵌入字体 CJK 回退 | 托管编译、13 项 DX12 回归、宿主夹具与 5+12 项离线校验通过，待用户实机验证 |
