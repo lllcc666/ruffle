@@ -1,0 +1,14 @@
+diff --git a/render/wgpu/shaders/blend/hardlight.wgsl b/render/wgpu/shaders/blend/hardlight.wgsl
+--- a/render/wgpu/shaders/blend/hardlight.wgsl
++++ b/render/wgpu/shaders/blend/hardlight.wgsl
+@@ -32,6 +32,10 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+     var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
+ 
+     if (src.a > 0.0) {
++        // Pixels are premultiplied. A transparent destination contributes nothing.
++        if (dst.a == 0.0) {
++            return src;
++        }
+         return vec4<f32>(src.rgb * (1.0 - dst.a) + dst.rgb * (1.0 - src.a) + src.a * dst.a * blend_func(src.rgb / src.a, dst.rgb / dst.a), src.a + dst.a * (1.0 - src.a));
+     } else {
+         if (true) {

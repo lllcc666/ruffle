@@ -1,0 +1,47 @@
+diff --git a/core/src/avm2/globals/flash/display/movie_clip.rs b/core/src/avm2/globals/flash/display/movie_clip.rs
+--- a/core/src/avm2/globals/flash/display/movie_clip.rs
++++ b/core/src/avm2/globals/flash/display/movie_clip.rs
+@@ -128,6 +128,7 @@ fn labels_for_scene<'gc>(
+     activation: &mut Activation<'_, 'gc>,
+     mc: MovieClip<'gc>,
+     scene: &Scene,
++    include_scene_name: bool,
+ ) -> Result<(String, u16, ArrayObject<'gc>), Error<'gc>> {
+     let Scene {
+         name: scene_name,
+@@ -151,7 +152,7 @@ fn labels_for_scene<'gc>(
+         .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
+ 
+     Ok((
+-        scene_name.to_string(),
++        if include_scene_name { scene_name.to_string() } else { String::new() },
+         *scene_length,
+         ArrayObject::from_storage(activation.context, frame_labels),
+     ))
+@@ -174,7 +175,7 @@ pub fn get_current_labels<'gc>(
+             start: 1,
+             length: mc.header_frames(),
+         });
+-        return Ok(labels_for_scene(activation, mc, &scene)?.2.into());
++        return Ok(labels_for_scene(activation, mc, &scene, false)?.2.into());
+     }
+ 
+     Ok(Value::Undefined)
+@@ -197,7 +198,7 @@ pub fn get_current_scene<'gc>(
+             start: 1,
+             length: mc.header_frames(),
+         });
+-        let (scene_name, scene_length, scene_labels) = labels_for_scene(activation, mc, &scene)?;
++        let (scene_name, scene_length, scene_labels) = labels_for_scene(activation, mc, &scene, true)?;
+         let scene_class = activation.context.avm2.classes().scene;
+         let args = [
+             AvmString::new_utf8(activation.gc(), scene_name).into(),
+@@ -274,7 +275,7 @@ pub fn get_scenes<'gc>(
+             .into_iter()
+             .map(|scene| {
+                 let (scene_name, scene_length, scene_labels) =
+-                    labels_for_scene(activation, mc, &scene)?;
++                    labels_for_scene(activation, mc, &scene, true)?;
+                 let scene_class = activation.context.avm2.classes().scene;
+                 let args = [
+                     AvmString::new_utf8(activation.gc(), scene_name).into(),
