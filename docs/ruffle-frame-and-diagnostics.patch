@@ -44,10 +44,10 @@ index 3c73b54..05f4e60 100644
 +        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
      }
 diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
-index 91bdb52..d24c6cf 100644
+index 91bdb52..ab7d6d6 100644
 --- a/core/src/frame_lifecycle.rs
 +++ b/core/src/frame_lifecycle.rs
-@@ -20,2 +20,53 @@ use tracing::instrument;
+@@ -20,2 +20,52 @@ use tracing::instrument;
  
 +/// Conservative generations for work reachable from the stage or orphan list.
 +/// A traversal only marks its starting generation clean if no callback dirtied
@@ -59,7 +59,6 @@ index 91bdb52..d24c6cf 100644
 +    scripts_clean_gen: u64,
 +    construct_depth: u32,
 +    scripts_depth: u32,
-+    pub(crate) swf9_goto_construct_depth: u16,
 +    #[cfg(test)]
 +    construct_runs: usize,
 +    #[cfg(test)]
@@ -70,7 +69,7 @@ index 91bdb52..d24c6cf 100644
 +    fn default() -> Self {
 +        Self {
 +            construct_dirty_gen: 1, construct_clean_gen: 0, scripts_dirty_gen: 1, scripts_clean_gen: 0,
-+            construct_depth: 0, scripts_depth: 0, swf9_goto_construct_depth: 0,
++            construct_depth: 0, scripts_depth: 0,
 +            #[cfg(test)]
 +            construct_runs: 0,
 +            #[cfg(test)]
@@ -101,15 +100,15 @@ index 91bdb52..d24c6cf 100644
 +}
 +
  /// Which phase of the frame we're currently in.
-@@ -79,2 +130,3 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
+@@ -79,2 +129,3 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
  
 +    context.frame_work.mark_all_dirty();
      *context.frame_phase = FramePhase::Enter;
-@@ -132,3 +184,2 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -132,3 +183,2 @@ pub fn run_inner_goto_frame<'gc>(
          initial_clip.base().set_skip_next_enter_frame(true);
 -
          return;
-@@ -139,5 +190,10 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -139,5 +189,10 @@ pub fn run_inner_goto_frame<'gc>(
  
 -    // When performing goto, frame scripts behave the same as when entering a new frame
 -    // so no separate cleanup is performed on ones registered during frame script phase
@@ -123,7 +122,7 @@ index 91bdb52..d24c6cf 100644
 +        clip.mark_subtree_all_dirty(context);
 +    }
  
-@@ -146,6 +202,16 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -146,6 +201,16 @@ pub fn run_inner_goto_frame<'gc>(
      *context.frame_phase = FramePhase::Construct;
 -    OrphanManager::each_orphan_obj(context, |orphan, context| {
 -        orphan.construct_frame(context);
@@ -144,7 +143,7 @@ index 91bdb52..d24c6cf 100644
 +        }
 +    }
      broadcast_frame_constructed(context);
-@@ -153,6 +219,16 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -153,6 +218,16 @@ pub fn run_inner_goto_frame<'gc>(
      *context.frame_phase = FramePhase::FrameScripts;
 -    stage.run_frame_scripts(context);
 -    OrphanManager::each_orphan_obj(context, |orphan, context| {
@@ -165,7 +164,7 @@ index 91bdb52..d24c6cf 100644
 +        }
 +    }
  
-@@ -177,5 +253,7 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -177,5 +252,7 @@ pub fn run_inner_goto_frame<'gc>(
  pub fn broadcast_frame_entered<'gc>(context: &mut UpdateContext<'gc>) {
 -    let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
      let dobject_constr = context.avm2.classes().display_object;
@@ -175,7 +174,7 @@ index 91bdb52..d24c6cf 100644
 +        Avm2::broadcast_event(context, enter_frame_evt, dobject_constr);
 +    }
  }
-@@ -184,5 +262,7 @@ pub fn broadcast_frame_entered<'gc>(context: &mut UpdateContext<'gc>) {
+@@ -184,5 +261,7 @@ pub fn broadcast_frame_entered<'gc>(context: &mut UpdateContext<'gc>) {
  pub fn broadcast_frame_constructed<'gc>(context: &mut UpdateContext<'gc>) {
 -    let frame_constructed_evt = EventObject::bare_default_event(context, "frameConstructed");
      let dobject_constr = context.avm2.classes().display_object;
@@ -185,7 +184,7 @@ index 91bdb52..d24c6cf 100644
 +        Avm2::broadcast_event(context, frame_constructed_evt, dobject_constr);
 +    }
  }
-@@ -191,5 +271,7 @@ pub fn broadcast_frame_constructed<'gc>(context: &mut UpdateContext<'gc>) {
+@@ -191,5 +270,7 @@ pub fn broadcast_frame_constructed<'gc>(context: &mut UpdateContext<'gc>) {
  pub fn broadcast_frame_exited<'gc>(context: &mut UpdateContext<'gc>) {
 -    let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
      let dobject_constr = context.avm2.classes().display_object;
@@ -195,11 +194,11 @@ index 91bdb52..d24c6cf 100644
 +        Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
 +    }
  
-@@ -202,2 +284,3 @@ fn run_frame_script_cleanup<'gc>(context: &mut UpdateContext<'gc>) {
+@@ -202,2 +283,3 @@ fn run_frame_script_cleanup<'gc>(context: &mut UpdateContext<'gc>) {
      while let Some(clip) = context.frame_script_cleanup_queue.pop_front() {
 +        clip.mark_subtree_scripts_dirty(context);
          clip.set_has_pending_script(true);
-@@ -230 +313,113 @@ pub fn catchup_display_object_to_frame<'gc>(
+@@ -230 +312,108 @@ pub fn catchup_display_object_to_frame<'gc>(
  }
 +#[cfg(test)]
 +mod goto_work_tests {
@@ -288,17 +287,12 @@ index 91bdb52..d24c6cf 100644
 +            suit.post_instantiation(context, None, Instantiator::Movie, false);
 +            suit.enter_frame(context);
 +            suit.construct_frame(context);
-+            // Simulate a deeply nested constructor-triggered goto at the guard boundary.
-+            context.frame_work.swf9_goto_construct_depth = 15;
 +            suit.goto_frame(context, GotoInfo { frame: 2, stop_or_play: StopOrPlay::Stop });
-+            assert_eq!(context.frame_work.swf9_goto_construct_depth, 15);
-+            context.frame_work.swf9_goto_construct_depth = 0;
 +            let child = suit.child_by_index(0).expect("target frame must place the child");
 +            assert!(child.object2().is_some(), "getChildAt must see a constructed AVM2 object");
 +            for _ in 0..250 {
 +                suit.goto_frame(context, GotoInfo { frame: 2, stop_or_play: StopOrPlay::Stop });
 +            }
-+            assert_eq!(context.frame_work.swf9_goto_construct_depth, 0);
 +            assert_eq!((child.x(), child.y()), (Twips::from_pixels(275.1), Twips::from_pixels(200.1)));
 +            // Equivalent to the frameHandle callback once getChildAt(0) succeeds.
 +            child.set_x(Twips::ZERO);
