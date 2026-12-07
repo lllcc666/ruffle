@@ -3,8 +3,8 @@
 ## 1. 两层架构与当前基线（10 秒建立全局观）
 
 1. **Ruffle 原生运行时（Rust）**：基于固定上游 `ruffle-rs/ruffle` `v0.8.0`（`cd4cb8f45f144d5a9209f496ee09b60ad136b5b3`），**本地不检出 Rust 源码**。所有运行时修改收敛为 6 份有序子系统补丁（`#01` 宿主子窗口保持原哈希以兼容既有工件校验，`#02–#06` 按正交目录等价合并原 `#01–#28` 全部改动，已由 GitHub Actions 托管编译，`docs/ruffle-*.patch`），通过 GitHub Actions（`lllcc666/ruffle` `molehero` 分支，支持 `push` 与手动 `workflow_dispatch`）编译后安装到 `runtime/native/<commit>/`。
-2. **WebView2 桌面宿主（C++20）**：源码位于 `launcher/client/`（[molehero_client.cpp](launcher/client/molehero_client.cpp)、[shell_navigation.h](launcher/client/shell_navigation.h)、[ui/index.html](launcher/client/ui/index.html)），用本机 MSVC 2022 + CMake + WebView2 SDK 编译为单 EXE（[当前工作区产物](build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe)），内嵌原生运行时、UI 与许可证；放入 `D:\new-molehero\Client\` 后自动加载同目录 `Client.swf` 并支持原生 TCP 联机。
-3. **当前项目进度**：最新交付 `摩尔勇士桌面版-地图浮窗与混合层优化-c601d0f2.exe`（配方 `c601d0f2` / 运行时 `a1a6a05d...` / 宿主 `a1c47751...`）。**源码差异已定位**：AVM2 悬停事件与浮窗、混合层边界、`run_goto` 与慢帧诊断；**托管编译通过**：Actions `47689708681`，6 份补丁哈希一致；**离线校验通过**：任务提供的先前 182 项源码校验，以及本次宿主夹具、MSVC 编译、5 项 PE 资源和 12 项原游戏输入校验；**待用户实机验证**。上一版 `f00fd9e1` 会话日志显示一次 290 个顶层混合层的离屏绘制为 149.67 ms CPU 墙钟，`update_drag_mouse` 一个 600 次样本窗口均值 3.012 ms、p95 3.413 ms；不能据此断定单一根因。
+2. **WebView2 桌面宿主（C++20）**：源码位于 `launcher/client/`（[molehero_client.cpp](launcher/client/molehero_client.cpp)、[shell_navigation.h](launcher/client/shell_navigation.h)、[ui/index.html](launcher/client/ui/index.html)），用本机 MSVC 2022 + CMake + WebView2 SDK 编译为单 EXE（[当前工作区产物](build/desktop-de2bf33f/Release/MoleHeroDesktop.exe)），内嵌原生运行时、UI 与许可证；放入 `D:\new-molehero\Client\` 后自动加载同目录 `Client.swf` 并支持原生 TCP 联机。
+3. **当前项目进度**：最新交付 `D:\new-molehero\Client\摩尔勇士桌面版-战斗装备与运存30帧优化-de2bf33f.exe`（28,268,544 字节；配方 `de2bf33f6b80033ddc970f4f7bdf595580be1279`；[Actions 47755475311](https://github.com/lllcc666/ruffle/actions/runs/47755475311)；运行时 SHA-256 `da5d4a6de4cc7a068c67ef2469f721a95ebf3568b37cc3fd4744c7d289bff490`；交付 EXE SHA-256 `ba93ba83e2823eb39f2d3cd8bb66f57d4a71c8d1b2d0ef70d3fe4c450491d63d`）。**源码差异已定位**：SWF 9 跨帧子对象构造、重复跳帧及渲染等路径；**托管编译通过**：六份补丁来源哈希一致；**离线校验通过**：补丁顺序应用、宿主路径与 WebView2 夹具、MSVC 2022 Release、5/5 PE 资源和交付后 12/12 原游戏输入；**用户实机已验证：尚未完成**，待用户核对战斗装备、地图与混合画面、文字、卡顿、稳定性和 30 FPS 下的动画与游戏时序。`c601d0f2` 实机日志中一次 290 层 flush 为 20.52 ms，五次逻辑帧为 527–662 ms、对应 213–246 次 `inner_goto`，均为 CPU 墙钟观测。SWF 9 夹具在 Rust 中模拟坐标重置，不执行原游戏 AS3 或 Flash Player，本次未重跑；原游戏设为 25 FPS，宿主 `--frame-rate 30` 会覆盖并锁定播放器帧率。
 
 ## 2. 新会话快速分流（按用户意图直达）
 
@@ -24,7 +24,7 @@
 ## 4. 交付边界、只读保护与日志/磁盘速查
 
 - **游戏只读 & 验证分工**：`D:\new-molehero\Client\` 内原游戏文件只读；向该目录交付时只新增独立命名的单 EXE，并对照 [输入基线](docs/audit-data/desktop-client-input-baseline.tsv) 核验 12 项核心输入。本机仅执行源码审查、MSVC 编译、PE 资源核验（[verify-embedded-resources.ps1](tools/verify-embedded-resources.ps1)）及离线夹具（[tests/README.md](launcher/client/tests/README.md)）；**不启动游戏、Ruffle 或连接游戏服代替用户测试**。结论严格区分四级状态：`源码差异已定位`、`托管编译通过`、`离线校验通过`、`用户实机已验证`。
-- **兼容性归因原则**：原版 Flash Player 可正常运行同一套 AS3，所有卡顿、渲染、字体或网络差异按 Ruffle 兼容性回归处理（不改游戏协议、计时、画质或资源）；已知宿主 CPU/GPU 总体占用正常，战斗掉帧从帧推进、离屏渲染与 AVM2 热路径排查；跳过 FSR 集成。
+- **兼容性归因原则**：原版 Flash Player 可正常运行同一套 AS3，所有卡顿、渲染、字体或网络差异按 Ruffle 兼容性回归处理（不改游戏文件、协议或画质；本次以宿主参数覆盖并锁定 30 FPS，计时影响待实机验证）；已知宿主 CPU/GPU 总体占用正常，战斗掉帧从帧推进、离屏渲染与 AVM2 热路径排查；跳过 FSR 集成。
 - **用户实机路径速查**：
   - 日志目录：`%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\`（`host.log` 为 UTF-16LE 版本横幅、`ruffle.log` 为追加运行日志、`runtime-panic.log` 为 panic/wgpu 致命错误捕获）
   - 存档复用：`%LOCALAPPDATA%\ruffle\SharedObjects`（不查看或输出账号密码）
