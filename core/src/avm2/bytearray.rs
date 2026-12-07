@@ -53,10 +53,20 @@ pub enum ObjectEncoding {
     Amf3 = 3,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+struct ExternalMetrics(gc_arena::metrics::Metrics);
+
+impl std::fmt::Debug for ExternalMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExternalMetrics")
+    }
+}
+
+#[derive(Debug)]
 pub struct ByteArrayStorage {
     /// Underlying ByteArray
     bytes: Vec<u8>,
+    metrics: ExternalMetrics,
 
     /// The current position to read/write from
     position: Cell<usize>,
@@ -68,11 +78,33 @@ pub struct ByteArrayStorage {
     object_encoding: ObjectEncoding,
 }
 
+impl Clone for ByteArrayStorage {
+    fn clone(&self) -> Self {
+        let bytes = self.bytes.clone();
+        crate::context::charge_external_allocation(&self.metrics.0, bytes.capacity());
+        Self {
+            bytes,
+            metrics: self.metrics.clone(),
+            position: self.position.clone(),
+            endian: self.endian,
+            object_encoding: self.object_encoding,
+        }
+    }
+}
+
 impl ByteArrayStorage {
+    fn charge_growth(&self, old_capacity: usize) {
+        crate::context::charge_external_allocation(
+            &self.metrics.0,
+            self.bytes.capacity().saturating_sub(old_capacity),
+        );
+    }
+
     /// Create a new ByteArrayStorage
     pub fn new(context: &mut UpdateContext<'_>) -> ByteArrayStorage {
         ByteArrayStorage {
             bytes: Vec::new(),
+            metrics: ExternalMetrics(context.gc().metrics().clone()),
             position: Cell::new(0),
             endian: Endian::Big,
             object_encoding: context.avm2.default_bytearray_encoding,
@@ -81,8 +113,10 @@ impl ByteArrayStorage {
 
     /// Create a new ByteArrayStorage using an already existing vector
     pub fn from_vec(context: &mut UpdateContext<'_>, bytes: Vec<u8>) -> ByteArrayStorage {
+        crate::context::charge_external_allocation(context.gc().metrics(), bytes.capacity());
         ByteArrayStorage {
             bytes,
+            metrics: ExternalMetrics(context.gc().metrics().clone()),
             position: Cell::new(0),
             endian: Endian::Big,
             object_encoding: context.avm2.default_bytearray_encoding,
@@ -287,7 +321,9 @@ impl ByteArrayStorage {
 
     #[inline]
     pub fn set_length(&mut self, new_len: usize) {
+        let old_capacity = self.bytes.capacity();
         self.bytes.resize(new_len, 0);
+        self.charge_growth(old_capacity);
         self.position.set(self.position().min(new_len));
     }
 
@@ -297,7 +333,9 @@ impl ByteArrayStorage {
 
     pub fn set(&mut self, item: usize, value: u8) {
         if self.len() < (item + 1) {
-            self.bytes.resize(item + 1, 0)
+            let old_capacity = self.bytes.capacity();
+            self.bytes.resize(item + 1, 0);
+            self.charge_growth(old_capacity);
         }
 
         *self.bytes.get_mut(item).unwrap() = value;
@@ -307,7 +345,9 @@ impl ByteArrayStorage {
     /// method sets the bytearray's `position` to 0.
     pub fn swap_storage_with(&mut self, new_data: &mut Vec<u8>) {
         self.position.set(0);
+        let old_capacity = self.bytes.capacity();
         std::mem::swap(&mut self.bytes, new_data);
+        self.charge_growth(old_capacity);
     }
 
     /// Write a single byte at any offset in the bytearray, panicking if out of bounds.

@@ -9,6 +9,7 @@ use crate::display_object::TDisplayObject;
 use crate::string::AvmString;
 use fnv::FnvHashMap;
 use gc_arena::Collect;
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
@@ -183,17 +184,6 @@ impl<'gc> DispatchList<'gc> {
         self.0.get(&event)
     }
 
-    /// Get all of the event handlers for a given event type, for mutation.
-    ///
-    /// If the event type does not exist, it will be added to the dispatch
-    /// list.
-    fn get_event_mut(
-        &mut self,
-        event: AvmString<'gc>,
-    ) -> &mut BTreeMap<i32, Vec<EventHandler<'gc>>> {
-        self.0.entry(event).or_default()
-    }
-
     /// Get a single priority level of event handlers for a given event type,
     /// for mutation.
     fn get_event_priority_mut(
@@ -247,9 +237,11 @@ impl<'gc> DispatchList<'gc> {
     ) {
         let old_handler = EventHandler::new(handler, use_capture);
 
-        for set in self.get_event_mut(event).values_mut() {
-            if let Some(pos) = set.iter().position(|h| *h == old_handler) {
-                set.remove(pos);
+        if let Some(event_sheaf) = self.0.get_mut(&event) {
+            for set in event_sheaf.values_mut() {
+                if let Some(pos) = set.iter().position(|h| *h == old_handler) {
+                    set.remove(pos);
+                }
             }
         }
     }
@@ -276,13 +268,13 @@ impl<'gc> DispatchList<'gc> {
     /// capture phase, or handlers that execute during the bubble and target
     /// phases.
     pub fn iter_event_handlers<'a>(
-        &'a mut self,
+        &'a self,
         event: AvmString<'gc>,
         use_capture: bool,
     ) -> impl 'a + Iterator<Item = FunctionObject<'gc>> {
-        self.get_event_mut(event)
-            .iter()
-            .rev()
+        self.get_event(event)
+            .into_iter()
+            .flat_map(|event_sheaf| event_sheaf.iter().rev())
             .flat_map(|(_p, v)| v.iter())
             .filter(move |eh| eh.use_capture == use_capture)
             .map(|eh| eh.handler)
@@ -377,8 +369,8 @@ fn dispatch_event_to_target<'gc>(
     let name = evtmut.event_type();
     let use_capture = evtmut.phase() == EventPhase::Capturing;
 
-    let handlers: Vec<FunctionObject<'gc>> = dispatch_list
-        .as_dispatch_mut(activation.gc())
+    let handlers: SmallVec<[FunctionObject<'gc>; 2]> = dispatch_list
+        .as_dispatch()
         .expect("Internal dispatch list is missing during dispatch!")
         .iter_event_handlers(name, use_capture)
         .collect();

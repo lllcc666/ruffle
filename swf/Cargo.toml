@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
-bitter = { workspace = true }
+bitstream-io = { workspace = true }
 encoding_rs = { workspace = true }
 num-derive = { workspace = true }
 num-traits = { workspace = true }

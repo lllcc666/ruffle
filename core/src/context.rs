@@ -18,10 +18,7 @@ use crate::backend::{
 };
 use crate::config::NetworkingAccessMode;
 use crate::context_menu::ContextMenuState;
-use crate::display_object::{
-    DisplayObject, EditText, MovieClip, SoundTransform, Stage, TDisplayObject,
-    TDisplayObjectContainer,
-};
+use crate::display_object::{EditText, MovieClip, SoundTransform, Stage};
 use crate::events::PlayerNotification;
 use crate::external::ExternalInterface;
 use crate::focus_tracker::FocusTracker;
@@ -33,7 +30,8 @@ use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
 use crate::player::PostFrameCallback;
-use crate::player::{MouseData, Player, PlayerRuntime};
+use crate::player::{MouseData, Player};
+use crate::prelude::*;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
 use crate::string::HasStringContext;
@@ -50,14 +48,63 @@ use enum_map::EnumMap;
 use gc_arena::{Collect, Mutation};
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
 use ruffle_render::commands::{CommandHandler, CommandList};
-use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use swf::{Color, Point, Rectangle, Twips};
 use web_time::Instant;
+
+/// Convert newly allocated non-GC storage to GC work units. In gc-arena 0.7,
+/// debt is measured in objects, not bytes; 16 MiB of growth contributes enough
+/// work for approximately one cycle of the current heap. This is a pacing hint,
+/// not a live-byte counter, and freed storage must not subtract consumed debt.
+pub(crate) fn charge_external_allocation(metrics: &gc_arena::metrics::Metrics, bytes: usize) {
+    if bytes != 0 {
+        let heap_objects = metrics.total_gc_count().max(256) as f64;
+        metrics.adjust_debt(heap_objects * bytes as f64 / (8.0 * 1024.0 * 1024.0));
+    }
+}
+
+/// An unloaded display tree may become unreachable without further allocation.
+pub(crate) fn request_gc_after_unload(metrics: &gc_arena::metrics::Metrics) {
+    let target = metrics.total_gc_count().max(256) as f64 * 2.0;
+    // Several unloads in the same update should request one collection, not
+    // accumulate a full-heap pass for every unloaded child.
+    metrics.adjust_debt((target - metrics.allocation_debt()).max(0.0));
+}
+
+#[cfg(test)]
+mod external_gc_tests {
+    use super::{charge_external_allocation, request_gc_after_unload};
+    use gc_arena::{Arena, Gc, Rootable, Static};
+    use std::rc::Rc;
+
+    #[test]
+    fn external_allocation_pays_for_unreachable_objects() {
+        let marker = Rc::new(());
+        let mut arena = Arena::<Rootable![()]>::new(|_| ());
+        arena.mutate(|mc, _| {
+            Gc::new(mc, Static(Rc::clone(&marker)));
+            charge_external_allocation(mc.metrics(), 16 * 1024 * 1024);
+        });
+        assert_eq!(Rc::strong_count(&marker), 2);
+        arena.collect_debt();
+        assert_eq!(Rc::strong_count(&marker), 1);
+    }
+
+    #[test]
+    fn unload_requests_collection_without_new_allocations() {
+        let marker = Rc::new(());
+        let mut arena = Arena::<Rootable![()]>::new(|_| ());
+        arena.mutate(|mc, _| {
+            Gc::new(mc, Static(Rc::clone(&marker)));
+            request_gc_after_unload(mc.metrics());
+        });
+        arena.collect_debt();
+        assert_eq!(Rc::strong_count(&marker), 1);
+    }
+}
 
 /// `UpdateContext` holds shared data that is used by the various subsystems of Ruffle.
 /// `Player` creates this when it begins a tick and passes it through the call stack to
@@ -223,6 +270,8 @@ pub struct UpdateContext<'gc> {
     /// If we are not doing frame processing, then this is `FramePhase::Enter`.
     pub frame_phase: &'gc mut FramePhase,
 
+    /// Per-frame timings, borrowed directly from the player without interior mutability.
+
     /// Manager of in-progress media streams.
     pub stream_manager: &'gc mut StreamManager<'gc>,
 
@@ -247,6 +296,8 @@ pub struct UpdateContext<'gc> {
     // Movie clips whose frame scripts were registered during frame script phase
     // requires a separate clean-up pass when running frame-scripts instead of executing them in place
     pub frame_script_cleanup_queue: VecDeque<MovieClip<'gc>>,
+
+    pub(crate) frame_work: crate::frame_lifecycle::FrameWork,
 }
 
 impl<'gc> HasStringContext<'gc> for UpdateContext<'gc> {
@@ -369,7 +420,7 @@ impl<'gc> UpdateContext<'gc> {
             *self.frame_rate = movie.frame_rate().into();
         }
 
-        tracing::info!(
+        info!(
             "Loaded SWF version {}, resolution {}x{} @ {} FPS",
             movie.version(),
             movie.width(),
@@ -378,6 +429,7 @@ impl<'gc> UpdateContext<'gc> {
         );
 
         *self.root_swf = SwfMovie::new(self.gc(), movie);
+        self.library.set_root_movie(*self.root_swf, self.gc_context);
         *self.instance_counter = 0;
 
         if self.root_swf.is_action_script_3() {
@@ -397,7 +449,7 @@ impl<'gc> UpdateContext<'gc> {
         activation
             .context
             .library
-            .library_for_movie_mut(*activation.context.root_swf)
+            .library_for_movie_mut(*activation.context.root_swf, activation.context.gc_context)
             .set_avm2_domain(stage_domain);
         activation.context.ui.set_mouse_visible(true);
 
@@ -607,9 +659,6 @@ pub struct RenderContext<'a, 'gc> {
 
     /// The current player's stage (including all loaded levels)
     pub stage: Stage<'gc>,
-
-    /// The runtime we're emulating (Flash Player or AIR).
-    pub player_runtime: PlayerRuntime,
 }
 
 impl<'gc> RenderContext<'_, 'gc> {

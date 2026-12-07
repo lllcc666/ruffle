@@ -8,6 +8,15 @@ use smallvec::SmallVec;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
+const MAX_LOCAL_COUNT: usize = 80;
+const MAX_BLOCK_COUNT: usize = 800;
+
+fn skip_dse(num_locals: usize, num_blocks: usize, sets_local_0: bool) -> bool {
+    (num_locals == 1 && !sets_local_0)
+        || num_locals > MAX_LOCAL_COUNT
+        || num_blocks > MAX_BLOCK_COUNT
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct LocalStoresInfo {
     /// The indices of the last op(s) to store to this local register. These
@@ -93,6 +102,7 @@ pub fn eliminate_dead_stores<'gc>(
     code_slice: &[Cell<Op<'gc>>],
     method_exceptions: &[Exception<'gc>],
     jump_targets: &HashSet<usize>,
+    sets_local_0: bool,
 ) {
     if !activation.avm2().optimizer_settings().dse_enabled {
         return;
@@ -114,7 +124,11 @@ pub fn eliminate_dead_stores<'gc>(
         .body()
         .expect("Cannot verify non-native method without body!");
 
-    let entry_state = Locals::new(method_body.num_locals as usize);
+    let num_locals = method_body.num_locals as usize;
+    if skip_dse(num_locals, block_list.len(), sets_local_0) {
+        return;
+    }
+    let entry_state = Locals::new(num_locals);
 
     // A map associating the op index of a store to whether that store is known
     // to be live.
@@ -190,6 +204,20 @@ pub fn eliminate_dead_stores<'gc>(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::skip_dse;
+
+    #[test]
+    fn skip_only_trivial_or_expensive_methods() {
+        assert!(skip_dse(1, 1, false));
+        assert!(!skip_dse(1, 1, true));
+        assert!(!skip_dse(80, 800, true));
+        assert!(skip_dse(81, 1, true));
+        assert!(skip_dse(2, 801, true));
+    }
+}
+
 fn process_jump(
     target: usize,
     abstract_states: &mut [Option<Locals>],
@@ -220,9 +248,9 @@ fn process_jump(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn run_dse(
+fn run_dse<'gc>(
     start_index: usize,
-    ops: &[Cell<Op>],
+    ops: &[Cell<Op<'gc>>],
     initial_state: Locals,
     stores_map: &mut HashMap<usize, bool>,
     abstract_states: &mut [Option<Locals>],

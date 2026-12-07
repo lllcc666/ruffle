@@ -737,7 +737,7 @@ pub fn palette_map<'gc>(
             let a = channel_arrays.3[source_color.alpha() as usize];
 
             let sum = u32::wrapping_add(u32::wrapping_add(r, g), u32::wrapping_add(b, a));
-            let mix_color = Color::from(sum).to_premultiplied_alpha(write.transparency());
+            let mix_color = Color::from(sum).to_premultiplied_alpha(true);
 
             write.set_pixel32_raw(dest_x, dest_y, mix_color);
         }
@@ -1483,7 +1483,6 @@ pub fn draw<'gc>(
         is_offscreen: true,
         use_bitmap_cache: false,
         stage: context.stage,
-        player_runtime: context.avm2.player_runtime,
     };
 
     // Make the screen opacity match the opacity of this bitmap

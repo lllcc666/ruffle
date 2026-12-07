@@ -42,12 +42,11 @@ pub fn set_interval<'gc>(
         params: params.to_vec(),
     };
 
-    let mc = activation.gc();
-    let id = activation
-        .context
-        .timers
-        .add_timer_with_id(mc, callback, interval as i32, false);
-    Ok(Value::Integer(id))
+    Ok(Value::Integer(activation.context.timers.add_timer(
+        callback,
+        interval as i32,
+        false,
+    )))
 }
 
 /// Implements `flash.utils.clearInterval`
@@ -57,7 +56,7 @@ pub fn clear_interval<'gc>(
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let id = args.get_u32(0);
-    activation.context.timers.remove_timer_by_id(id as i32);
+    activation.context.timers.remove(id as i32);
     Ok(Value::Undefined)
 }
 
@@ -76,12 +75,11 @@ pub fn set_timeout<'gc>(
         params: params.to_vec(),
     };
 
-    let mc = activation.gc();
-    let id = activation
-        .context
-        .timers
-        .add_timer_with_id(mc, callback, interval as i32, true);
-    Ok(Value::Integer(id))
+    Ok(Value::Integer(activation.context.timers.add_timer(
+        callback,
+        interval as i32,
+        true,
+    )))
 }
 
 /// Implements `flash.utils.clearTimeout`
@@ -91,7 +89,7 @@ pub fn clear_timeout<'gc>(
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let id = args.get_u32(0);
-    activation.context.timers.remove_timer_by_id(id as i32);
+    activation.context.timers.remove(id as i32);
     Ok(Value::Undefined)
 }
 

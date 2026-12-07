@@ -350,11 +350,10 @@ pub fn create_timer<'gc>(
     // Otherwise, set a repeat count of 0 (repeat indefinitely)
     //
     // We start the timer immediately
-    let mc = activation.gc();
     let id = activation
         .context
         .timers
-        .add_timer_with_id(mc, callback, interval, is_timeout);
+        .add_timer(callback, interval, is_timeout);
 
     Ok(id.into())
 }
@@ -368,7 +367,7 @@ pub fn clear_interval<'gc>(
         .get(0)
         .unwrap_or(&Value::Undefined)
         .coerce_to_i32(activation)?;
-    if !activation.context.timers.remove_timer_by_id(id) {
+    if !activation.context.timers.remove(id) {
         tracing::info!("clearInterval: Timer {} does not exist", id);
     }
 
@@ -487,7 +486,7 @@ pub struct SystemPrototypes<'gc> {
     pub object_constructor: Object<'gc>,
 }
 
-pub fn load_playerglobal(context: &mut UpdateContext) {
+pub fn load_playerglobal<'gc>(context: &mut UpdateContext<'gc>) {
     let movie_data = SwfMovieData::from_data(PLAYERGLOBAL, "file:///".into(), None, None)
         .expect("playerglobal_avm1.swf should be valid");
     let movie = SwfMovie::new(context.gc(), movie_data);

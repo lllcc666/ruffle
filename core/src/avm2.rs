@@ -174,6 +174,9 @@ pub struct Avm2<'gc> {
     /// currently present on the display list. This list keeps track of that.
     broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
 
+    /// Weak-key dictionaries which need periodic removal of dead-key values.
+    weak_dictionaries: Vec<WeakObject<'gc>>,
+
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
 
@@ -230,6 +233,7 @@ impl<'gc> Avm2<'gc> {
             native_custom_constructor_table: Default::default(),
             native_fast_call_list: Default::default(),
             broadcast_list: Default::default(),
+            weak_dictionaries: Vec::new(),
 
             alias_to_class_map: Default::default(),
             class_to_alias_map: Default::default(),
@@ -377,6 +381,23 @@ impl<'gc> Avm2<'gc> {
         events::dispatch_event(&mut activation, target, event, simulate_dispatch)
     }
 
+    pub(crate) fn register_weak_dictionary(&mut self, object: Object<'gc>) {
+        self.weak_dictionaries.push(object.downgrade());
+    }
+
+    pub(crate) fn sweep_weak_dictionaries(&mut self, mc: &Mutation<'gc>) {
+        self.weak_dictionaries.retain(|weak| {
+            if let Some(object) = weak.upgrade(mc) {
+                if let Some(dictionary) = object.as_dictionary_object() {
+                    dictionary.sweep_dead_weak_keys(mc);
+                }
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// Add an object to the broadcast list.
     ///
     /// Each broadcastable event contains its own broadcast list. You must
@@ -417,6 +438,24 @@ impl<'gc> Avm2<'gc> {
         }
     }
 
+    /// Avoid allocating an event when no live eligible listener exists.
+    pub(crate) fn has_broadcast_listener(
+        context: &mut UpdateContext<'gc>,
+        event_name: &str,
+        on_type: ClassObject<'gc>,
+    ) -> bool {
+        let name = WStr::from_units(event_name.as_bytes());
+        let gc = context.gc_context;
+        let Some(listeners) = context.avm2.broadcast_list.get_mut(name) else {
+            return false;
+        };
+        retain_live_listeners(
+            listeners,
+            |listener| listener.upgrade(gc),
+            |object| object.is_of_type(on_type.inner_class_definition()),
+        )
+    }
+
     /// Dispatch an event on all objects in the current execution list.
     ///
     /// `on_type` specifies a class or interface constructor whose instances,
@@ -439,12 +478,10 @@ impl<'gc> Avm2<'gc> {
             return;
         }
 
-        let el_length = context
-            .avm2
-            .broadcast_list
-            .entry(event_name)
-            .or_default()
-            .len();
+        let Some(el_length) = context.avm2.broadcast_list.get(&event_name).map(Vec::len) else {
+            return;
+        };
+        if el_length == 0 { return; }
 
         for i in 0..el_length {
             let object = context
@@ -489,7 +526,7 @@ impl<'gc> Avm2<'gc> {
 
         let class = class_object.inner_class_definition();
 
-        let library = activation.context.library.library_for_movie_mut(movie);
+        let library = activation.context.library.library_for_movie_mut(movie, activation.context.gc_context);
         let character = library.character_by_id(id);
 
         if let Some(character) = character {
@@ -703,6 +740,51 @@ impl<'gc> Avm2<'gc> {
         tracing::error!("{}: {}", extra_info, stringified);
 
         // TODO: push the error onto `loaderInfo.uncaughtErrorEvents`
+    }
+}
+
+// Upgrade every weak reference once, while stopping the type check after a match.
+fn retain_live_listeners<T, U>(
+    listeners: &mut Vec<T>,
+    mut upgrade: impl FnMut(&T) -> Option<U>,
+    mut eligible: impl FnMut(U) -> bool,
+) -> bool {
+    let mut found = false;
+    listeners.retain(|listener| {
+        if let Some(object) = upgrade(listener) {
+            if !found {
+                found = eligible(object);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    found
+}
+
+#[cfg(test)]
+mod broadcast_listener_tests {
+    use super::retain_live_listeners;
+
+    #[test]
+    fn upgrades_once_and_prunes_dead_after_a_match() {
+        let mut listeners = vec![None, Some(false), Some(true), None, Some(true)];
+        let mut upgrades = 0;
+        let mut type_checks = 0;
+        let found = retain_live_listeners(
+            &mut listeners,
+            |listener| { upgrades += 1; *listener },
+            |eligible| { type_checks += 1; eligible },
+        );
+        assert!(found);
+        assert_eq!(upgrades, 5);
+        assert_eq!(type_checks, 2);
+        assert_eq!(listeners, vec![Some(false), Some(true), Some(true)]);
+
+        let mut listeners = vec![None, Some(false)];
+        assert!(!retain_live_listeners(&mut listeners, |listener| *listener, |v| v));
+        assert_eq!(listeners, vec![Some(false)]);
     }
 }
 

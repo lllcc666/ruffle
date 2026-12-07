@@ -13,6 +13,7 @@ pub enum Chunk {
     },
     Blend {
         texture: PoolOrArcTexture,
+        rect: [u32; 4],
         blend_mode: ChunkBlendMode,
         needs_stencil: bool,
     },

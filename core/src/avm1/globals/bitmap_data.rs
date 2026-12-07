@@ -1076,6 +1076,7 @@ fn palette_map<'gc>(
             *item = if let Value::Object(arg) = arg {
                 arg.get_element(activation, i as i32)
                     .coerce_to_u32(activation)?
+                    & 0xFF
             } else {
                 // This is an "identity mapping", fulfilling the part of the spec that
                 // says that channels which have no array provided are simply copied.
@@ -1317,7 +1318,7 @@ fn load_bitmap<'gc>(
     );
 
     let character = library
-        .library_for_movie(movie)
+        .library_for_movie(movie, activation.context.gc_context)
         .and_then(|l| l.character_by_export_name(&name));
 
     let Some((_id, Character::Bitmap(bitmap))) = character else {

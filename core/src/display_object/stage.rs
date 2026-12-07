@@ -8,13 +8,15 @@ use crate::avm2::{
 };
 use crate::backend::ui::MouseCursor;
 use crate::config::Letterbox;
+use super::DisplayObjectFlags;
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::container::{ChildContainer, TDisplayObjectContainer};
+use crate::display_object::container::ChildContainer;
 use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
-use crate::display_object::{BoundsMode, DisplayObject, DisplayObjectBase, TDisplayObject};
+use crate::display_object::{BoundsMode, DisplayObjectBase};
 use crate::events::{ClipEvent, ClipEventResult};
 use crate::focus_tracker::FocusTracker;
 use crate::frame_lifecycle::broadcast_frame_entered;
+use crate::prelude::*;
 use crate::string::{FromWStr, WStr};
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
@@ -25,14 +27,12 @@ use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
 use ruffle_render::backend::ViewportDimensions;
 use ruffle_render::commands::CommandHandler;
-use ruffle_render::matrix::Matrix;
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use std::cell::{Cell, Ref, RefMut};
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
-use swf::{CharacterId, Color, Rectangle, Twips};
 
 /// The Stage is the root of the display object hierarchy. It contains all AVM1
 /// levels as well as AVM2 movies.
@@ -758,9 +758,11 @@ impl<'gc> Stage<'gc> {
     /// TODO: Need additional check as Flash Player does not
     /// broadcast the 'render' event on the first render
     pub fn broadcast_render(self, context: &mut UpdateContext<'gc>) {
-        let render_evt = Avm2EventObject::bare_default_event(context, "render");
         let dobject_constr = context.avm2.classes().display_object;
-        Avm2::broadcast_event(context, render_evt, dobject_constr);
+        if Avm2::has_broadcast_listener(context, "render", dobject_constr) {
+            let render_evt = Avm2EventObject::bare_default_event(context, "render");
+            Avm2::broadcast_event(context, render_evt, dobject_constr);
+        }
 
         self.set_invalidated(false);
     }
@@ -861,6 +863,7 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
     }
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+        self.mark_subtree_all_dirty(context);
         for child in self.iter_render_list() {
             child.enter_frame(context);
         }
@@ -869,9 +872,12 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
+        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { return; }
+        let generation = context.frame_work.construct_dirty_gen;
         for child in self.iter_render_list() {
             child.construct_frame(context);
         }
+        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
     }
 
     fn object1(self) -> Option<Avm1Object<'gc>> {

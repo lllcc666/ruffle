@@ -86,7 +86,7 @@ num-derive = "0.4.2"
 num-traits = "0.2.19"
 serde = "1.0.228"
 thiserror = "2.0.18"
-url = "2.5.9"
+url = "2.5.8"
 quick-xml = "0.41.0"
 regress = { git = "https://github.com/ruffle-rs/regras3", rev = "6d48179d6bd448f2cc66b76352c9f048dde968d1" }
 # Make sure to match wasm-bindgen-cli version to this everywhere.
@@ -108,7 +108,6 @@ approx = "0.5.1"
 encoding_rs = "0.8.35"
 byteorder = "1.5"
 bitstream-io = "4.10.0"
-bitter = "0.9.1"
 indicatif = "0.18"
 rayon = "1.12.0"
 sha2 = "0.10.9"
@@ -120,7 +119,7 @@ lzma-rs = "0.3.0"
 tempfile = "3.27.0"
 tracing-wasm = "0.2.1"
 rascal = "0.3.5"
-swfasm = "0.3.0"
+swfasm = "0.2.0"
 jpegxr = { git = "https://github.com/ruffle-rs/jpegxr", rev = "86cc1749d493288f53d7290ac3eb7082c475b5d9" }
 
 [workspace.lints.rust]
@@ -143,7 +142,6 @@ dbg_macro = "warn"
 enum_glob_use = "deny"
 branches_sharing_code = "warn"
 needless_pass_by_ref_mut = "warn"
-elidable_lifetime_names = "warn"
 
 # TODO Enable used_underscore_binding when false positives get fixed.
 
@@ -209,7 +207,3 @@ lto = "off"
 incremental = true
 # Right between the defaults of 16 and 256, for crate fragment caching.
 codegen-units = 64
-# Tests have to unwind. With `panic = "abort"` (from `release`), the binaries
-# built along with the tests and all of their dependencies would get a full
-# second build.
-panic = "unwind"

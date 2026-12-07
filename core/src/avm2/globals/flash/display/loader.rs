@@ -19,8 +19,9 @@ use crate::avm2::{Error, Object};
 use crate::avm2_stub_method;
 use crate::backend::navigator::{NavigationMethod, Request};
 use crate::config::NetworkingAccessMode;
-use crate::display_object::LoaderDisplay;
-use crate::display_object::MovieClip;
+use crate::display_object::{
+    DisplayObject, LoaderDisplay, MovieClip, TDisplayObject as _, TDisplayObjectContainer as _,
+};
 use crate::loader::LoadManager;
 use crate::loader::MovieLoaderVMData;
 use crate::tag_utils::{SwfMovie, SwfMovieData};
@@ -334,6 +335,7 @@ pub fn unload<'gc>(
     let loader_info = loader_info.as_loader_info_object().unwrap();
 
     loader_info.unload(activation.context);
+    crate::context::request_gc_after_unload(activation.gc().metrics());
 
     Ok(Value::Undefined)
 }
@@ -343,6 +345,35 @@ pub fn unload_and_stop<'gc>(
     this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    // Stopping non-display-owned sounds/timers or clearing external listeners still
+    // needs load ownership tracking. Do not apply those operations globally.
     avm2_stub_method!(activation, "flash.display.Loader", "unloadAndStop");
+    if let Some(content) = this
+        .as_object()
+        .and_then(|object| object.as_display_object())
+        .and_then(|display| display.as_container())
+        .and_then(|loader| loader.child_by_index(0))
+    {
+        let context = &mut *activation.context;
+        let mut pending = vec![content];
+        while let Some(display) = pending.pop() {
+            if let Some(clip) = display.as_movie_clip() {
+                clip.stop(context);
+            }
+            if let Some(container) = display.as_container() {
+                pending.extend(container.iter_render_list().filter(|child| {
+                    child
+                        .parent()
+                        .is_some_and(|parent| DisplayObject::ptr_eq(parent, display))
+                }));
+            }
+        }
+        // Resolve sound ownership while the outgoing display tree is still attached.
+        context
+            .audio_manager
+            .stop_sounds_on_parent_and_children(context.audio, content);
+    }
+    // These native stops cannot call ActionScript. Do not stop a replacement
+    // loaded from inside the normal unload/removed notifications.
     unload(activation, this, args)
 }

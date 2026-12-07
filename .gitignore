@@ -25,7 +25,7 @@ RECOVER_*.fla
 /runtime/
 /artifacts/
 /tools/ffdec/
-/tools/dependencies/webview2-*/
+/tools/dependencies/
 /docs/audit-data/
 /docs/as3-reference/
 /docs/archive/

@@ -2,12 +2,12 @@
 
 use crate::avm2::Error;
 use crate::avm2::activation::Activation;
-use crate::avm2::dynamic_map::DynamicKey;
+use crate::avm2::dynamic_map::{DynamicKey, DynamicMap, WeakObjectKey};
 use crate::avm2::object::script_object::ScriptObjectData;
 use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::avm2::value::Value;
 use crate::string::AvmString;
-use core::fmt;
+use core::{cell::Cell, fmt};
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
 
@@ -18,7 +18,15 @@ pub fn dictionary_allocator<'gc>(
 ) -> Result<Object<'gc>, Error<'gc>> {
     let base = ScriptObjectData::new(class);
 
-    Ok(DictionaryObject(Gc::new(activation.gc(), DictionaryObjectData { base })).into())
+    Ok(DictionaryObject(Gc::new(
+        activation.gc(),
+        DictionaryObjectData {
+            base,
+            weak_keys: Cell::new(false),
+            weak_writes: Cell::new(0),
+        },
+    ))
+    .into())
 }
 
 /// An object that allows associations between objects and values.
@@ -48,32 +56,83 @@ impl fmt::Debug for DictionaryObject<'_> {
 pub struct DictionaryObjectData<'gc> {
     /// Base script object
     base: ScriptObjectData<'gc>,
+    #[collect(require_static)]
+    weak_keys: Cell<bool>,
+    #[collect(require_static)]
+    weak_writes: Cell<u8>,
 }
 
 impl<'gc> DictionaryObject<'gc> {
+    pub fn init_weak_keys(self, mc: &Mutation<'gc>) {
+        self.0.weak_keys.set(true);
+        self.0.weak_writes.set(0);
+        // Flash installs a fresh weak table, including for a subclass that
+        // wrote properties before calling its Dictionary constructor.
+        *self.base().values_mut(mc) = DynamicMap::new();
+    }
+
+    pub fn has_weak_keys(self) -> bool {
+        self.0.weak_keys.get()
+    }
+
+    /// Release values of collected keys without changing enumeration indices.
+    pub(crate) fn sweep_dead_weak_keys(self, mc: &Mutation<'gc>) {
+        self.base().values_mut(mc).clear_values_where(
+            |key| matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none()),
+            Value::Undefined,
+        );
+    }
+
+    fn object_key(self, name: Object<'gc>) -> DynamicKey<'gc> {
+        if self.0.weak_keys.get() {
+            DynamicKey::WeakObject(WeakObjectKey(name.downgrade()))
+        } else {
+            DynamicKey::Object(name)
+        }
+    }
+
     /// Retrieve a value in the dictionary's object space.
     pub fn get_property_by_object(self, name: Object<'gc>) -> Value<'gc> {
         self.base()
             .values()
-            .get(&DynamicKey::Object(name))
+            .get(&self.object_key(name))
             .map(|v| v.value)
             .unwrap_or(Value::Undefined)
     }
 
     /// Set a value in the dictionary's object space.
     pub fn set_property_by_object(self, name: Object<'gc>, value: Value<'gc>, mc: &Mutation<'gc>) {
-        self.base()
-            .values_mut(mc)
-            .insert(DynamicKey::Object(name), value);
+        let base = self.base();
+        let mut values = base.values_mut(mc);
+        let key = self.object_key(name);
+        if self.has_weak_keys() {
+            values.insert_with_pruning(key, value, |key| {
+                !matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none())
+            });
+            let writes = self.0.weak_writes.get() + 1;
+            if writes == 64 {
+                self.0.weak_writes.set(0);
+                // Keeping the dead key as a tombstone preserves active enumeration
+                // indices; capacity pruning and enumeration remove it later.
+                values.clear_values_where(
+                    |key| matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none()),
+                    Value::Undefined,
+                );
+            } else {
+                self.0.weak_writes.set(writes);
+            }
+        } else {
+            values.insert(key, value);
+        }
     }
 
     /// Delete a value from the dictionary's object space.
     pub fn delete_property_by_object(self, name: Object<'gc>, mc: &Mutation<'gc>) {
-        self.base().values_mut(mc).remove(&DynamicKey::Object(name));
+        self.base().values_mut(mc).remove(&self.object_key(name));
     }
 
     pub fn has_property_by_object(self, name: Object<'gc>) -> bool {
-        self.base().values().contains_key(&DynamicKey::Object(name))
+        self.base().values().contains_key(&self.object_key(name))
     }
 }
 
@@ -92,15 +151,65 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
     ) {
     }
 
+    fn get_next_enumerant(
+        self,
+        last_index: u32,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<u32, Error<'gc>> {
+        let base = self.base();
+        if !self.0.weak_keys.get() {
+            return Ok(base.get_next_enumerant(last_index));
+        }
+
+        let mut index = last_index as usize;
+        loop {
+            let key = {
+                let values = base.values();
+                let Some(next) = values.next(index) else {
+                    return Ok(0);
+                };
+                index = next;
+                values.key_at(index).copied()
+            };
+            if let Some(key @ DynamicKey::WeakObject(weak)) = key
+                && weak.0.upgrade(activation.gc()).is_none()
+            {
+                // Continue from the rejected slot; removing in place preserves
+                // the current bucket cursor without rebuilding the table.
+                base.values_mut(activation.gc()).remove(&key);
+            } else {
+                return Ok(index as u32);
+            }
+        }
+    }
+
+    fn get_enumerant_name(
+        self,
+        index: u32,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        let base = self.base();
+        if self.0.weak_keys.get()
+            && let Some(DynamicKey::WeakObject(key)) = base.values().key_at(index as usize)
+        {
+            return Ok(key.0.upgrade(activation.gc()).map_or(Value::Undefined, Value::Object));
+        }
+        Ok(base.get_enumerant_name(index).unwrap_or(Value::Null))
+    }
+
     fn get_enumerant_value(
         self,
         index: u32,
-        _activation: &mut Activation<'_, 'gc>,
+        activation: &mut Activation<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
-        Ok(*self
-            .base()
-            .values()
-            .value_at(index as usize)
-            .unwrap_or(&Value::Undefined))
+        let base = self.base();
+        let values = base.values();
+        Ok(match values.pair_at(index as usize) {
+            Some((DynamicKey::WeakObject(key), _)) if key.0.upgrade(activation.gc()).is_none() => {
+                Value::Undefined
+            }
+            Some((_, property)) => property.value,
+            None => Value::Undefined,
+        })
     }
 }

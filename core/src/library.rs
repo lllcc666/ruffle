@@ -1,91 +1,28 @@
 use crate::avm1::{PropertyMap as Avm1PropertyMap, PropertyMap};
-use crate::avm2::{Class as Avm2Class, Domain as Avm2Domain};
-use crate::backend::audio::SoundHandle;
+use crate::avm2::Domain as Avm2Domain;
+use crate::backend::audio::{AudioBackend, SoundHandle};
 use crate::character::Character;
-use crate::display_object::{Bitmap, DisplayObject, Graphic, MorphShape, Text};
+
+use crate::display_object::{Bitmap, Graphic, MorphShape, Text};
 use crate::font::{Font, FontDescriptor, FontLike, FontQuery, FontType};
+use crate::prelude::*;
 use crate::string::AvmString;
-use crate::tag_utils::{SwfMovie, SwfSlice};
-use gc_arena::{Collect, Mutation};
+use crate::tag_utils::{SwfMovie, SwfMovieWeak, SwfSlice};
+use gc_arena::{lock::RefLock, unsize, Collect, Gc, GcWeak, Mutation};
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::BitmapHandle;
 use ruffle_wstr::{WStr, WString};
-use swf::CharacterId;
 
 use crate::backend::ui::{FontDefinition, UiBackend};
 use crate::font::DefaultFont;
 use fnv::{FnvHashMap, FnvHashSet};
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
+use std::rc::Rc;
 
-#[derive(Clone, Collect)]
-#[collect(no_drop)]
-struct MovieSymbol<'gc>(SwfMovie<'gc>, CharacterId);
+pub type MovieLibraryGc<'gc> = Gc<'gc, RefLock<MovieLibrary<'gc>>>;
+type OwnedSounds = Rc<RefCell<Vec<SoundHandle>>>;
 
-/// The mappings between class objects and library characters defined by
-/// `SymbolClass`.
-#[derive(Collect)]
-#[collect(no_drop)]
-pub struct Avm2ClassRegistry<'gc> {
-    /// A list of AVM2 class objects and the character IDs they are expected to
-    /// instantiate.
-    class_map: HashMap<Avm2Class<'gc>, MovieSymbol<'gc>>,
-}
-
-impl Default for Avm2ClassRegistry<'_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'gc> Avm2ClassRegistry<'gc> {
-    pub fn new() -> Self {
-        Self {
-            class_map: HashMap::new(),
-        }
-    }
-
-    /// Retrieve the library symbol for a given AVM2 class object.
-    ///
-    /// A value of `None` indicates that this AVM2 class is not associated with
-    /// a library symbol.
-    pub fn class_symbol(&self, class_def: Avm2Class<'gc>) -> Option<(SwfMovie<'gc>, CharacterId)> {
-        match self.class_map.get(&class_def) {
-            Some(MovieSymbol(movie, symbol)) => Some((*movie, *symbol)),
-            None => None,
-        }
-    }
-
-    /// Associate an AVM2 class definition with a given library symbol.
-    pub fn set_class_symbol(
-        &mut self,
-        class_def: Avm2Class<'gc>,
-        movie: SwfMovie<'gc>,
-        symbol: CharacterId,
-    ) {
-        if let Some(old) = self.class_map.get(&class_def) {
-            if SwfMovie::ptr_eq(&movie, &old.0) && symbol != old.1 {
-                // Flash player actually allows using the same class in multiple SymbolClass
-                // entries in the same swf, with *different* symbol ids. Whichever one
-                // is processed first will *win*, and the second one will be ignored.
-                // We still log a warning, since we wouldn't expect this to happen outside
-                // of deliberately crafted SWFs.
-                tracing::warn!(
-                    "Tried to overwrite class {:?} id={:?} with symbol id={:?} from same movie",
-                    class_def,
-                    old.1,
-                    symbol,
-                );
-            }
-            // If we're trying to overwrite the class with a symbol from a *different* SwfMovie,
-            // then just ignore it. This handles the case where a Loader has a class that shadows
-            // a class in the main swf (possibly with a different ApplicationDomain). This will
-            // result in the original class from the parent being used, even when the child swf
-            // instantiates the clip on the timeline.
-            return;
-        }
-        self.class_map.insert(class_def, MovieSymbol(movie, symbol));
-    }
-}
 
 /// Symbol library for a single given SWF.
 #[derive(Collect)]
@@ -95,13 +32,18 @@ pub struct MovieLibrary<'gc> {
     characters: HashMap<CharacterId, Character<'gc>>,
     export_characters: Avm1PropertyMap<'gc, CharacterId>,
     imported_assets: HashMap<AvmString<'gc>, CharacterId>,
+    #[collect(require_static)]
     jpeg_tables: Option<SwfSlice>,
     fonts: FontMap<'gc>,
     avm2_domain: Option<Avm2Domain<'gc>>,
+    /// Imported characters remain owned by their source library.
+    imported_movies: Vec<SwfMovie<'gc>>,
+    #[collect(require_static)]
+    owned_sounds: OwnedSounds,
 }
 
 impl<'gc> MovieLibrary<'gc> {
-    pub fn new(swf: SwfMovie<'gc>) -> Self {
+    fn new(swf: SwfMovie<'gc>, owned_sounds: OwnedSounds) -> Self {
         Self {
             swf,
             characters: HashMap::new(),
@@ -110,17 +52,42 @@ impl<'gc> MovieLibrary<'gc> {
             jpeg_tables: None,
             fonts: Default::default(),
             avm2_domain: None,
+            imported_movies: Vec::new(),
+            owned_sounds,
         }
     }
 
     /// Registers a character; returns `true` if successful, or `false` if a character with
     /// the given ID already exists.
     pub fn register_character(&mut self, id: CharacterId, character: Character<'gc>) -> bool {
+        self.register_character_inner(id, character, None)
+    }
+
+    pub fn register_imported_character(
+        &mut self,
+        id: CharacterId,
+        character: Character<'gc>,
+        source: SwfMovie<'gc>,
+    ) -> bool {
+        self.register_character_inner(id, character, Some(source))
+    }
+
+    fn register_character_inner(
+        &mut self,
+        id: CharacterId,
+        character: Character<'gc>,
+        source: Option<SwfMovie<'gc>>,
+    ) -> bool {
         use std::collections::hash_map::Entry;
         match self.characters.entry(id) {
             Entry::Vacant(e) => {
                 if let Character::Font(font) = character {
                     self.fonts.register(font);
+                }
+                if let Some(source) = source {
+                    self.imported_movies.push(source);
+                } else if let Character::Sound(sound) = character {
+                    self.owned_sounds.borrow_mut().push(sound);
                 }
                 e.insert(character);
                 true
@@ -313,7 +280,7 @@ impl<'gc> MovieLibrary<'gc> {
         }
         // Some SWFs have a JPEGTables tag with 0 length; ignore these.
         // (Does this happen when there is only a single DefineBits tag?)
-        self.jpeg_tables = if data.is_empty() { None } else { Some(data) }
+        self.jpeg_tables = if data.as_ref().is_empty() { None } else { Some(data) };
     }
 
     pub fn jpeg_tables(&self) -> Option<SwfSlice> {
@@ -369,25 +336,42 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
 
 #[derive(Collect)]
 #[collect(no_drop)]
-struct MovieLibraries<'gc>(HashMap<SwfMovie<'gc>, MovieLibrary<'gc>>);
+struct MovieLibraryEntry<'gc> {
+    movie: SwfMovieWeak<'gc>,
+    library: GcWeak<'gc, RefLock<MovieLibrary<'gc>>>,
+    #[collect(require_static)]
+    owned_sounds: OwnedSounds,
+}
+
+/// The index never keeps a movie or its library alive.
+#[derive(Collect, Default)]
+#[collect(no_drop)]
+struct MovieLibraries<'gc>(Vec<MovieLibraryEntry<'gc>>);
 
 impl<'gc> MovieLibraries<'gc> {
-    fn new() -> Self {
-        Self(HashMap::new())
+    fn get(&self, movie: SwfMovie<'gc>, mc: &Mutation<'gc>) -> Option<MovieLibraryGc<'gc>> {
+        self.0.iter().find_map(|entry| {
+            if entry.movie.as_ptr() == movie.as_ptr() {
+                entry.library.upgrade(mc)
+            } else {
+                None
+            }
+        })
     }
 
-    fn get(&self, key: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
-        self.0.get(&key)
-    }
-
-    fn get_or_insert_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {
-        self.0
-            .entry(movie)
-            .or_insert_with(|| MovieLibrary::new(movie))
-    }
-
-    fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
-        self.0.keys().copied()
+    fn get_or_insert(&mut self, movie: SwfMovie<'gc>, mc: &Mutation<'gc>) -> MovieLibraryGc<'gc> {
+        if let Some(library) = self.get(movie, mc) {
+            return library;
+        }
+        let owned_sounds = Rc::new(RefCell::new(Vec::new()));
+        let library = Gc::new(mc, RefLock::new(MovieLibrary::new(movie, owned_sounds.clone())));
+        movie.set_library_anchor(mc, unsize!(library => dyn gc_arena::collect::DynCollect<'gc>));
+        self.0.push(MovieLibraryEntry {
+            movie: movie.downgrade(),
+            library: Gc::downgrade(library),
+            owned_sounds,
+        });
+        library
     }
 }
 
@@ -397,6 +381,12 @@ impl<'gc> MovieLibraries<'gc> {
 pub struct Library<'gc> {
     /// All the movie libraries.
     movie_libraries: MovieLibraries<'gc>,
+
+    /// The player root is retained even before its display objects are created.
+    root_library: Option<MovieLibraryGc<'gc>>,
+
+    /// Libraries backing fonts explicitly registered globally.
+    global_font_movies: Vec<SwfMovie<'gc>>,
 
     /// A cache of seen device fonts.
     // TODO: Descriptors shouldn't be stored in fonts. Fonts should be a list that we iterate and ask "do you match". A font can have zero or many names.
@@ -419,35 +409,67 @@ pub struct Library<'gc> {
     /// The cached list of implementations per default font.
     default_font_cache: FnvHashMap<(DefaultFont, bool, bool), Vec<Font<'gc>>>,
 
-    /// A list of the symbols associated with specific AVM2 constructor
-    /// prototypes.
-    avm2_class_registry: Avm2ClassRegistry<'gc>,
 }
 
 impl<'gc> Library<'gc> {
     pub fn empty() -> Self {
         Self {
-            movie_libraries: MovieLibraries::new(),
+            movie_libraries: MovieLibraries::default(),
+            root_library: None,
+            global_font_movies: Vec::new(),
             device_fonts: Default::default(),
             global_fonts: Default::default(),
             font_lookup_cache: Default::default(),
             font_sort_cache: Default::default(),
             default_font_names: Default::default(),
             default_font_cache: Default::default(),
-            avm2_class_registry: Default::default(),
         }
     }
 
-    pub fn library_for_movie(&self, movie: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
-        self.movie_libraries.get(movie)
+    pub fn library_for_movie(
+        &self,
+        movie: SwfMovie<'gc>,
+        mc: &Mutation<'gc>,
+    ) -> Option<Ref<'gc, MovieLibrary<'gc>>> {
+        Some(self.movie_libraries.get(movie, mc)?.borrow())
     }
 
-    pub fn library_for_movie_mut(&mut self, movie: SwfMovie<'gc>) -> &mut MovieLibrary<'gc> {
-        self.movie_libraries.get_or_insert_mut(movie)
+    pub fn library_for_movie_mut(
+        &mut self,
+        movie: SwfMovie<'gc>,
+        mc: &Mutation<'gc>,
+    ) -> RefMut<'gc, MovieLibrary<'gc>> {
+        self.movie_libraries.get_or_insert(movie, mc).borrow_mut(mc)
     }
 
-    pub fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
-        self.movie_libraries.known_movies()
+    pub fn set_root_movie(&mut self, movie: SwfMovie<'gc>, mc: &Mutation<'gc>) {
+        self.root_library = Some(self.movie_libraries.get_or_insert(movie, mc));
+    }
+
+    pub fn known_movies(&self, mc: &Mutation<'gc>) -> Vec<SwfMovie<'gc>> {
+        self.movie_libraries.0.iter().filter_map(|entry| entry.movie.upgrade(mc)).collect()
+    }
+
+    /// Unload sounds only after their owning library is no longer reachable.
+    pub fn sweep_dead_libraries(
+        &mut self,
+        mc: &Mutation<'gc>,
+        audio: &mut dyn AudioBackend,
+    ) -> (usize, usize) {
+        let mut movies = 0;
+        let mut sounds = 0;
+        self.movie_libraries.0.retain(|entry| {
+            if entry.library.upgrade(mc).is_some() {
+                return true;
+            }
+            movies += 1;
+            for sound in entry.owned_sounds.borrow_mut().drain(..) {
+                audio.unload_sound(sound);
+                sounds += 1;
+            }
+            false
+        });
+        (movies, sounds)
     }
 
     /// Returns the default Font implementations behind the built in names (ie `_sans`)
@@ -524,7 +546,7 @@ impl<'gc> Library<'gc> {
             let name = &query.name;
             let is_bold = query.is_bold;
             let is_italic = query.is_italic;
-            tracing::warn!("Unknown device font \"{name}\" (bold: {is_bold}, italic: {is_italic})");
+            warn!("Unknown device font \"{name}\" (bold: {is_bold}, italic: {is_italic})");
         }
 
         None
@@ -648,7 +670,7 @@ impl<'gc> Library<'gc> {
                     );
                     self.device_fonts.register(font);
                 } else {
-                    tracing::warn!("Failed to load device font from file");
+                    warn!("Failed to load device font from file");
                 }
             }
             FontDefinition::ExternalRenderer {
@@ -676,13 +698,14 @@ impl<'gc> Library<'gc> {
         is_bold: bool,
         is_italic: bool,
         movie: Option<SwfMovie<'gc>>,
+        mc: &Mutation<'gc>,
     ) -> Option<Font<'gc>> {
         let query = FontQuery::new(font_type, name.to_owned(), is_bold, is_italic);
         if let Some(font) = self.global_fonts.find(&query) {
             return Some(font);
         }
         if let Some(movie) = movie
-            && let Some(library) = self.library_for_movie(movie)
+            && let Some(library) = self.library_for_movie(movie, mc)
         {
             if let Some((_, font)) = library.character_by_export_name(&WString::from_utf8(name)) {
                 // Exporting a font seems to override font lookup completely.
@@ -703,18 +726,12 @@ impl<'gc> Library<'gc> {
         self.global_fonts.all()
     }
 
-    pub fn register_global_font(&mut self, font: Font<'gc>) {
+    pub fn register_global_font(&mut self, font: Font<'gc>, movie: SwfMovie<'gc>) {
+        let query = FontQuery::from_descriptor(font.font_type(), font.descriptor());
+        if self.global_fonts.get(&query).is_none() {
+            self.global_font_movies.push(movie);
+        }
         self.global_fonts.register(font);
-    }
-
-    /// Get the AVM2 class registry.
-    pub fn avm2_class_registry(&self) -> &Avm2ClassRegistry<'gc> {
-        &self.avm2_class_registry
-    }
-
-    /// Mutate the AVM2 class registry.
-    pub fn avm2_class_registry_mut(&mut self) -> &mut Avm2ClassRegistry<'gc> {
-        &mut self.avm2_class_registry
     }
 
     /// Evicts cached font resources that haven't been used, across all device
@@ -823,5 +840,113 @@ impl<'gc> FontMap<'gc> {
 
     pub fn iter_all(&self) -> impl Iterator<Item = Font<'gc>> {
         self.0.values().copied()
+    }
+}
+
+#[cfg(test)]
+mod movie_library_lifetime_tests {
+    use super::*;
+    use crate::avm2::{Class, Namespace, QName};
+    use crate::backend::audio::NullAudioBackend;
+    use crate::display_object::MovieClip;
+    use crate::tag_utils::SwfMovieData;
+    use gc_arena::{Arena, Rootable};
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct Root<'gc> {
+        library: Library<'gc>,
+        clip: Option<MovieClip<'gc>>,
+        class: Option<Class<'gc>>,
+        movie: Option<SwfMovie<'gc>>,
+    }
+
+    fn arena() -> Arena<Rootable![Root<'_>]> {
+        Arena::new(|_| Root { library: Library::empty(), clip: None, class: None, movie: None })
+    }
+
+    fn sound(audio: &mut NullAudioBackend) -> SoundHandle {
+        audio.register_sound(&swf::Sound {
+            id: 1,
+            format: swf::SoundFormat {
+                compression: swf::AudioCompression::Uncompressed,
+                sample_rate: 44100,
+                is_16_bit: true,
+                is_stereo: false,
+            },
+            num_samples: 1,
+            data: &[0, 0],
+        }).unwrap()
+    }
+
+    #[test]
+    fn ten_loads_release_movie_libraries_and_sounds() {
+        let mut arena = arena();
+        let mut audio = NullAudioBackend::new();
+        let mut swept = (0, 0);
+        for _ in 0..10 {
+            let handle = sound(&mut audio);
+            arena.mutate_root(|mc, root| {
+                let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+                assert!(root.library.library_for_movie_mut(movie, mc)
+                    .register_character(1, Character::Sound(handle)));
+                assert_eq!(root.library.known_movies(mc).len(), 1);
+            });
+            arena.finish_cycle();
+            let result = arena.mutate_root(|mc, root| root.library.sweep_dead_libraries(mc, &mut audio));
+            swept.0 += result.0;
+            swept.1 += result.1;
+            assert_eq!(arena.mutate(|mc, root| root.library.known_movies(mc).len()), 0);
+            assert_eq!(audio.registered_sound_count(), Some(0));
+        }
+        assert_eq!(swept, (10, 10));
+    }
+
+    #[test]
+    fn live_display_object_and_class_keep_movie_library_and_sound() {
+        let mut arena = arena();
+        let mut audio = NullAudioBackend::new();
+        let handle = sound(&mut audio);
+        arena.mutate_root(|mc, root| {
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            root.library.library_for_movie_mut(movie, mc).register_character(1, Character::Sound(handle));
+            root.clip = Some(MovieClip::new(movie, mc));
+            let name = QName::new(Namespace::any(), AvmString::new_utf8(mc, "asset"));
+            let class = Class::custom_new(name, None, None, Box::new([]), mc);
+            class.set_class_symbol(mc, movie, 1);
+            root.class = Some(class);
+        });
+        arena.finish_cycle();
+        assert_eq!(arena.mutate_root(|mc, root| root.library.sweep_dead_libraries(mc, &mut audio)), (0, 0));
+        assert!(audio.get_sound_duration(handle).is_some());
+        arena.mutate_root(|_, root| root.clip = None);
+        arena.finish_cycle();
+        assert_eq!(arena.mutate_root(|mc, root| root.library.sweep_dead_libraries(mc, &mut audio)), (0, 0));
+        arena.mutate_root(|_, root| root.class = None);
+        arena.finish_cycle();
+        assert_eq!(arena.mutate_root(|mc, root| root.library.sweep_dead_libraries(mc, &mut audio)), (1, 1));
+        assert!(audio.get_sound_duration(handle).is_none());
+    }
+
+    #[test]
+    fn imported_sound_remains_owned_by_its_source_library() {
+        let mut arena = arena();
+        let mut audio = NullAudioBackend::new();
+        let handle = sound(&mut audio);
+        arena.mutate_root(|mc, root| {
+            let source = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let importer = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            root.library.library_for_movie_mut(source, mc).register_character(1, Character::Sound(handle));
+            root.library.library_for_movie_mut(importer, mc)
+                .register_imported_character(2, Character::Sound(handle), source);
+            root.movie = Some(importer);
+        });
+        arena.finish_cycle();
+        assert_eq!(arena.mutate_root(|mc, root| root.library.sweep_dead_libraries(mc, &mut audio)), (0, 0));
+        assert!(audio.get_sound_duration(handle).is_some());
+        arena.mutate_root(|_, root| root.movie = None);
+        arena.finish_cycle();
+        assert_eq!(arena.mutate_root(|mc, root| root.library.sweep_dead_libraries(mc, &mut audio)), (2, 1));
+        assert!(audio.get_sound_duration(handle).is_none());
     }
 }

@@ -11,6 +11,7 @@ use crate::backend::audio::{AudioManager, SoundHandle};
 use crate::context::UpdateContext;
 use crate::display_object::SoundTransform;
 use crate::string::AvmString;
+use crate::tag_utils::SwfMovie;
 use core::fmt;
 use gc_arena::barrier::unlock;
 use gc_arena::{
@@ -101,6 +102,7 @@ pub enum SoundData<'gc> {
     Loaded {
         #[collect(require_static)]
         sound: SoundHandle,
+        source_movie: Option<SwfMovie<'gc>>,
     },
 }
 
@@ -127,7 +129,7 @@ impl<'gc> SoundObject<'gc> {
         let sound_data = self.0.sound_data.borrow();
         match &*sound_data {
             SoundData::NotLoaded { .. } => None,
-            SoundData::Loaded { sound } => Some(*sound),
+            SoundData::Loaded { sound, .. } => Some(*sound),
         }
     }
 
@@ -160,11 +162,16 @@ impl<'gc> SoundObject<'gc> {
                 // We don't know the length yet, so return the `SoundChannel`
                 true
             }
-            SoundData::Loaded { sound } => play_queued(queued, *sound, activation.context),
+            SoundData::Loaded { sound, .. } => play_queued(queued, *sound, activation.context),
         }
     }
 
-    pub fn set_sound(self, context: &mut UpdateContext<'gc>, sound: SoundHandle) {
+    pub fn set_sound(
+        self,
+        context: &mut UpdateContext<'gc>,
+        sound: SoundHandle,
+        source_movie: Option<SwfMovie<'gc>>,
+    ) {
         let mut sound_data =
             unlock!(Gc::write(context.gc(), self.0), SoundObjectData, sound_data).borrow_mut();
 
@@ -173,9 +180,9 @@ impl<'gc> SoundObject<'gc> {
                 for queued in std::mem::take(queued_plays) {
                     play_queued(queued, sound, context);
                 }
-                *sound_data = SoundData::Loaded { sound };
+                *sound_data = SoundData::Loaded { sound, source_movie };
             }
-            SoundData::Loaded { sound: old_sound } => {
+            SoundData::Loaded { sound: old_sound, .. } => {
                 panic!("Tried to replace sound {old_sound:?} with {sound:?}")
             }
         }

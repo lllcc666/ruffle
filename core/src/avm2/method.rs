@@ -7,18 +7,16 @@ use crate::avm2::error::{
     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
 };
 use crate::avm2::function::FunctionArgs;
-use crate::avm2::object::{ClassObject, FunctionObject};
+use crate::avm2::object::ClassObject;
 use crate::avm2::script::TranslationUnit;
-use crate::avm2::value::{Value, ValueKey, abc_default_value};
+use crate::avm2::value::{Value, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
 use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
 use gc_arena::barrier::{Write, unlock};
-use gc_arena::lock::{OnceLock, RefLock};
-use gc_arena::{Collect, Gc, Mutation};
+use gc_arena::lock::OnceLock;
+use gc_arena::{Collect, Gc};
 use std::borrow::Cow;
-use std::cell::RefMut;
-use std::collections::HashMap;
 use std::rc::Rc;
 use swf::avm2::types::{
     AbcFile, Index, Method as AbcMethod, MethodBody as AbcMethodBody,
@@ -130,11 +128,6 @@ struct MethodData<'gc> {
     /// The class that this method is bound to.
     association: OnceLock<MethodAssociation<'gc>>,
 
-    /// Bound methods associated with this `Method`.
-    ///
-    /// TODO: This should be a weak map
-    bound_methods: RefLock<HashMap<ValueKey<'gc>, FunctionObject<'gc>>>,
-
     /// Whether or not this method was declared as a free-standing function.
     ///
     /// A free-standing function corresponds to the `Function` trait type, and
@@ -238,7 +231,6 @@ impl<'gc> Method<'gc> {
                 return_type,
                 resolved_info: OnceLock::new(),
                 association: OnceLock::new(),
-                bound_methods: RefLock::new(HashMap::new()),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
             },
@@ -464,13 +456,6 @@ impl<'gc> Method<'gc> {
         }
     }
 
-    pub fn bound_methods(
-        &self,
-        mc: &Mutation<'gc>,
-    ) -> RefMut<'_, HashMap<ValueKey<'gc>, FunctionObject<'gc>>> {
-        unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut()
-    }
-
     pub fn is_function(self) -> bool {
         self.0.is_function
     }
@@ -642,5 +627,75 @@ fn resolve_return_type<'gc>(
         ))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod frame_goto_reentry_tests {
+    use super::*;
+    use crate::avm2::object::FunctionObject;
+    use crate::avm2::scope::ScopeChain;
+    use crate::display_object::{GotoInfo, StopOrPlay, TDisplayObject};
+    use crate::player::PlayerBuilder;
+    use crate::tag_utils::SwfMovieData;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use swf::{FileAttributes, Header, Tag};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn same_frame_goto<'gc>(
+        activation: &mut Activation<'_, 'gc>,
+        receiver: Value<'gc>,
+        _args: FunctionArgs<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        let calls = CALLS.fetch_add(1, Ordering::SeqCst);
+        if calls < 8 {
+            let clip = receiver.as_object().unwrap().as_display_object().unwrap().as_movie_clip().unwrap();
+            clip.goto_frame(activation.context, GotoInfo {
+                frame: clip.current_frame(),
+                stop_or_play: StopOrPlay::Stop,
+            });
+        }
+        Ok(Value::Undefined)
+    }
+
+    #[test]
+    fn queued_same_frame_goto_does_not_reenter_frame_script() {
+        CALLS.store(0, Ordering::SeqCst);
+        let header = Header { num_frames: 1, ..Header::default_with_swf_version(10) };
+        let tags = [Tag::FileAttributes(FileAttributes::IS_ACTION_SCRIPT_3), Tag::ShowFrame];
+        let mut bytes = Vec::new();
+        swf::write_swf(&header, &tags, &mut bytes).unwrap();
+        let movie = SwfMovieData::from_data(&bytes, "file:///frame-goto-fixture.swf".into(), None, None).unwrap();
+        let player = PlayerBuilder::new().with_movie(movie).build();
+        player.lock().unwrap().run_frame();
+        player.lock().unwrap().mutate_with_update_context(|context| {
+            let clip = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+            let domain = context.library.library_for_movie(clip.movie(), context.gc_context).unwrap().avm2_domain();
+            let receiver: Value<'_> = clip.object2().unwrap().into();
+            let mut activation = Activation::from_domain(context, domain);
+            let name = AvmString::new_utf8(activation.gc(), "stop");
+            let template = receiver.get_public_property(name, &mut activation).unwrap()
+                .as_object().unwrap().as_function_object().unwrap().executable().as_method();
+            let method = Method(Gc::new(activation.gc(), MethodData {
+                txunit: template.0.txunit,
+                abc: template.0.abc.clone(),
+                abc_method: template.0.abc_method,
+                abc_method_body: template.0.abc_method_body,
+                method_kind: MethodKind::Native { native_method: same_frame_goto, fast_call: false },
+                signature: Vec::new(),
+                return_type: None,
+                resolved_info: OnceLock::new(),
+                association: OnceLock::new(),
+                is_function: true,
+                is_unchecked: true,
+            }));
+            method.associate(&mut activation, MethodAssociation::freestanding()).unwrap();
+            let callback = FunctionObject::from_method(activation.context, method, ScopeChain::new(domain), None, None);
+            clip.register_frame_script(clip.current_frame(), Some(callback.into()), activation.context);
+            *activation.context.frame_phase = crate::frame_lifecycle::FramePhase::FrameScripts;
+            activation.context.stage.run_frame_scripts(activation.context);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1, "same-frame goto repeatedly reentered its script");
+        });
     }
 }

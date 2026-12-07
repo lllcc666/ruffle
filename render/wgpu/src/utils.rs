@@ -127,6 +127,36 @@ impl BufferDescription for BufferDimensions {
     }
 }
 
+fn check_buffer_mapping_result<E: std::fmt::Display>(result: Result<(), E>) {
+    if let Err(error) = result {
+        panic!("wgpu error: buffer readback mapping failed: {error}");
+    }
+}
+
+#[cfg(test)]
+mod molehero_buffer_mapping_tests {
+    use super::check_buffer_mapping_result;
+
+    #[test]
+    fn accepts_successful_mapping() {
+        check_buffer_mapping_result::<&str>(Ok(()));
+    }
+
+    #[test]
+    #[should_panic(expected = "wgpu error: buffer readback mapping failed: test mapping error")]
+    fn reports_mapping_error() {
+        check_buffer_mapping_result(Err("test mapping error"));
+    }
+}
+
+struct UnmapOnDrop<'a>(&'a wgpu::Buffer);
+
+impl Drop for UnmapOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.unmap();
+    }
+}
+
 pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
@@ -137,7 +167,7 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
     let (sender, receiver) = std::sync::mpsc::channel();
     let buffer_slice = buffer.slice(..);
     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
-        sender.send(result).unwrap();
+        let _ = sender.send(result);
     });
     device
         .poll(wgpu::PollType::Wait {
@@ -145,13 +175,18 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
             timeout: None,
         })
         .expect("Device must not fail to poll");
-    let _ = receiver.recv().expect("MPSC channel must not fail");
+    check_buffer_mapping_result(receiver.recv().expect("MPSC channel must not fail"));
+    // Declare the guard first so mapped views are dropped before unmapping,
+    // including when the callback unwinds.
+    let _unmap = UnmapOnDrop(buffer);
     let map = buffer_slice
         .get_mapped_range()
         .expect("Buffer slice must be mappable");
-    let result = with_rgba(&map, dimensions.padded_bytes_per_row);
+    let result = with_rgba(
+        &map[..dimensions.size() as usize],
+        dimensions.padded_bytes_per_row,
+    );
     drop(map);
-    buffer.unmap();
     result
 }
 

@@ -508,7 +508,51 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
         }
     }
 
+    /// Records what font a span actually asked for, then defers to the real resolver.
+    /// The resolver has four different success paths and only one of them used to be
+    /// logged, so the wrapper reports the request itself.
     fn resolve_font(&mut self, span: &TextSpan) -> FontSet<'gc> {
+        let bold = span.style.bold;
+        let italic = span.style.italic;
+        let font_set = self.resolve_font_inner(span);
+        static FONT_PROBE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if self.font_type == FontType::Device
+            && FONT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60
+        {
+            let requested = span.font.face.to_utf8_lossy().into_owned();
+            tracing::warn!(
+                "Font resolution: requested {requested:?} (bold={bold}, italic={italic})"
+            );
+        }
+        font_set
+    }
+
+    /// Appends Windows CJK faces behind a resolved device font.
+    ///
+    /// A bare ActionScript `new TextField()` resolves to the hard-coded face
+    /// "Times New Roman", which has no Han glyphs. Ruffle then draws nothing for those
+    /// characters - zero advance, zero ink, and not a single log line - while Flash falls
+    /// back to a system face that has them. Appending the fallbacks here reproduces the
+    /// Flash behaviour: Latin text still hits the requested face first, and Han characters
+    /// that it cannot render come from the next one.
+    fn with_cjk_fallback(
+        &mut self,
+        mut fonts: Vec<Font<'gc>>,
+        span: &TextSpan,
+    ) -> Vec<Font<'gc>> {
+        if cfg!(target_os = "windows") && !fonts.is_empty() {
+            for fallback in ["Microsoft YaHei", "SimSun", "SimHei"] {
+                fonts.extend(self.context.get_or_sort_device_fonts(
+                    fallback,
+                    span.style.bold,
+                    span.style.italic,
+                ));
+            }
+        }
+        fonts
+    }
+
+    fn resolve_font_inner(&mut self, span: &TextSpan) -> FontSet<'gc> {
         fn new_empty_font<'gc>(
             context: &mut dyn LayoutContext<'gc>,
             span: &TextSpan,
@@ -575,6 +619,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
                 let fonts =
                     self.context
                         .default_font(default_font, span.style.bold, span.style.italic);
+                let fonts = self.with_cjk_fallback(fonts, span);
                 if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
                     return font_sort;
                 } else {
@@ -591,6 +636,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
                 span.style.bold,
                 span.style.italic,
             );
+            let fonts = self.with_cjk_fallback(fonts, span);
             if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
                 return font_sort;
             }
@@ -627,6 +673,9 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
         let fonts = self
             .context
             .default_font(default_font, span.style.bold, span.style.italic);
+        // Every device-font path appends the CJK fallbacks now, so the old
+        // HarmonyOS-only special case is subsumed.
+        let fonts = self.with_cjk_fallback(fonts, span);
         if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
             font_sort
         } else {

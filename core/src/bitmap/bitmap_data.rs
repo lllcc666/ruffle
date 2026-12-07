@@ -45,7 +45,9 @@ impl LehmerRng {
 /// unmultiplied values. Make sure to convert the color to the correct form beforehand.
 // TODO: Maybe split the type into `PremultipliedColor(u32)` and
 //   `UnmultipliedColor(u32)`?
-#[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, bytemuck::NoUninit)]
+#[derive(
+    Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, bytemuck::Pod, bytemuck::Zeroable,
+)]
 #[repr(C, align(4))]
 pub struct Color {
     // Note: even though AS2/AS3 represent colors as (little-endian) BGRA `u32`s, this is stored
@@ -234,7 +236,9 @@ impl<'gc> BitmapData<'gc> {
         fill_color: u32,
     ) -> Self {
         let data = BitmapRawData::new(width, height, transparency, fill_color);
+        let bytes = data.pixels.capacity() * std::mem::size_of::<Color>();
         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
+        crate::context::charge_external_allocation(mc.metrics(), bytes);
 
         Self(data)
     }
@@ -247,7 +251,9 @@ impl<'gc> BitmapData<'gc> {
         pixels: Vec<Color>,
     ) -> Self {
         let data = BitmapRawData::new_with_pixels(width, height, transparency, pixels);
+        let bytes = data.pixels.capacity() * std::mem::size_of::<Color>();
         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
+        crate::context::charge_external_allocation(mc.metrics(), bytes);
 
         Self(data)
     }
@@ -262,7 +268,9 @@ impl<'gc> BitmapData<'gc> {
         renderer: &mut dyn RenderBackend,
     ) -> BitmapData<'gc> {
         let data = self.0.clone_data(renderer);
+        let bytes = data.pixels.capacity() * std::mem::size_of::<Color>();
         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
+        crate::context::charge_external_allocation(mc.metrics(), bytes);
         Self(data)
     }
 
@@ -977,6 +985,43 @@ fn copy_pixels_to_bitmapdata(
 ) {
     let buffer_width_pixels = buffer_width / 4;
 
+    // Color is four RGBA bytes, with no padding. Check the complete region first;
+    // otherwise retain the original per-pixel indexing and failure behavior.
+    if write.transparency()
+        && area.x_min < area.x_max
+        && area.y_min < area.y_max
+        && area.x_max <= write.width()
+        && area.y_max <= write.height()
+    {
+        let row_pixels = area.x_max - area.x_min;
+        let source_end = (area.y_max - area.y_min - 1)
+            .checked_mul(buffer_width_pixels)
+            .and_then(|n| n.checked_add(row_pixels - 1))
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_add(4));
+        let destination_end = (area.y_max - 1)
+            .checked_mul(write.width())
+            .and_then(|n| n.checked_add(area.x_max - 1))
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_add(1));
+
+        if let (Some(source_end), Some(destination_end)) = (source_end, destination_end) {
+            if source_end <= buffer.len() && destination_end <= write.raw_pixels().len() {
+                let bitmap_width = write.width();
+                let row_bytes = row_pixels as usize * 4;
+                let destination: &mut [u8] = bytemuck::cast_slice_mut(write.raw_pixels_mut());
+                for y in area.y_min..area.y_max {
+                    let src = ((y - area.y_min) * buffer_width_pixels) as usize * 4;
+                    let dst = (area.x_min + y * bitmap_width) as usize * 4;
+                    destination[dst..dst + row_bytes]
+                        .copy_from_slice(&buffer[src..src + row_bytes]);
+                }
+                return;
+            }
+        }
+    }
+
     for y in area.y_min..area.y_max {
         for x in area.x_min..area.x_max {
             // note: this order of conversions helps llvm realize the index is 4-byte-aligned
@@ -998,6 +1043,148 @@ fn copy_pixels_to_bitmapdata(
             // was done by the renderer when it wrote over the previous texture contents.
             write.set_pixel32_raw(x, y, nc);
         }
+    }
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::{BitmapRawData, Color, PixelRegion, copy_pixels_to_bitmapdata};
+
+    // The pre-optimization implementation, retained as an independent oracle.
+    fn reference_copy(
+        write: &mut BitmapRawData,
+        buffer: &[u8],
+        buffer_width: u32,
+        area: PixelRegion,
+    ) {
+        let buffer_width_pixels = buffer_width / 4;
+        for y in area.y_min..area.y_max {
+            for x in area.x_min..area.x_max {
+                let ind =
+                    (((x - area.x_min) + (y - area.y_min) * buffer_width_pixels) as usize) * 4;
+                let a = if write.transparency() {
+                    buffer[ind + 3]
+                } else {
+                    255
+                };
+                let color = Color::rgba(buffer[ind], buffer[ind + 1], buffer[ind + 2], a);
+                write.set_pixel32_raw(x, y, color);
+            }
+        }
+    }
+
+    #[test]
+    fn padded_readback_matches_reference_and_preserves_other_pixels() {
+        assert_eq!(std::mem::size_of::<Color>(), 4);
+
+        for width in [1u32, 63, 64, 65] {
+            let height = 4;
+            let bitmap_width = width + 7;
+            let bitmap_height = height + 5;
+            let area = PixelRegion::for_region(3, 2, width, height);
+            let stride = (width * 4 + 255) & !255;
+            let mut buffer = vec![0xa5; (stride * height) as usize];
+
+            for y in 0..height {
+                for x in 0..width {
+                    let alpha = [0u8, 1, 32, 127, 192, 254, 255][((x + 3 * y) % 7) as usize];
+                    let premultiply =
+                        |channel: u32| ((channel * u32::from(alpha) + 127) / 255) as u8;
+                    let i = (y * stride + x * 4) as usize;
+                    buffer[i..i + 4].copy_from_slice(&[
+                        premultiply((x * 37 + y * 11 + 7) % 256),
+                        premultiply((x * 19 + y * 41 + 31) % 256),
+                        premultiply((x * 13 + y * 29 + 53) % 256),
+                        alpha,
+                    ]);
+                }
+            }
+
+            let original: Vec<_> = (0..bitmap_width * bitmap_height)
+                .map(|i| {
+                    Color::rgba(
+                        (i * 17) as u8,
+                        (i * 29) as u8,
+                        (i * 43) as u8,
+                        (i * 61) as u8,
+                    )
+                })
+                .collect();
+            for transparency in [true, false] {
+                let mut expected = BitmapRawData::new_with_pixels(
+                    bitmap_width,
+                    bitmap_height,
+                    transparency,
+                    original.clone(),
+                );
+                let mut actual = BitmapRawData::new_with_pixels(
+                    bitmap_width,
+                    bitmap_height,
+                    transparency,
+                    original.clone(),
+                );
+
+                reference_copy(&mut expected, &buffer, stride, area);
+                copy_pixels_to_bitmapdata(&mut actual, &buffer, stride, area);
+                assert_eq!(
+                    actual.raw_pixels(),
+                    expected.raw_pixels(),
+                    "width={width}, transparent={transparency}"
+                );
+
+                for y in 0..bitmap_height {
+                    for x in 0..bitmap_width {
+                        let pixel = actual.get_pixel32_raw(x, y);
+                        if x < area.x_min || x >= area.x_max || y < area.y_min || y >= area.y_max {
+                            assert_eq!(pixel, original[(x + y * bitmap_width) as usize]);
+                        } else if !transparency {
+                            assert_eq!(pixel.alpha(), 255);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_multiple_of_four_stride_matches_reference() {
+        let area = PixelRegion::for_region(1, 1, 3, 2);
+        let buffer: Vec<u8> = (0..24).collect();
+        let mut expected = BitmapRawData::new(5, 4, true, 0);
+        let mut actual = BitmapRawData::new(5, 4, true, 0);
+        reference_copy(&mut expected, &buffer, 15, area);
+        copy_pixels_to_bitmapdata(&mut actual, &buffer, 15, area);
+        assert_eq!(actual.raw_pixels(), expected.raw_pixels());
+    }
+
+    #[test]
+    fn incomplete_readback_preserves_original_partial_write() {
+        let area = PixelRegion::for_region(1, 1, 3, 2);
+        let buffer: Vec<u8> = (0..20).collect();
+        for transparency in [true, false] {
+            let mut expected = BitmapRawData::new(6, 4, transparency, 0x12345678);
+            let mut actual = BitmapRawData::new(6, 4, transparency, 0x12345678);
+            let old_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reference_copy(&mut expected, &buffer, 12, area)
+            }));
+            let new_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                copy_pixels_to_bitmapdata(&mut actual, &buffer, 12, area)
+            }));
+            assert!(old_result.is_err());
+            assert!(new_result.is_err());
+            assert_eq!(actual.raw_pixels(), expected.raw_pixels());
+        }
+    }
+
+    #[test]
+    fn out_of_bounds_x_keeps_original_linear_indexing() {
+        let area = PixelRegion::for_region(3, 0, 3, 1);
+        let buffer: Vec<u8> = (0..12).collect();
+        let mut expected = BitmapRawData::new(4, 3, true, 0);
+        let mut actual = BitmapRawData::new(4, 3, true, 0);
+        reference_copy(&mut expected, &buffer, 12, area);
+        copy_pixels_to_bitmapdata(&mut actual, &buffer, 12, area);
+        assert_eq!(actual.raw_pixels(), expected.raw_pixels());
     }
 }
 

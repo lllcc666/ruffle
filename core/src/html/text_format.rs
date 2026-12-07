@@ -200,7 +200,7 @@ impl TextFormat {
     ) -> Self {
         let encoding = swf_movie.encoding();
         let swf_version = swf_movie.version();
-        let movie_library = context.library.library_for_movie_mut(swf_movie);
+        let movie_library = context.library.library_for_movie_mut(swf_movie, context.gc_context);
         let font = et.font_id().and_then(|fid| movie_library.get_font(fid));
         let font_class = et
             .font_class()
@@ -2042,7 +2042,10 @@ impl<'a> FormatState<'a> {
             // simply append the bytes directly without converting from UTF8.
             self.result.push_str(WStr::from_units(escaped.as_bytes()));
         } else {
-            self.result.push_utf8(&escaped);
+            // TODO: updating our quick_xml fork to upstream will allow removing this UTF8 check.
+            let escaped =
+                std::str::from_utf8(escaped.as_bytes()).expect("escaped text should be utf8");
+            self.result.push_utf8(escaped);
         }
     }
 }

@@ -113,7 +113,7 @@ pub fn enumerate_fonts<'gc>(
     if let Some(library) = activation
         .context
         .library
-        .library_for_movie(activation.caller_movie_or_root())
+        .library_for_movie(activation.caller_movie_or_root(), activation.context.gc_context)
     {
         for font in library.embedded_fonts() {
             // TODO: EmbeddedCFF isn't supposed to show until it's been used (some kind of internal initialization method?)
@@ -151,15 +151,11 @@ pub fn register_font<'gc>(
     let object = args.get_object(activation, 0, "font")?;
 
     if let Some(class) = object.as_class_object()
-        && let Some((movie, id)) = activation
-            .context
-            .library
-            .avm2_class_registry()
-            .class_symbol(class.inner_class_definition())
-        && let Some(lib) = activation.context.library.library_for_movie(movie)
+        && let Some((movie, id)) = class.inner_class_definition().class_symbol()
+        && let Some(lib) = activation.context.library.library_for_movie(movie, activation.context.gc_context)
         && let Some(Character::Font(font)) = lib.character_by_id(id)
     {
-        activation.context.library.register_global_font(font);
+        activation.context.library.register_global_font(font, movie);
         return Ok(Value::Undefined);
     }
 

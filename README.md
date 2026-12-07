@@ -4,7 +4,7 @@
 
 ## 新会话 30 秒速览
 
-1. **本地不存 Ruffle Rust 源码**：Rust 改动保存在 `docs/ruffle-*.patch`，在 GitHub Actions 上基于固定 `v0.8.0` 累积编译；本地仅编译 `launcher/client/` C++ 宿主并把运行时打入单 EXE。
+1. **直接维护 Ruffle Rust 源码**：在仓库根目录增量开发，使用 `pwsh -File tools/deliver-desktop.ps1 -LocalBuild -DeliverName <独立文件名>.exe` 本机直编并交付；GitHub Actions 保留为备用构建。
 2. **先看版本横幅再看报错**：用户反馈实机问题时，第一时间核对 `%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\host.log` 的 `runtime-sha256` 与当前 [运行时兼容跟踪](docs/runtime-compatibility.md)。
 3. **直接用 GitHub 插件**：根目录已启用 Git Sparse-Checkout（`origin/molehero`），直接调用 `github_repo` / `github_run` / `github_api` / `github_task` 读写远端与追踪 CI。
 
@@ -31,19 +31,19 @@
 
 | 目录 / 文件 | 用途 | Git / 清理说明 |
 |---|---|---|
-| [AGENTS.md](AGENTS.md) | 新会话入口：架构、Git/GitHub 插件、补丁铁律与交付边界 | 规范文档 |
+| [AGENTS.md](AGENTS.md) | 新会话入口：直接源码工作流、缓存和交付边界 | 规范文档 |
 | [launcher/client/](launcher/client/README.md) | 现行 WebView2 C++20 桌面宿主、HTML UI、`RUFFLE-LICENSE.md` 与离线导航夹具 | 跟踪于 `molehero` |
-| [docs/](docs/runtime-compatibility.md) | 核心文档（开发指南、桌面说明、兼容跟踪）+ 6 份有序子系统补丁 `ruffle-*.patch`（无损涵盖原 `#01–#28`） | 文档与补丁 |
+| [docs/](docs/runtime-compatibility.md) | 开发指南、桌面说明和兼容跟踪 | 项目文档 |
 | [docs/as3-reference/](docs/as3-reference/README.md) | 原版 SWF 定点反编译证据（28 个类 + AS3 分析报告） | `.gitignore` 本地只读证据 |
 | [docs/audit-data/](docs/audit-data/README.md) | 原版客户端全量静态清单、TSV 统计表（120 份）与输入基线 | `.gitignore` 本地只读数据 |
 | [docs/archive/](docs/archive/README.md) | 历史阶段文档与 2026-12-05 完整兼容流水账 | `.gitignore` 本地历史归档 |
-| [tools/](docs/development.md) | Actions 原生构建配方、补丁与本地 Cargo 校验脚本、工件安装器、PE 资源校验脚本 | 跟踪于 `molehero` |
+| [tools/](docs/development.md) | 本机和 Actions 直编脚本、工件安装器及 PE 资源校验脚本 | 跟踪于 `molehero` |
 | [tools/audit/](tools/audit/README.md) | AS3 静态审计脚本、HardLight WGSL/像素校验器与独立回归夹具 | 跟踪于 `molehero` |
 | `runtime/` / `artifacts/` / `build/` | 活跃原生运行时、最新单 EXE、MSVC CMake 编译目录 | `.gitignore` 本地产物 |
 
 ## 文档导航
 
 - [AGENTS.md](AGENTS.md) — 新会话必读规则与快速分流
-- [docs/development.md](docs/development.md) — GitHub 插件查询、补丁累积预演、Actions 取包与 CMake 编译全流程
+- [docs/development.md](docs/development.md) — 直接源码增量开发、本机交付和 Actions 备用构建
 - [docs/runtime-compatibility.md](docs/runtime-compatibility.md) — 兼容问题总览、28 份补丁冲突矩阵、日志排查法与下一步候选
 - [docs/desktop-webview2-client.md](docs/desktop-webview2-client.md) — WebView2 宿主协议、PE 资源、命令行参数与版本演进

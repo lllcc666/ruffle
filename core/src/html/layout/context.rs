@@ -47,7 +47,7 @@ impl<'gc> LayoutContext<'gc> for UpdateContext<'gc> {
         movie: Option<SwfMovie<'gc>>,
     ) -> Option<Font<'gc>> {
         self.library
-            .get_embedded_font_by_name(name, font_type, is_bold, is_italic, movie)
+            .get_embedded_font_by_name(name, font_type, is_bold, is_italic, movie, self.gc_context)
     }
 
     fn default_font(
@@ -98,7 +98,7 @@ impl<'gc> LayoutContext<'gc> for RenderContext<'_, 'gc> {
         movie: Option<SwfMovie<'gc>>,
     ) -> Option<Font<'gc>> {
         self.library
-            .get_embedded_font_by_name(name, font_type, is_bold, is_italic, movie)
+            .get_embedded_font_by_name(name, font_type, is_bold, is_italic, movie, self.gc_context)
     }
 
     fn default_font(

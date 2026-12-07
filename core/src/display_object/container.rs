@@ -250,6 +250,7 @@ pub trait TDisplayObjectContainer<'gc>:
         depth: Depth,
     ) {
         let this: DisplayObject<'_> = (*self).into();
+        this.mark_subtree_all_dirty(context);
         // Verify this is actually our child.
         // TODO: This seems unnecessary (especially since AS3 MovieClips
         // are allowed to be used in ways that would trip this assert).
@@ -312,6 +313,8 @@ pub trait TDisplayObjectContainer<'gc>:
     /// No changes to the depth or render lists are made by this function.
     #[no_dynamic]
     fn swap_at_index(&mut self, context: &mut UpdateContext<'gc>, index1: usize, index2: usize) {
+        let object: DisplayObject<'gc> = (*self).into();
+        object.mark_subtree_all_dirty(context);
         self.raw_container_mut(context.gc())
             .swap_at_id(index1, index2);
         let this: DisplayObject<'_> = (*self).into();
@@ -425,6 +428,8 @@ pub trait TDisplayObjectContainer<'gc>:
         context: &mut UpdateContext<'gc>,
         child: DisplayObject<'gc>,
     ) {
+        let object: DisplayObject<'gc> = (*self).into();
+        object.mark_subtree_all_dirty(context);
         debug_assert!(DisplayObject::ptr_eq(
             child.parent().unwrap(),
             (*self).into()

@@ -21,6 +21,7 @@ use crate::character::Character;
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, SoundTransform, TDisplayObject};
 use crate::string::AvmString;
+use crate::tag_utils::SwfMovie;
 use crate::{avm_warn, avm1_stub};
 
 /// Represents information about the Sound when `loadSound()` has been called.
@@ -117,6 +118,9 @@ struct SoundData<'gc> {
     /// The sound that is attached to this object.
     sound: Cell<Option<SoundHandle>>,
 
+    /// Keep the source movie and its library alive while this sound is attached.
+    source_movie: Lock<Option<SwfMovie<'gc>>>,
+
     /// The instance of the last played sound on this object.
     sound_instance: Cell<Option<SoundInstanceHandle>>,
 
@@ -156,6 +160,7 @@ impl<'gc> Sound<'gc> {
             mc,
             SoundData {
                 sound: Cell::new(None),
+                source_movie: Lock::new(None),
                 sound_instance: Cell::new(None),
                 target,
                 position: Cell::new(0),
@@ -182,8 +187,10 @@ impl<'gc> Sound<'gc> {
         activation: &mut Activation<'_, 'gc>,
         sound_object: Object<'gc>,
         sound: Option<SoundHandle>,
+        source_movie: Option<SwfMovie<'gc>>,
     ) {
         self.0.sound.set(sound);
+        unlock!(Gc::write(activation.gc(), self.0), SoundData, source_movie).set(source_movie);
 
         // `position` and `duration` are only defined when a sound is loaded.
         if !sound_object.has_property(activation, istr!("position"))
@@ -461,10 +468,10 @@ fn attach_sound<'gc>(
         if let Some((_, Character::Sound(sound_handle))) = activation
             .context
             .library
-            .library_for_movie_mut(movie)
+            .library_for_movie_mut(movie, activation.context.gc_context)
             .character_by_export_name(&name)
         {
-            sound.set_sound(activation, this, Some(sound_handle));
+            sound.set_sound(activation, this, Some(sound_handle), Some(movie));
             sound.set_duration(
                 activation
                     .context
@@ -883,7 +890,7 @@ fn stop<'gc>(
             if let Some((_, Character::Sound(sound))) = activation
                 .context
                 .library
-                .library_for_movie_mut(movie)
+                .library_for_movie_mut(movie, activation.context.gc_context)
                 .character_by_export_name(&name)
             {
                 // FIXME: This isn't entirely correct. We should only

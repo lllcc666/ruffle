@@ -5,6 +5,8 @@ mod font_like;
 mod font_renderer;
 mod font_set;
 mod glyph;
+#[cfg(target_os = "windows")]
+mod simsun_strike;
 mod text_render_settings;
 
 pub use atlas::{FontAtlas, FontAtlasGlyph, FontAtlases};
@@ -18,11 +20,11 @@ pub use glyph::Glyph;
 pub use text_render_settings::TextRenderSettings;
 
 use crate::font::glyph::GlyphRef;
+use crate::prelude::*;
 use crate::string::WStr;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_render::backend::RenderBackend;
 use std::hash::{Hash, Hasher};
-use swf::Twips;
 
 pub use swf::TextGridFit;
 
@@ -329,6 +331,14 @@ impl<'gc> Font<'gc> {
         font_type: FontType,
     ) -> Result<Font<'gc>, ttf_parser::FaceParsingError> {
         let face = FontFace::new(data, font_index)?;
+        #[cfg(target_os = "windows")]
+        let face = if font_type == FontType::Device
+            && matches!(descriptor.lowercase_name(), "宋体" | "simsun")
+        {
+            face.with_simsun_strikes()
+        } else {
+            face
+        };
         let metrics = face.metrics();
 
         Ok(Font(Gc::new(

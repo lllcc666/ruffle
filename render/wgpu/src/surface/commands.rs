@@ -2,8 +2,10 @@ use crate::backend::RenderTargetMode;
 use crate::blend::BlendType;
 use crate::blend::TrivialBlend;
 use crate::buffer_pool::TexturePool;
-use crate::mesh::{DrawType, Mesh, as_mesh};
+use crate::globals::ViewRegion;
+use crate::mesh::{DrawType, as_mesh};
 use crate::surface::Surface;
+use crate::surface::bounds::{BlendAllocation, blend_allocation};
 use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
 use crate::surface::chunk::{Chunk, ChunkBlendMode, DrawCommand};
 use crate::surface::mask::{MaskMode, MaskState};
@@ -37,24 +39,26 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
     chunk_buffers: &'encoder mut ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
-    meshes: &'encoder Vec<Mesh>,
     quality: StageQuality,
     width: u32,
     height: u32,
+    view: ViewRegion,
     nearest_layer: LayerRef,
     texture_pool: &'encoder mut TexturePool,
+    initial_mask_state: MaskState,
 ) -> Vec<Chunk> {
     WgpuCommandHandler::new(
         descriptors,
         staging_belt,
         chunk_buffers,
         draw_encoder,
-        meshes,
         quality,
         width,
         height,
+        view,
         nearest_layer,
         texture_pool,
+        initial_mask_state,
     )
     .chunk_blends(commands)
 }
@@ -64,8 +68,8 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     quality: StageQuality,
     width: u32,
     height: u32,
+    view: ViewRegion,
     nearest_layer: LayerRef<'encoder>,
-    meshes: &'encoder Vec<Mesh>,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
     chunk_buffers: &'encoder mut ChunkBuffers,
     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
@@ -86,12 +90,13 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         staging_belt: &'encoder mut wgpu::util::StagingBelt,
         chunk_buffers: &'encoder mut ChunkBuffers,
         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
-        meshes: &'encoder Vec<Mesh>,
         quality: StageQuality,
         width: u32,
         height: u32,
+        view: ViewRegion,
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
+        initial_mask_state: MaskState,
     ) -> Self {
         let chunk_buffer_builder = ChunkBufferBuilder::new(chunk_buffers, &descriptors.limits);
 
@@ -105,8 +110,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             quality,
             width,
             height,
+            view,
             nearest_layer,
-            meshes,
             staging_belt,
             chunk_buffers,
             draw_encoder,
@@ -116,8 +121,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             result: vec![],
             current: vec![],
             chunk_buffer_builder,
-            needs_stencil: false,
-            mask_state: MaskState::empty(),
+            needs_stencil: initial_mask_state.count > 0
+                || initial_mask_state.mode != MaskMode::NoMask,
+            mask_state: initial_mask_state,
         }
     }
 
@@ -206,11 +212,16 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
 impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
-        let surface = Surface::new(
+        let allocation = blend_allocation(&commands, &blend_mode, self.mask_state, self.view);
+        let rect = match allocation {
+            BlendAllocation::Empty => return,
+            BlendAllocation::Bounded(rect) => rect,
+            BlendAllocation::Full => [0, 0, self.width, self.height],
+        };
+        let surface = Surface::with_view(
             self.descriptors,
             self.quality,
-            self.width,
-            self.height,
+            self.view.crop(rect),
             wgpu::TextureFormat::Rgba8Unorm,
         );
         let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
@@ -223,7 +234,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         let target = surface.draw_commands(
             RenderTargetMode::FreshWithColor(clear_color),
             self.descriptors,
-            self.meshes,
             commands,
             self.staging_belt,
             self.chunk_buffers,
@@ -248,7 +258,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         match blend_type {
             BlendType::Trivial(blend_mode) => {
                 let transform = Transform {
-                    matrix: Matrix::scale(target.width() as f32, target.height() as f32),
+                    matrix: Matrix::create_box(
+                        target.width() as f32,
+                        target.height() as f32,
+                        Twips::from_pixels_i32((self.view.x + rect[0]) as i32),
+                        Twips::from_pixels_i32((self.view.y + rect[1]) as i32),
+                    ),
                     tz: 0.0,
                     color_transform: Default::default(),
                     perspective_projection: None,
@@ -304,6 +319,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 };
                 self.result.push(Chunk::Blend {
                     texture: target.take_color_texture(),
+                    rect,
                     blend_mode: chunk_blend_mode,
                     needs_stencil: self.mask_state.count > 0,
                 });
@@ -453,7 +469,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                         }
                     });
                 }
-                DrawType::Bitmap { binds } => {
+                DrawType::Bitmap { binds, .. } => {
                     self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
                         DrawCommand::RenderTexture {
                             _texture: None,
@@ -551,18 +567,16 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
-        let surface = Surface::new(
+        let surface = Surface::with_view(
             self.descriptors,
             self.quality,
-            self.width,
-            self.height,
+            self.view,
             wgpu::TextureFormat::Rgba8Unorm,
         );
 
         let maskee = surface.draw_commands(
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             self.descriptors,
-            self.meshes,
             maskee_commands,
             self.staging_belt,
             self.chunk_buffers,
@@ -571,13 +585,17 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.texture_pool,
         );
         maskee.ensure_cleared(self.draw_encoder);
-        let matrix = Matrix::scale(maskee.width() as f32, maskee.height() as f32);
+        let matrix = Matrix::create_box(
+            maskee.width() as f32,
+            maskee.height() as f32,
+            Twips::from_pixels_i32(self.view.x as i32),
+            Twips::from_pixels_i32(self.view.y as i32),
+        );
         let maskee = maskee.take_color_texture();
 
         let mask = surface.draw_commands(
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             self.descriptors,
-            self.meshes,
             mask_commands,
             self.staging_belt,
             self.chunk_buffers,

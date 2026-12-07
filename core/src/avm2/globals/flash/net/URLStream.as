@@ -17,6 +17,7 @@ package flash.net {
     public class URLStream extends EventDispatcher implements IDataInput {
         private var _endian:String = Endian.BIG_ENDIAN;
         private var _connected:Boolean = false;
+        private var _loading:Boolean = false;
 
         // FIXME - we currently implement `URLStream` using a `URLLoader`,
         // which means that content can't actually be "streamed" (it becomes
@@ -30,19 +31,23 @@ package flash.net {
             stub_constructor("flash.net.URLStream", "streaming support");
 
             this._loader.dataFormat = URLLoaderDataFormat.BINARY;
+            this._loader.buffered = true;
             var self = this;
 
             this._loader.addEventListener(Event.OPEN, function(e:*):void {
                 self.dispatchEvent(new Event(Event.OPEN));
             });
             this._loader.addEventListener(Event.COMPLETE, function(e:*):void {
+                self._loading = false;
                 self._loader.data.endian = self._endian;
                 self.dispatchEvent(new Event(Event.COMPLETE));
             });
             this._loader.addEventListener(IOErrorEvent.IO_ERROR, function(e:*):void {
+                self._loading = false;
                 self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR));
             });
             this._loader.addEventListener(SecurityErrorEvent.SECURITY_ERROR, function(e:*):void {
+                self._loading = false;
                 self.dispatchEvent(new SecurityErrorEvent(SecurityErrorEvent.SECURITY_ERROR));
             });
             this._loader.addEventListener(ProgressEvent.PROGRESS, function(e:*):void {
@@ -82,11 +87,16 @@ package flash.net {
 
         public function load(request:URLRequest):void {
             this._loader.load(request);
+            this._loading = true;
             this._connected = true;
         }
 
         public function close():void {
-            this._loader.close();
+            // A completed buffer can be closed even though no native load remains.
+            if (this._loading) {
+                this._loader.close();
+                this._loading = false;
+            }
             this._connected = false;
         }
 

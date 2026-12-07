@@ -1,3 +1,5 @@
+use super::container::dispatch_added_to_stage_event;
+use super::dispatch_added_event_only;
 use super::interactive::Avm2MousePick;
 use crate::avm1::Object as Avm1Object;
 use crate::avm2::{
@@ -6,20 +8,17 @@ use crate::avm2::{
 };
 use crate::backend::audio::AudioManager;
 use crate::backend::ui::MouseCursor;
+use super::DisplayObjectFlags;
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::avm1_button::{ButtonState, ButtonTracking};
-use crate::display_object::container::{
-    TDisplayObjectContainer, dispatch_added_event, dispatch_added_event_only,
-    dispatch_added_to_stage_event, dispatch_removed_event,
-};
+use crate::display_object::container::{dispatch_added_event, dispatch_removed_event};
 use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
-use crate::display_object::{
-    BoundsMode, DisplayObject, DisplayObjectBase, HitTestOptions, MovieClip, TDisplayObject,
-};
+use crate::display_object::{BoundsMode, DisplayObjectBase, MovieClip};
 use crate::events::{ClipEvent, ClipEventResult};
 use crate::frame_lifecycle::{
     broadcast_frame_constructed, broadcast_frame_exited, catchup_display_object_to_frame,
 };
+use crate::prelude::*;
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -29,9 +28,7 @@ use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::filters::Filter;
-use ruffle_render::matrix::Matrix;
 use std::cell::{Cell, RefCell};
-use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
@@ -212,7 +209,7 @@ impl<'gc> Avm2Button<'gc> {
             if record.states.contains(swf_state) {
                 match context
                     .library
-                    .library_for_movie_mut(movie)
+                    .library_for_movie_mut(movie, context.gc_context)
                     .instantiate_by_id(record.id, context.gc_context)
                 {
                     Some(child) => {
@@ -285,6 +282,7 @@ impl<'gc> Avm2Button<'gc> {
 
     /// Change the rendered state of the button.
     pub fn set_state(self, context: &mut UpdateContext<'gc>, state: ButtonState) {
+        self.mark_subtree_all_dirty(context);
         self.invalidate_cached_bitmap();
         self.0.state.set(state);
 
@@ -337,6 +335,7 @@ impl<'gc> Avm2Button<'gc> {
         state: swf::ButtonState,
         child: Option<DisplayObject<'gc>>,
     ) {
+        self.mark_subtree_all_dirty(context);
         let child_was_on_stage = child.map(|c| c.is_on_stage(context)).unwrap_or(false);
         let old_state_child = self.get_state_child(state);
         let is_cur_state = swf::ButtonState::from(self.0.state.get()) == state;
@@ -438,16 +437,20 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
         _instantiated_by: Instantiator,
         _run_frame: bool,
     ) {
+        self.mark_subtree_all_dirty(context);
         self.set_default_instance_name(context);
     }
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+        self.mark_subtree_all_dirty(context);
         for state in self.all_state_children(false) {
             state.enter_frame(context);
         }
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
+        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { return; }
+        let generation = context.frame_work.construct_dirty_gen;
         for state in self.all_state_children(false) {
             state.construct_frame(context);
         }
@@ -529,6 +532,7 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
                 self.set_state(context, ButtonState::Up);
 
                 if has_movie_clip_state && self.movie().version() > 9 {
+                    self.mark_subtree_scripts_dirty(context);
                     self.0.weird_framescript_order.set(true);
 
                     let stage = context.stage;
@@ -562,12 +566,16 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
                 self.fire_added_events(context);
             }
         }
+        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
     }
 
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) { return; }
+        let generation = context.frame_work.scripts_dirty_gen;
         for state in self.all_state_children(self.0.weird_framescript_order.take()) {
             state.run_frame_scripts(context);
         }
+        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, generation != context.frame_work.scripts_dirty_gen);
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {

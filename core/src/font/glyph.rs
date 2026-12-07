@@ -1,12 +1,15 @@
+#[cfg(target_os = "windows")]
+use super::simsun_strike::SimSunStrikes;
 use crate::context::RenderContext;
 use crate::drawing::Drawing;
 use crate::font::FontAtlasGlyph;
+use crate::prelude::*;
 use ruffle_render::backend::null::NullBitmapSource;
 use ruffle_render::backend::{RenderBackend, ShapeHandle};
-use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::Transform;
 use std::cell::{Ref, RefCell};
-use swf::{Point, Twips};
+#[cfg(target_os = "windows")]
+use std::rc::Rc;
 
 #[derive(Debug, Clone)]
 enum SwfGlyphOrShape {
@@ -104,6 +107,8 @@ impl GlyphShape {
 #[derive(Debug, Clone)]
 pub struct Glyph {
     shape: GlyphShape,
+    #[cfg(target_os = "windows")]
+    simsun_strike: Option<(Rc<SimSunStrikes>, u16)>,
     advance: Twips,
 
     // The character this glyph represents.
@@ -115,6 +120,8 @@ impl Glyph {
     pub fn empty(character: char) -> Self {
         Self {
             shape: GlyphShape::None,
+            #[cfg(target_os = "windows")]
+            simsun_strike: None,
             advance: Twips::ZERO,
             character,
         }
@@ -123,6 +130,8 @@ impl Glyph {
     pub fn whitespace(character: char, advance: Twips) -> Self {
         Self {
             shape: GlyphShape::None,
+            #[cfg(target_os = "windows")]
+            simsun_strike: None,
             advance,
             character,
         }
@@ -131,6 +140,8 @@ impl Glyph {
     pub fn from_drawing(character: char, advance: Twips, drawing: Drawing) -> Self {
         Self {
             shape: GlyphShape::Drawing(Box::new(drawing)),
+            #[cfg(target_os = "windows")]
+            simsun_strike: None,
             advance,
             character,
         }
@@ -140,6 +151,8 @@ impl Glyph {
         Self {
             advance: Twips::new(swf_glyph.advance.into()),
             shape: GlyphShape::Swf(Box::new(RefCell::new(SwfGlyphOrShape::Glyph(swf_glyph)))),
+            #[cfg(target_os = "windows")]
+            simsun_strike: None,
             character,
         }
     }
@@ -147,9 +160,28 @@ impl Glyph {
     pub fn from_atlas(character: char, atlas_glyph: FontAtlasGlyph, advance: Twips) -> Self {
         Self {
             shape: GlyphShape::AtlasGlyph(atlas_glyph),
+            #[cfg(target_os = "windows")]
+            simsun_strike: None,
             advance,
             character,
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn with_simsun_strikes(
+        mut self,
+        strikes: Option<&Rc<SimSunStrikes>>,
+        glyph_id: u16,
+    ) -> Self {
+        self.simsun_strike = strikes.map(|strikes| (Rc::clone(strikes), glyph_id));
+        self
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn render_simsun_strike(&self, context: &mut RenderContext<'_, '_>) -> bool {
+        self.simsun_strike
+            .as_ref()
+            .is_some_and(|(strikes, id)| strikes.render(*id, context))
     }
 
     pub fn glyph_render_data(&self, renderer: &mut dyn RenderBackend) -> Option<GlyphRenderData> {
@@ -181,11 +213,11 @@ impl Glyph {
         }
     }
 
-    pub fn renderable(&self, context: &mut RenderContext) -> bool {
+    pub fn renderable<'gc>(&self, context: &mut RenderContext<'_, 'gc>) -> bool {
         self.glyph_render_data(context.renderer).is_some()
     }
 
-    pub fn render(&self, context: &mut RenderContext) {
+    pub fn render<'gc>(&self, context: &mut RenderContext<'_, 'gc>) {
         use ruffle_render::commands::CommandHandler;
 
         let Some(render_data) = self.glyph_render_data(context.renderer) else {
@@ -228,7 +260,7 @@ pub enum GlyphRef<'a> {
     Ref(Ref<'a, Glyph>),
 }
 
-impl std::ops::Deref for GlyphRef<'_> {
+impl<'a> std::ops::Deref for GlyphRef<'a> {
     type Target = Glyph;
 
     fn deref(&self) -> &Self::Target {

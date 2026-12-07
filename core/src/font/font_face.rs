@@ -1,10 +1,15 @@
+#[cfg(target_os = "windows")]
+use super::simsun_strike::SimSunStrikes;
 use crate::drawing::Drawing;
 use crate::font::{FontMetrics, Glyph};
+use crate::prelude::*;
 use ruffle_render::shape_utils::{DrawCommand, FillRule};
 
 use std::cell::OnceCell;
+#[cfg(target_os = "windows")]
+use std::rc::Rc;
 use std::sync::Arc;
-use swf::{Color, FillStyle, Point, Twips};
+use swf::FillStyle;
 
 struct GlyphToDrawing<'a>(&'a mut Drawing);
 
@@ -73,6 +78,8 @@ impl std::fmt::Debug for FontFileData {
     }
 }
 
+const GLYPHS_PER_PAGE: usize = 256;
+
 /// Represents a raw font file (ie .ttf).
 ///
 /// This should be shared and reused where possible, and it's reparsed every
@@ -87,7 +94,9 @@ impl std::fmt::Debug for FontFileData {
 #[derive(Debug)]
 pub struct FontFace {
     data: FontFileData,
-    glyphs: Vec<OnceCell<Option<Glyph>>>,
+    glyphs: Vec<OnceCell<Box<[OnceCell<Option<Glyph>>]>>>,
+    #[cfg(target_os = "windows")]
+    simsun_strikes: Option<Rc<SimSunStrikes>>,
     font_index: u32,
 
     ascender: i32,
@@ -108,7 +117,8 @@ impl FontFace {
         let descender = -face.descender() as i32;
         let leading = face.line_gap();
         let scale = face.units_per_em() as f32;
-        let glyphs = vec![OnceCell::new(); face.number_of_glyphs() as usize];
+        let page_count = (face.number_of_glyphs() as usize).div_ceil(GLYPHS_PER_PAGE);
+        let glyphs = (0..page_count).map(|_| OnceCell::new()).collect();
 
         // [NA] TODO: This is technically correct for just Kerning, but in practice kerning comes in many forms.
         // We need to support GPOS to do better at this, but that's a bigger change to font rendering as a whole.
@@ -126,12 +136,21 @@ impl FontFace {
             data,
             font_index,
             glyphs,
+            #[cfg(target_os = "windows")]
+            simsun_strikes: None,
             ascender,
             descender,
             leading,
             scale,
             might_have_kerning,
         })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn with_simsun_strikes(mut self) -> Self {
+        let data = FontFileData::new_shared(Arc::clone(&self.data.0));
+        self.simsun_strikes = SimSunStrikes::new(data, self.font_index, self.scale).map(Rc::new);
+        self
     }
 
     pub fn font_index(&self) -> u32 {
@@ -155,7 +174,13 @@ impl FontFace {
         let face = ttf_parser::Face::parse(&self.data, self.font_index)
             .expect("Font was already checked to be valid");
         if let Some(glyph_id) = face.glyph_index(character) {
-            return self.glyphs[glyph_id.0 as usize]
+            let index = glyph_id.0 as usize;
+            if index >= face.number_of_glyphs() as usize {
+                return None;
+            }
+            let page = self.glyphs.get(index / GLYPHS_PER_PAGE)?
+                .get_or_init(|| vec![OnceCell::new(); GLYPHS_PER_PAGE].into_boxed_slice());
+            return page.get(index % GLYPHS_PER_PAGE)?
                 .get_or_init(|| {
                     let mut drawing = Drawing::new();
                     // TTF uses NonZero
@@ -171,7 +196,10 @@ impl FontFace {
                             || drawing.self_bounds(true).width(),
                             |a| Twips::new(a as i32),
                         );
-                        Some(Glyph::from_drawing(character, advance, drawing))
+                        let glyph = Glyph::from_drawing(character, advance, drawing);
+                        #[cfg(target_os = "windows")]
+                        let glyph = glyph.with_simsun_strikes(self.simsun_strikes.as_ref(), glyph_id.0);
+                        Some(glyph)
                     } else {
                         let advance = Twips::new(face.glyph_hor_advance(glyph_id)? as i32);
                         // If we have advance, then this is either an image, SVG or simply missing (ie whitespace)
@@ -205,5 +233,28 @@ impl FontFace {
         }
 
         Twips::ZERO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FontFace, FontFileData};
+    use flate2::read::DeflateDecoder;
+    use std::io::Read;
+
+    #[test]
+    fn glyph_pages_are_lazy_and_references_stay_stable() {
+        let mut data = Vec::new();
+        DeflateDecoder::new(&include_bytes!("../../assets/notosans.subset.ttf.gz")[..])
+            .read_to_end(&mut data)
+            .expect("test font must decompress");
+        let face = FontFace::new(FontFileData::new(data), 0).expect("test font must parse");
+        assert!(face.glyphs.iter().all(|page| page.get().is_none()));
+        let first = face.get_glyph('A').expect("test font must contain A");
+        assert_eq!(face.glyphs.iter().filter(|page| page.get().is_some()).count(), 1);
+        for character in ' '..='~' {
+            let _ = face.get_glyph(character);
+        }
+        assert!(std::ptr::eq(first, face.get_glyph('A').unwrap()));
     }
 }

@@ -31,9 +31,8 @@ use crate::context_menu::{
 };
 use crate::display_object::Avm2MousePick;
 use crate::display_object::{
-    DisplayObject, EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState,
-    StageScaleMode, StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
-    WindowMode,
+    EditText, GotoInfo, InteractiveObject, Stage, StageAlign, StageDisplayState, StageScaleMode,
+    StopOrPlay, TInteractiveObject, WindowMode,
 };
 use crate::events::GamepadButton;
 use crate::events::PlayerNotification;
@@ -51,6 +50,7 @@ use crate::loader::{LoadBehavior, LoadManager};
 use crate::local_connection::LocalConnections;
 use crate::net_connection::NetConnections;
 use crate::orphan_manager::OrphanManager;
+use crate::prelude::*;
 use crate::socket::Sockets;
 use crate::streams::StreamManager;
 use crate::string::{AvmString, AvmStringInterner, StringContext};
@@ -68,7 +68,6 @@ use ruffle_common::duration::FloatDuration;
 use ruffle_macros::istr;
 use ruffle_render::backend::{RenderBackend, ViewportDimensions, null::NullRenderer};
 use ruffle_render::commands::CommandList;
-use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::TransformStack;
 use ruffle_video::backend::VideoBackend;
@@ -80,7 +79,6 @@ use std::rc::{Rc, Weak as RcWeak};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use swf::{Color, Point, Rectangle, Twips};
 use tracing::instrument;
 use web_time::Instant;
 
@@ -308,6 +306,70 @@ impl<'gc> GcRootData<'gc> {
 
 type GcArena = gc_arena::Arena<Rootable![GcRoot<'_>]>;
 
+/// Pay at most a bounded amount of GC debt per player update. A completed
+/// cycle has processed the pre-existing heap, so its deferred debt is cleared.
+fn collect_gc_incrementally<R>(arena: &mut gc_arena::Arena<R>) -> bool
+where
+    R: for<'gc> gc_arena::Rootable<'gc>,
+    for<'gc> gc_arena::arena::Root<'gc, R>: Collect<'gc>,
+{
+    let metrics = arena.metrics().clone();
+    let heap_objects = metrics.total_gc_count().max(1) as f64;
+    metrics.set_pacing(gc_arena::metrics::Pacing {
+        sleep_factor: (50_000.0 / heap_objects).min(0.2),
+        ..Default::default()
+    });
+    let was_active = arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping;
+    let debt = metrics.allocation_debt();
+    let deferred = (debt - 8_000.0).max(0.0);
+    metrics.adjust_debt(-deferred);
+    arena.cycle_debt();
+    // gc-arena reports zero debt as soon as the final allocation is freed,
+    // even if its empty sweep list has not yet transitioned to Sleeping.
+    if metrics.total_gc_count() == 0
+        && arena.collection_phase() == gc_arena::arena::CollectionPhase::Sweeping
+    {
+        arena.finish_cycle();
+    }
+    let finished = (was_active || debt > 0.0)
+        && arena.collection_phase() == gc_arena::arena::CollectionPhase::Sleeping;
+    if !finished {
+        metrics.adjust_debt(deferred);
+    }
+    finished
+}
+
+#[cfg(test)]
+mod gc_pacing_tests {
+    use super::collect_gc_incrementally;
+    use gc_arena::{Arena, Gc, Rootable, Static};
+    use std::rc::Rc;
+
+    #[test]
+    fn large_gc_debt_is_paid_incrementally_and_finishes() {
+        let marker = Rc::new(());
+        let mut arena = Arena::<Rootable![()]>::new(|_| ());
+        arena.mutate(|mc, _| {
+            for _ in 0..60_000 {
+                Gc::new(mc, Static(Rc::clone(&marker)));
+            }
+            mc.metrics().adjust_debt(120_000.0);
+        });
+        assert!(!collect_gc_incrementally(&mut arena));
+        assert!(Rc::strong_count(&marker) > 1);
+        let finished = (0..100).any(|_| collect_gc_incrementally(&mut arena));
+        assert!(
+            finished,
+            "phase={:?}, objects={}, debt={}",
+            arena.collection_phase(),
+            arena.metrics().total_gc_count(),
+            arena.metrics().allocation_debt(),
+        );
+        assert_eq!(Rc::strong_count(&marker), 1);
+        assert!(!collect_gc_incrementally(&mut arena));
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum RunState {
     Playing,
@@ -330,12 +392,11 @@ pub struct Player {
 
     /// The runtime we're emulating (Flash Player or Adobe AIR).
     /// In Adobe AIR mode, additional classes are available
+    #[expect(unused)]
     player_runtime: PlayerRuntime,
 
     /// Whether we're emulating the release or the debug build.
     player_mode: PlayerMode,
-
-    tick_mode: TickMode,
 
     run_state: RunState,
     needs_render: bool,
@@ -369,6 +430,13 @@ pub struct Player {
     /// and compensate for small lags by "catching up" (up to MAX_FRAMES_PER_TICK).
     frame_accumulator: FloatDuration,
     recent_run_frame_timings: VecDeque<f64>,
+    frame_update_elapsed: Duration,
+    frame_update_count: u32,
+    weak_dictionary_cleanup_counter: u8,
+    memory_stats_frame_counter: u16,
+    gc_cycles: u64,
+    movies_swept: u64,
+    sounds_unloaded: u64,
 
     /// Faked time passage for fooling hand-written busy-loop FPS limiters.
     time_offset: u32,
@@ -558,29 +626,19 @@ impl Player {
         if !self.is_playing() {
             return;
         }
+        let frame_timer = Instant::now();
 
         self.frame_accumulator += dt;
         let frame_duration = self.frame_duration();
 
-        // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
-        // remainder at the frame boundary and alternate zero and two frames per refresh. Run a frame
-        // due within half a tick (at most half a frame) now, so frames advance steadily.
-        let early_frame_tolerance = match self.tick_mode {
-            TickMode::Scheduling => FloatDuration::ZERO,
-            TickMode::ConstantRate => {
-                FloatDuration::from_millis((dt.min(frame_duration).as_millis() / 2.0).max(0.0))
-            }
-        };
-
         let max_frames_per_tick = self.max_frames_per_tick();
         let mut frame = 0;
 
-        while frame < max_frames_per_tick
-            && self.frame_accumulator + early_frame_tolerance >= frame_duration
-        {
+        while frame < max_frames_per_tick && self.frame_accumulator >= frame_duration {
             let timer = Instant::now();
             self.run_frame();
-            let elapsed = timer.elapsed().as_millis() as f64;
+            // Keep fractional milliseconds when estimating the catch-up budget.
+            let elapsed = FloatDuration::from_std(timer.elapsed()).as_millis();
 
             self.add_frame_timing(elapsed);
 
@@ -633,6 +691,8 @@ impl Player {
             StreamManager::tick(context, dt);
         });
         self.audio.tick();
+        self.frame_update_elapsed = frame_timer.elapsed();
+        self.frame_update_count = frame;
     }
 
     pub fn time_til_next_timer(&self) -> Option<f64> {
@@ -641,7 +701,6 @@ impl Player {
 
     /// Returns the approximate duration of time until the next frame is due to run.
     /// This is only an approximation to be used for sleep durations.
-    /// Its main use is scheduling the next tick when the tick mode is `TickMode::Scheduling`.
     pub fn time_til_next_frame(&self) -> Duration {
         let frame_duration = self.frame_duration();
         let mut time_til_next = if self.frame_accumulator.as_millis() <= 0.0 {
@@ -1533,6 +1592,9 @@ impl Player {
             };
             let mut events: smallvec::SmallVec<[(InteractiveObject<'_>, ClipEvent); 2]> =
                 Default::default();
+            let mut suppress_avm2: smallvec::SmallVec<[usize; 2]> = Default::default();
+            let mut queued_rollover: Option<InteractiveObject<'_>> = None;
+            let avm2_stage = context.stage.movie().is_action_script_3();
 
             if is_mouse_moved {
                 events.push((
@@ -1628,6 +1690,12 @@ impl Player {
                             cur_over_object,
                         ) {
                             // Dragged from inside the clicked object to the outside.
+                            if should_suppress_drag_avm2(
+                                avm2_stage,
+                                down_object.as_displayobject().movie().is_action_script_3(),
+                            ) {
+                                suppress_avm2.push(events.len());
+                            }
                             events.push((
                                 down_object,
                                 ClipEvent::DragOut {
@@ -1639,6 +1707,12 @@ impl Player {
                             new_over_object,
                         ) {
                             // Dragged from outside the clicked object to the inside.
+                            if should_suppress_drag_avm2(
+                                avm2_stage,
+                                down_object.as_displayobject().movie().is_action_script_3(),
+                            ) {
+                                suppress_avm2.push(events.len());
+                            }
                             events.push((
                                 down_object,
                                 ClipEvent::DragOver {
@@ -1721,6 +1795,7 @@ impl Player {
                     }
                     // Rolled over the new object.
                     if let Some(new_over_object) = new_over_object {
+                        queued_rollover = Some(new_over_object);
                         events.push((
                             new_over_object,
                             ClipEvent::RollOver {
@@ -1827,6 +1902,16 @@ impl Player {
                             // The new object is rolled over immediately.
                             if let Some(over_object) = context.mouse_data.hovered {
                                 new_cursor = over_object.mouse_cursor(context);
+                                if should_suppress_release_outside_rollover_avm2(
+                                    over_object.as_displayobject().movie().is_action_script_3(),
+                                    avm2_stage,
+                                    InteractiveObject::option_ptr_eq(
+                                        queued_rollover,
+                                        Some(over_object),
+                                    ),
+                                ) {
+                                    suppress_avm2.push(events.len());
+                                }
                                 events.push((
                                     over_object,
                                     ClipEvent::RollOver {
@@ -1847,7 +1932,7 @@ impl Player {
                 false
             } else {
                 let mut refresh = false;
-                for (object, event) in events {
+                for (index, (object, event)) in events.into_iter().enumerate() {
                     let display_object = object.as_displayobject();
                     if !display_object.avm1_removed() {
                         if object.handle_clip_event(context, event) == ClipEventResult::Handled {
@@ -1856,7 +1941,9 @@ impl Player {
                         if matches!(event, ClipEvent::Press { .. }) {
                             Self::update_focus_on_mouse_press(context, display_object);
                         }
-                        if object.event_dispatch_to_avm2(context, event) == ClipEventResult::Handled
+                        if !suppress_avm2.contains(&index)
+                            && object.event_dispatch_to_avm2(context, event)
+                                == ClipEventResult::Handled
                         {
                             *player_event_handled = true;
                         }
@@ -2041,25 +2128,54 @@ impl Player {
                 (cb.callback)(context, cb.data);
             }
         });
-
         self.needs_render = true;
+        self.memory_stats_frame_counter += 1;
+        if self.memory_stats_frame_counter == 1800 {
+            self.memory_stats_frame_counter = 0;
+            self.sweep_dead_libraries();
+            if tracing::enabled!(tracing::Level::INFO) {
+                let (movies, gc_objects) = {
+                    let arena = self.gc_arena.borrow();
+                    let movies = arena.mutate(|mc, root| root.data.borrow().library.known_movies(mc).len());
+                    (movies, arena.metrics().total_gc_count())
+                };
+                let audio_sounds = self.audio.registered_sound_count();
+                const MIB: f64 = 1024.0 * 1024.0;
+                let (proc_private_mib, proc_ws_mib) = self.ui.process_memory_bytes()
+                    .map(|(private, working_set)| {
+                        (format!("{:.1}", private as f64 / MIB), format!("{:.1}", working_set as f64 / MIB))
+                    })
+                    .unwrap_or_else(|| ("unavailable".into(), "unavailable".into()));
+                if let Some(stats) = self.renderer.memory_stats() {
+                    tracing::info!(
+                        "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable pool_cached_mib={:.1} pool_reserved_mib={:.1} pool_active_mib=unavailable readback_cached_mib={:.1} readback_reserved_mib={:.1} readback_mib=unavailable",
+                        movies, audio_sounds, gc_objects, self.gc_cycles, self.movies_swept, self.sounds_unloaded, proc_private_mib, proc_ws_mib,
+                        stats.texture_cached_bytes as f64 / MIB,
+                        stats.texture_reserved_bytes as f64 / MIB,
+                        stats.readback_cached_bytes as f64 / MIB,
+                        stats.readback_reserved_bytes as f64 / MIB,
+                    );
+                } else {
+                    tracing::info!(
+                        "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable pool=unavailable",
+                        movies, audio_sounds, gc_objects, self.gc_cycles, self.movies_swept, self.sounds_unloaded, proc_private_mib, proc_ws_mib,
+                    );
+                }
+            }
+        }
     }
 
+    #[instrument(level = "debug", skip_all)]
     pub fn render(&mut self) {
-        self.render_impl::<true>();
+        self.render_internal::<true>();
     }
 
-    /// Does everything `render` does, except drawing the frame itself.
-    ///
-    /// `Event.RENDER` is dispatched, the display list is updated (e.g. pending
-    /// `scrollRect` changes are applied) and bitmap caches are drawn, but the
-    /// frame isn't. This is for frames that nobody looks at, like in tests.
     pub fn render_no_draw(&mut self) {
-        self.render_impl::<false>();
+        self.render_internal::<false>();
     }
 
-    #[instrument(name = "render", level = "debug", skip_all)]
-    fn render_impl<const DRAW_FRAME: bool>(&mut self) {
+    fn render_internal<const DRAW_FRAME: bool>(&mut self) {
+        let render_timer = Instant::now();
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2086,7 +2202,6 @@ impl Player {
                 is_offscreen: false,
                 use_bitmap_cache: true,
                 stage,
-                player_runtime: this.player_runtime,
             };
 
             stage.render_viewport(&mut render_context);
@@ -2113,17 +2228,21 @@ impl Player {
         });
 
         if DRAW_FRAME {
-            self.renderer
-                .submit_frame(background_color, commands, cache_draws);
+            self.renderer.submit_frame(background_color, commands, cache_draws);
         } else if !cache_draws.is_empty() {
-            // Even an empty frame gets cleared and copied to the target, which
-            // is expensive on software renderers, so only submit it when the
-            // bitmap caches need updating.
-            self.renderer
-                .submit_frame(background_color, CommandList::new(), cache_draws);
+            self.renderer.submit_frame(background_color, CommandList::new(), cache_draws);
         }
 
         self.needs_render = false;
+        let update = std::mem::take(&mut self.frame_update_elapsed);
+        let frames = std::mem::take(&mut self.frame_update_count);
+        let render = render_timer.elapsed();
+        let total = update + render;
+        if total > Duration::from_millis(100) {
+            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms frames={}",
+                total.as_secs_f64() * 1000.0, update.as_secs_f64() * 1000.0,
+                render.as_secs_f64() * 1000.0, frames);
+        }
     }
 
     /// The current frame of the main timeline, if available.
@@ -2357,6 +2476,7 @@ impl Player {
                 post_frame_callbacks,
                 notification_sender: this.notification_sender.as_ref(),
                 frame_script_cleanup_queue: VecDeque::new(),
+                frame_work: Default::default(),
             };
 
             let prev_frame_rate = *update_context.frame_rate;
@@ -2422,10 +2542,28 @@ impl Player {
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
-        // GC
-        self.gc_arena.borrow_mut().collect_debt();
+        let completed_gc = collect_gc_incrementally(&mut self.gc_arena.borrow_mut());
+        if completed_gc {
+            self.gc_cycles += 1;
+            self.sweep_dead_libraries();
+        }
+        self.weak_dictionary_cleanup_counter += 1;
+        if self.weak_dictionary_cleanup_counter == 120 {
+            self.weak_dictionary_cleanup_counter = 0;
+            self.mutate_with_update_context(|context| {
+                context.avm2.sweep_weak_dictionaries(context.gc_context);
+            });
+        }
 
         rval
+    }
+
+    fn sweep_dead_libraries(&mut self) {
+        let (movies, sounds) = self.enter_arena_mut(|mc, root, player| {
+            root.library.sweep_dead_libraries(mc, player.audio.as_mut())
+        });
+        self.movies_swept += movies as u64;
+        self.sounds_unloaded += sounds as u64;
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -2468,7 +2606,7 @@ impl Player {
     pub fn update_sockets(&mut self) {
         self.mutate_with_update_context(|context| {
             Sockets::update_sockets(context);
-        })
+        });
     }
 
     /// Apply worker state changes and dispatch their `workerState` events.
@@ -2648,7 +2786,6 @@ pub struct PlayerBuilder {
     player_version: Option<u8>,
     player_runtime: PlayerRuntime,
     player_mode: PlayerMode,
-    tick_mode: TickMode,
     quality: StageQuality,
     page_url: Option<String>,
     frame_rate: Option<f64>,
@@ -2708,7 +2845,6 @@ impl PlayerBuilder {
             player_version: None,
             player_runtime: PlayerRuntime::default(),
             player_mode: PlayerMode::default(),
-            tick_mode: TickMode::Scheduling,
             quality: StageQuality::High,
             page_url: None,
             frame_rate: None,
@@ -2911,12 +3047,6 @@ impl PlayerBuilder {
         self
     }
 
-    /// Configures how the frontend ticks the player (default is `TickMode::Scheduling`)
-    pub fn with_tick_mode(mut self, mode: TickMode) -> Self {
-        self.tick_mode = mode;
-        self
-    }
-
     // Configure the embedding page's URL (if applicable)
     pub fn with_page_url(mut self, page_url: Option<String>) -> Self {
         self.page_url = page_url;
@@ -3097,6 +3227,13 @@ impl PlayerBuilder {
                 frame_phase: Default::default(),
                 frame_accumulator: FloatDuration::ZERO,
                 recent_run_frame_timings: VecDeque::with_capacity(10),
+                frame_update_elapsed: Duration::ZERO,
+                frame_update_count: 0,
+                weak_dictionary_cleanup_counter: 0,
+                memory_stats_frame_counter: 0,
+                gc_cycles: 0,
+                movies_swept: 0,
+                sounds_unloaded: 0,
                 start_time: Instant::now(),
                 time_offset: 0,
                 time_til_next_timer: None,
@@ -3121,7 +3258,6 @@ impl PlayerBuilder {
                 player_version,
                 player_runtime: self.player_runtime,
                 player_mode: self.player_mode,
-                tick_mode: self.tick_mode,
                 run_state: if self.autoplay {
                     RunState::Playing
                 } else {
@@ -3265,6 +3401,45 @@ pub struct DragObject<'gc> {
     pub constraint: Rectangle<Twips>,
 }
 
+fn should_suppress_drag_avm2(avm2_stage: bool, avm2_target: bool) -> bool {
+    avm2_stage && avm2_target
+}
+
+fn should_suppress_release_outside_rollover_avm2(
+    avm2_target: bool,
+    avm2_stage: bool,
+    rollover_already_queued: bool,
+) -> bool {
+    avm2_target && (avm2_stage || rollover_already_queued)
+}
+
+#[cfg(test)]
+mod mouse_state_tests {
+    use super::{should_suppress_drag_avm2, should_suppress_release_outside_rollover_avm2};
+
+    #[test]
+    fn avm2_drag_out_and_back_suppress_only_the_paired_dispatch() {
+        // A -> B and B -> A both pair the pressed object's drag event with a roll event.
+        assert!(should_suppress_drag_avm2(true, true));
+        assert!(!should_suppress_drag_avm2(false, true));
+        assert!(!should_suppress_drag_avm2(true, false));
+        assert!(!should_suppress_drag_avm2(false, false));
+    }
+
+    #[test]
+    fn release_over_avm2_target_suppresses_previously_emitted_rollover() {
+        // B was already hovered before release, or MouseUp itself moved from A to B.
+        assert!(should_suppress_release_outside_rollover_avm2(true, true, false));
+        assert!(should_suppress_release_outside_rollover_avm2(true, true, true));
+        // Mixed content: retain the event unless this MouseUp already queued a rollover.
+        assert!(!should_suppress_release_outside_rollover_avm2(true, false, false));
+        assert!(should_suppress_release_outside_rollover_avm2(true, false, true));
+        // AVM1 targets keep their original event path regardless of stage mode.
+        assert!(!should_suppress_release_outside_rollover_avm2(false, true, true));
+        assert!(!should_suppress_release_outside_rollover_avm2(false, false, false));
+    }
+}
+
 fn run_mouse_pick<'gc>(
     context: &mut UpdateContext<'gc>,
     require_button_mode: bool,
@@ -3336,47 +3511,4 @@ pub enum PlayerMode {
 
     /// Represents the debug version of Flash Player, i.e. flashplayerdebugger.
     Debug,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TickMode {
-    /// The frontend ticks when `Player::time_til_next_frame` says to.
-    Scheduling,
-
-    /// The frontend ticks at a constant rate, e.g. on every display refresh.
-    ConstantRate,
-}
-
-#[cfg(test)]
-mod frame_pacing_tests {
-    use super::*;
-
-    /// Frames run on each display refresh, with timestamps rounded to 0.1ms as browsers report them.
-    fn frames_per_refresh(refresh_hz: f64) -> Vec<usize> {
-        let player = PlayerBuilder::new()
-            .with_movie(SwfMovieData::empty(10, None))
-            .with_frame_rate(Some(60.0))
-            .with_tick_mode(TickMode::ConstantRate)
-            .with_autoplay(true)
-            .build();
-        let mut player = player.lock().unwrap();
-        let stamp = |k: u32| (f64::from(k) * 10_000.0 / refresh_hz).round() / 10.0;
-        (1..=240)
-            .map(|k| {
-                player.recent_run_frame_timings.clear();
-                player.tick(FloatDuration::from_millis(stamp(k) - stamp(k - 1)));
-                player.recent_run_frame_timings.len()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn jittered_refreshes_run_steady_frames() {
-        assert_eq!(frames_per_refresh(60.0), vec![1; 240]);
-        assert!(
-            frames_per_refresh(120.0)
-                .chunks(2)
-                .all(|pair| pair == [0, 1])
-        );
-    }
 }

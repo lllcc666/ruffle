@@ -10,19 +10,18 @@ use crate::avm1::{self, ArrayBuilder, Object, Value};
 use crate::backend::navigator::NavigationMethod;
 use crate::context::UpdateContext;
 use crate::display_object::{
-    Bitmap, BoundsMode, Depth, DisplayObject, EditText, GotoInfo, HitTestOptions, MovieClip,
-    StopOrPlay, TDisplayObject, TDisplayObjectContainer, TInteractiveObject,
+    Bitmap, BoundsMode, EditText, GotoInfo, MovieClip, StopOrPlay, TInteractiveObject,
 };
 use crate::ecma_conversions::f64_to_wrapping_i32;
+use crate::prelude::*;
 use crate::string::AvmString;
 use crate::vminterface::Instantiator;
 use crate::{avm_error, avm_warn, avm1_stub};
 use ruffle_macros::istr;
-use ruffle_render::matrix::Matrix;
 use ruffle_render::shape_utils::{DrawCommand, GradientType};
 use swf::{
-    Color, FillStyle, Fixed8, Gradient, GradientInterpolation, GradientRecord, GradientSpread,
-    LineCapStyle, LineJoinStyle, LineStyle, Point, Rectangle, Twips,
+    FillStyle, Fixed8, Gradient, GradientInterpolation, GradientRecord, GradientSpread,
+    LineCapStyle, LineJoinStyle, LineStyle,
 };
 
 macro_rules! mc_method {
@@ -794,7 +793,7 @@ fn attach_movie<'gc>(
     if let Some(new_clip) = activation
         .context
         .library
-        .library_for_movie(movie_clip.movie())
+        .library_for_movie(movie_clip.movie(), activation.context.gc_context)
         .and_then(|l| l.instantiate_by_export_name(&export_name, activation.gc()))
     {
         new_clip.set_placed_by_avm1_script(true);
@@ -978,7 +977,7 @@ pub fn clone_sprite<'gc>(
     #[allow(clippy::question_mark)]
     let cloned_sprite = if sprite.id() != 0 {
         // Clip from SWF; instantiate a new copy.
-        let library = context.library.library_for_movie(movie).unwrap();
+        let library = context.library.library_for_movie(movie, context.gc_context).unwrap();
         library
             .instantiate_by_id(sprite.id(), context.gc())
             .unwrap()

@@ -14,13 +14,9 @@ pub fn font_allocator<'gc>(
 ) -> Result<Object<'gc>, Error<'gc>> {
     let base = ScriptObjectData::new(class);
 
-    let font = if let Some((movie, id)) = activation
-        .context
-        .library
-        .avm2_class_registry()
-        .class_symbol(class.inner_class_definition())
+    let font = if let Some((movie, id)) = class.inner_class_definition().class_symbol()
     {
-        if let Some(lib) = activation.context.library.library_for_movie(movie) {
+        if let Some(lib) = activation.context.library.library_for_movie(movie, activation.context.gc_context) {
             if let Some(Character::Font(font)) = lib.character_by_id(id) {
                 Some(font)
             } else {

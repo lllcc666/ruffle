@@ -32,7 +32,6 @@ use rfd::MessageDialogResult;
 use ruffle_core::StaticCallstack;
 use std::cell::RefCell;
 use std::env;
-use std::fs::File;
 use std::panic::PanicHookInfo;
 use tracing_subscriber::fmt::Layer;
 use tracing_subscriber::layer::SubscriberExt;
@@ -141,9 +140,84 @@ fn panic_hook(info: &PanicHookInfo) {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn embedded_panic_record(
+    process_id: u32,
+    utc_epoch_seconds: Option<u64>,
+    location: Option<&std::panic::Location<'_>>,
+    payload: Option<&str>,
+) -> String {
+    use std::fmt::Write;
+
+    let mut record = format!("Game process {process_id} panicked at {location:?}\n");
+    if let Some(error) = payload.filter(|text| text.starts_with("wgpu error:")) {
+        let _ = writeln!(record, "{}", truncate_to_line_boundary(error.to_owned(), 8192));
+    }
+    match utc_epoch_seconds {
+        Some(seconds) => {
+            let _ = writeln!(record, "utc_epoch_seconds: {seconds}");
+        }
+        None => record.push_str("utc_epoch_seconds: unavailable\n"),
+    }
+    record
+}
+
+#[cfg(test)]
+mod molehero_panic_record_tests {
+    use super::embedded_panic_record;
+
+    #[test]
+    fn retains_wgpu_error_and_adds_session_fields() {
+        let location = std::panic::Location::caller();
+        let record = embedded_panic_record(42, Some(123456), Some(location), Some("wgpu error: mapping failed"));
+        assert_eq!(
+            record,
+            format!("Game process 42 panicked at {:?}\nwgpu error: mapping failed\nutc_epoch_seconds: 123456\n", Some(location))
+        );
+    }
+
+    #[test]
+    fn omits_other_payloads_and_marks_an_unavailable_clock() {
+        let record = embedded_panic_record(7, None, None, Some("private panic payload"));
+        assert_eq!(record, "Game process 7 panicked at None\nutc_epoch_seconds: unavailable\n");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn embedded_panic(info: &PanicHookInfo) -> ! {
+    use std::io::Write;
+
+    static PANIC_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PANIC_LOG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+
+    // Write synchronously because the normal tracing writer is asynchronous.
+    // Avoid ActionScript traces, arbitrary panic payloads and modal dialogs.
+    if let Some(path) = env::var_os("MOLEHERO_PANIC_LOG")
+        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let utc_epoch_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|duration| duration.as_secs());
+        let record = embedded_panic_record(
+            std::process::id(),
+            utc_epoch_seconds,
+            info.location(),
+            info.payload_as_str(),
+        );
+        let _ = file.write_all(record.as_bytes());
+        let _ = file.flush();
+    }
+    std::process::exit(101);
+}
+
 fn main() -> Result<(), Error> {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        #[cfg(target_os = "windows")]
+        if env::var_os("MOLEHERO_PARENT_HWND").is_some() {
+            embedded_panic(info);
+        }
         prev_hook(info);
         panic_hook(info);
     }));
@@ -173,8 +247,14 @@ fn main() -> Result<(), Error> {
 
     // [NA] `_guard` cannot be `_` or it'll immediately drop
     // https://docs.rs/tracing-appender/latest/tracing_appender/non_blocking/index.html
-    let (non_blocking_file, _file_guard) = tracing_appender::non_blocking(File::create(log_path)?);
-    let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
+    // Append rather than truncate: the log used to describe only the last session, so a
+    // comparison against the run that showed the problem was impossible.
+    let (non_blocking_file, _file_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(4096)
+        .finish(std::fs::OpenOptions::new().create(true).append(true).open(log_path)?);
+    let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(4096)
+        .finish(std::io::stdout());
 
     let env_filter = tracing_subscriber::EnvFilter::builder().parse_lossy(
         env::var("RUST_LOG")

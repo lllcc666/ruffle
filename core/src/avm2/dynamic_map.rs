@@ -1,11 +1,11 @@
-use crate::avm2::object::Object;
+use crate::avm2::object::{Object, WeakObject};
 use crate::string::AvmString;
 use fnv::FnvBuildHasher;
 use gc_arena::Collect;
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 use std::cell::Cell;
-use std::hash::{BuildHasher, Hash};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 #[derive(Debug, Collect, Copy, Clone)]
 #[collect(no_drop)]
@@ -24,6 +24,27 @@ pub enum DynamicKey<'gc> {
     // can be `number`
     Uint(u32),
     Object(Object<'gc>),
+    WeakObject(WeakObjectKey<'gc>),
+}
+
+/// Weak object identity is stable for the lifetime of the traced handle,
+/// including after the object's contents have been collected.
+#[derive(Debug, Copy, Clone, Collect)]
+#[collect(no_drop)]
+pub struct WeakObjectKey<'gc>(pub WeakObject<'gc>);
+
+impl PartialEq for WeakObjectKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ptr() == other.0.as_ptr()
+    }
+}
+
+impl Eq for WeakObjectKey<'_> {}
+
+impl Hash for WeakObjectKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
+    }
 }
 
 /// A HashMap designed for dynamic properties on an object.
@@ -111,6 +132,36 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
         }
 
         None
+    }
+
+    /// Release values without moving buckets or invalidating an active enumeration.
+    pub fn clear_values_where(&mut self, mut predicate: impl FnMut(&K) -> bool, empty: V)
+    where
+        V: Clone,
+    {
+        for (key, property) in self.table.iter_mut() {
+            if predicate(key) {
+                property.value = empty.clone();
+            }
+        }
+    }
+
+    /// Insert a weak-dictionary pair, pruning only if a new entry needs space.
+    pub fn insert_with_pruning(&mut self, key: K, new_value: V, mut retain: impl FnMut(&K) -> bool) {
+        if self.table.len() == self.table.capacity() {
+            let hash = self.hash_key(&key);
+            if let Some((_, property)) = self.table.find_mut(hash, |(stored, _)| *stored == key) {
+                // HashTable::entry reserves before looking up an existing entry.
+                // Updating in place preserves the bucket cursor and enumerability.
+                property.value = new_value;
+                return;
+            }
+            self.table.retain(|(stored, _)| retain(stored));
+            // A vacant insertion at capacity may rehash, even without growing.
+            self.public_index.set(0);
+            self.real_index.set(0);
+        }
+        self.insert(key, new_value);
     }
 
     pub fn insert(&mut self, key: K, new_value: V) {
@@ -232,6 +283,27 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
 mod tests {
 
     use super::DynamicMap;
+
+    #[test]
+    fn clearing_dead_values_preserves_enumeration_and_drops_values() {
+        let heavy = std::rc::Rc::new(());
+        let weak = std::rc::Rc::downgrade(&heavy);
+        let mut map = DynamicMap::new();
+        map.insert(1, Some(heavy));
+        map.insert(2, Some(std::rc::Rc::new(())));
+        let first = map.next(0).unwrap();
+        let first_key = *map.key_at(first).unwrap();
+        let next_before = map.next(first).unwrap();
+        let second_key = *map.key_at(next_before).unwrap();
+        let first = map.next(0).unwrap();
+        map.clear_values_where(|key| *key == 1, None);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(*map.key_at(first).unwrap(), first_key);
+        let next = map.next(first).unwrap();
+        assert_eq!(*map.key_at(next).unwrap(), second_key);
+        assert!(map.get(&1).unwrap().value.is_none());
+        assert!(map.get(&2).unwrap().value.is_some());
+    }
 
     #[test]
     fn test_dynamic_map() {

@@ -4,9 +4,10 @@ use crate::avm2::{
     StageObject as Avm2StageObject,
 };
 use crate::context::{RenderContext, UpdateContext};
-use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisplayObject};
+use crate::display_object::{BoundsMode, DisplayObjectBase};
 use crate::drawing::Drawing;
 use crate::library::MovieLibrarySource;
+use crate::prelude::*;
 use crate::tag_utils::SwfMovie;
 use crate::tessellation_cache::TessellationCache;
 use crate::vminterface::Instantiator;
@@ -18,7 +19,6 @@ use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::commands::CommandHandler;
 use std::cell::{OnceCell, RefCell, RefMut};
-use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
@@ -147,11 +147,11 @@ impl<'gc> Graphic<'gc> {
         // Tessellate at the current scale
         let library = context
             .library
-            .library_for_movie(shared.movie)
+            .library_for_movie(shared.movie, context.gc_context)
             .expect("Graphic's movie has a library");
         let new_handle = context.renderer.register_shape_with_scale(
             (&shared.shape).into(),
-            &MovieLibrarySource { library },
+            &MovieLibrarySource { library: &library },
             current_scale,
         );
 
@@ -226,7 +226,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
         // This does not create a new instance, but instead swaps out the underlying static data to point to the new art.
         if let Some(new_graphic) = context
             .library
-            .library_for_movie_mut(self.movie())
+            .library_for_movie_mut(self.movie(), context.gc_context)
             .get_graphic(id)
         {
             self.set_shared(context.gc(), new_graphic.0.shared.get());

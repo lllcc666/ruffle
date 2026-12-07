@@ -154,6 +154,7 @@ pub struct DesktopUiBackend {
 
     event_loop: EventLoopProxy<RuffleEvent>,
     cursor_visible: bool,
+    dialog_title: &'static str,
     preferences: GlobalPreferences,
     preferred_cursor: MouseCursor,
     font_database: Rc<fontdb::Database>,
@@ -183,6 +184,14 @@ impl DesktopUiBackend {
             window,
             event_loop,
             cursor_visible: true,
+            // A host value can only reach this point after App validated its HWND.
+            dialog_title: if cfg!(target_os = "windows")
+                && std::env::var_os("MOLEHERO_PARENT_HWND").is_some()
+            {
+                "摩尔勇士"
+            } else {
+                "Ruffle"
+            },
             clipboard,
             preferred_cursor: MouseCursor::Arrow,
             font_database,
@@ -224,6 +233,27 @@ impl DesktopUiBackend {
 }
 
 impl UiBackend for DesktopUiBackend {
+    #[cfg(windows)]
+    fn process_memory_bytes(&self) -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        // SAFETY: the current-process pseudo-handle is valid, and the EX structure
+        // starts with the complete PROCESS_MEMORY_COUNTERS layout required by the API.
+        let ok = unsafe {
+            K32GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+                counters.cb,
+            )
+        };
+        (ok != 0).then_some((counters.PrivateUsage as u64, counters.WorkingSetSize as u64))
+    }
+
     fn mouse_visible(&self) -> bool {
         self.cursor_visible
     }
@@ -271,7 +301,7 @@ impl UiBackend for DesktopUiBackend {
             .event_loop
             .send_event(RuffleEvent::OpenDialog(DialogDescriptor::ShowMessage(
                 MessageDialogConfiguration::new(
-                    LocalizableText::NonLocalizedText("Ruffle".into()),
+                    LocalizableText::NonLocalizedText(self.dialog_title.into()),
                     LocalizableText::NonLocalizedText(message.to_string().into()),
                 ),
             )));
@@ -356,6 +386,47 @@ impl UiBackend for DesktopUiBackend {
                 ..Default::default()
             };
             self.font_database.query(&query)
+        })
+        // The game's SWFs ask for families that this machine does not have: "HarmonyOS Sans SC
+        // Regular", "HarmonyOS Sans SC Bold" and "Arial Bold" are all requested by name and
+        // none of them resolve, which left those labels with no glyphs at all - the chat
+        // panel, the pet page and the toolbar tooltips rendered as blank boxes. Flash still
+        // draws such text with a face it can use, so fall back here as well.
+        //
+        // The fallback deliberately prefers a CJK face. Resolving to a generic latin
+        // sans-serif instead gives the Latin text a face but leaves Chinese characters
+        // without glyphs, which is why the earlier wording of this patch broke the chat
+        // font. The requested name is kept as the descriptor, so later lookups hit the
+        // cache instead of repeating this search.
+        .or_else(|| {
+            const CJK_FALLBACKS: &[&str] = &[
+                "Microsoft YaHei",
+                "微软雅黑",
+                "SimSun",
+                "宋体",
+                "SimHei",
+                "黑体",
+                "Noto Sans CJK SC",
+                "Source Han Sans SC",
+                "DengXian",
+                "等线",
+            ];
+            for candidate in CJK_FALLBACKS {
+                let query = fontdb::Query {
+                    families: &[Family::Name(candidate)],
+                    weight,
+                    style,
+                    ..Default::default()
+                };
+                if let Some(id) = self.font_database.query(&query) {
+                    tracing::info!(
+                        "Device font \"{name}\" is not installed; using \"{candidate}\" instead"
+                    );
+                    return Some(id);
+                }
+            }
+            tracing::warn!("Device font \"{name}\" and every CJK fallback are unavailable");
+            None
         });
 
         // It'd be nice if we can get the full list of candidates... Feature request?
@@ -369,6 +440,8 @@ impl UiBackend for DesktopUiBackend {
 
             match load_fontdb_font(
                 name.to_string(),
+                is_bold,
+                is_italic,
                 face,
                 self.device_font_renderer,
                 &self.font_atlases,
@@ -506,14 +579,24 @@ fn load_font_from_file(
     }
 }
 
+/// Keeps the style the content asked for rather than the style of the face fontdb happened
+/// to settle on.
+///
+/// The core library looks a device font up again by the exact (name, bold, italic) it asked
+/// for and only then gives up. Reporting the face's own weight here made that lookup miss for
+/// every family without a bold face - the field log shows
+/// `Unknown device font "宋体" (bold: true)` for SimSun, which ships a single regular face -
+/// and text drawn with that font had no glyphs at all, the toolbar tooltips among it. Flash
+/// synthesises bold and italic from the face it picked, which is what Ruffle does with the
+/// font once it is registered under the style that was requested.
 fn load_fontdb_font(
     name: String,
+    is_bold: bool,
+    is_italic: bool,
     face: &FaceInfo,
     device_font_renderer: DeviceFontRenderer,
     atlases: &FontAtlases,
 ) -> Result<FontDefinition<'static>> {
-    let is_bold = face.weight > fontdb::Weight::NORMAL;
-    let is_italic = face.style != fontdb::Style::Normal;
 
     match &face.source {
         fontdb::Source::File(path) => load_font_from_file(

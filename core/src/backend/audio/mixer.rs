@@ -7,6 +7,7 @@ use crate::tag_utils::SwfSlice;
 use ruffle_common::buffer::Substream;
 use ruffle_common::duration::FloatDuration;
 use slotmap::SlotMap;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, RwLock};
 use swf::AudioCompression;
@@ -58,6 +59,9 @@ impl CircBuf {
 pub struct AudioMixer {
     /// The currently registered sounds.
     sounds: SlotMap<SoundHandle, Sound>,
+
+    /// Sounds waiting for their last playing instance to finish.
+    pending_unload: HashSet<SoundHandle>,
 
     /// The list of actively playing sound instances.
     sound_instances: Arc<Mutex<SlotMap<SoundInstanceHandle, SoundInstance>>>,
@@ -172,7 +176,6 @@ struct Sound {
 struct SoundInstance {
     /// The handle the sound definition inside `sounds`.
     /// `None` if this is a stream sound.
-    #[expect(dead_code)]
     handle: Option<SoundHandle>,
 
     /// The audio stream. Call `next()` to yield sample frames.
@@ -239,10 +242,16 @@ impl SoundInstance {
 }
 
 impl AudioMixer {
+    /// Number of sounds retained by this mixer.
+    pub fn registered_sound_count(&self) -> usize {
+        self.sounds.len()
+    }
+
     /// Creates a new `AudioMixer` with the given number of channels and sample rate.
     pub fn new(num_output_channels: u8, output_sample_rate: u32) -> Self {
         Self {
             sounds: SlotMap::with_key(),
+            pending_unload: HashSet::new(),
             sound_instances: Arc::new(Mutex::new(SlotMap::with_key())),
             volume: Arc::new(RwLock::new(1.0)),
             num_output_channels,
@@ -289,6 +298,9 @@ impl AudioMixer {
             output_buffer,
             &mut output_memory,
         );
+        drop(output_memory);
+        drop(sound_instances);
+        self.collect_pending_unloads();
     }
 
     /// Instantiate a seekable decoder for audio data with the given format.
@@ -575,6 +587,37 @@ impl AudioMixer {
         Ok(handle)
     }
 
+    /// Release a sound immediately, or defer it until all its instances finish.
+    pub fn unload_sound(&mut self, handle: SoundHandle) {
+        if !self.sounds.contains_key(handle) {
+            return;
+        }
+        let instances = self.sound_instances.lock().expect("Cannot be called reentrant");
+        if instances.values().any(|instance| instance.handle == Some(handle)) {
+            self.pending_unload.insert(handle);
+        } else {
+            self.pending_unload.remove(&handle);
+            self.sounds.remove(handle);
+        }
+    }
+
+    /// Reap sounds completed by an audio proxy on another thread.
+    pub fn collect_pending_unloads(&mut self) {
+        if self.pending_unload.is_empty() {
+            return;
+        }
+        let instances = self.sound_instances.lock().expect("Cannot be called reentrant");
+        let sounds = &mut self.sounds;
+        self.pending_unload.retain(|handle| {
+            if instances.values().any(|instance| instance.handle == Some(*handle)) {
+                true
+            } else {
+                sounds.remove(*handle);
+                false
+            }
+        });
+    }
+
     /// Starts a sound.
     ///
     /// The sound must have been registered using `AudioMixer::register_sound`.
@@ -583,7 +626,7 @@ impl AudioMixer {
         sound_handle: SoundHandle,
         settings: &swf::SoundInfo,
     ) -> Result<SoundInstanceHandle, DecodeError> {
-        let sound = &self.sounds[sound_handle];
+        let sound = self.sounds.get(sound_handle).ok_or(DecodeError::InvalidSoundHandle)?;
         let data = Cursor::new(ArcAsRef(Arc::clone(&sound.data)));
         // Create a stream that decodes and resamples the sound.
         let stream = if sound.skip_sample_frames == 0
@@ -634,6 +677,8 @@ impl AudioMixer {
             .lock()
             .expect("Cannot be called reentrant");
         sound_instances.remove(sound);
+        drop(sound_instances);
+        self.collect_pending_unloads();
     }
 
     pub fn stop_all_sounds(&mut self) {
@@ -642,6 +687,8 @@ impl AudioMixer {
             .lock()
             .expect("Cannot be called reentrant");
         sound_instances.clear();
+        drop(sound_instances);
+        self.collect_pending_unloads();
     }
 
     /// Returns the position of a playing sound in milliseconds.
@@ -1066,12 +1113,83 @@ impl dasp::signal::Signal for EnvelopeSignal {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sound_info() -> swf::SoundInfo {
+        swf::SoundInfo {
+            event: swf::SoundEvent::Event,
+            in_sample: None,
+            out_sample: None,
+            num_loops: 1,
+            envelope: None,
+        }
+    }
+
+    fn register_pcm(mixer: &mut AudioMixer) -> SoundHandle {
+        let data = [0_u8, 64].repeat(4096);
+        mixer.register_sound(&swf::Sound {
+            id: 1,
+            format: swf::SoundFormat {
+                compression: AudioCompression::Uncompressed,
+                sample_rate: 44100,
+                is_stereo: false,
+                is_16_bit: true,
+            },
+            num_samples: 4096,
+            data: &data,
+        }).unwrap()
+    }
+
+    #[test]
+    fn unload_waits_for_every_playing_instance() {
+        let mut mixer = AudioMixer::new(2, 44100);
+        let handle = register_pcm(&mut mixer);
+        let first = mixer.start_sound(handle, &sound_info()).unwrap();
+        mixer.unload_sound(handle);
+        assert_eq!(mixer.registered_sound_count(), 1);
+        let second = mixer.start_sound(handle, &sound_info()).unwrap();
+        let mut output = [0.0_f32; 128];
+        mixer.proxy().mix(&mut output);
+        assert!(output.iter().any(|sample| *sample != 0.0));
+        mixer.stop_sound(first);
+        assert_eq!(mixer.registered_sound_count(), 1);
+        mixer.stop_sound(second);
+        assert_eq!(mixer.registered_sound_count(), 0);
+        assert!(matches!(mixer.start_sound(handle, &sound_info()), Err(DecodeError::InvalidSoundHandle)));
+    }
+
+    #[test]
+    fn unload_reaps_a_naturally_finished_proxy_sound() {
+        let mut mixer = AudioMixer::new(2, 44100);
+        let handle = register_pcm(&mut mixer);
+        mixer.start_sound(handle, &sound_info()).unwrap();
+        mixer.unload_sound(handle);
+        let mut output = vec![0.0_f32; 9000];
+        mixer.proxy().mix(&mut output);
+        assert!(output.iter().any(|sample| *sample != 0.0));
+        mixer.collect_pending_unloads();
+        assert_eq!(mixer.registered_sound_count(), 0);
+    }
+}
+
 #[macro_export]
 macro_rules! impl_audio_mixer_backend {
     ($mixer:ident) => {
         #[inline]
+        fn registered_sound_count(&self) -> Option<usize> {
+            Some(self.$mixer.registered_sound_count())
+        }
+
+        #[inline]
         fn register_sound(&mut self, swf_sound: &swf::Sound) -> Result<SoundHandle, RegisterError> {
             self.$mixer.register_sound(swf_sound)
+        }
+
+        #[inline]
+        fn unload_sound(&mut self, sound: SoundHandle) {
+            self.$mixer.unload_sound(sound)
         }
 
         #[inline]

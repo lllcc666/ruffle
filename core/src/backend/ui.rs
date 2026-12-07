@@ -104,6 +104,11 @@ pub type DialogResultFuture = OwnedFuture<FileDialogResult, DialogLoaderError>;
 pub type MultiDialogResultFuture = OwnedFuture<MultiFileDialogResult, DialogLoaderError>;
 
 pub trait UiBackend: Any {
+    /// Private committed bytes and resident working-set bytes for this process.
+    fn process_memory_bytes(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     fn mouse_visible(&self) -> bool;
 
     fn set_mouse_visible(&mut self, visible: bool);

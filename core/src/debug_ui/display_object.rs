@@ -1665,11 +1665,11 @@ impl DisplayObjectWindow {
                 if let Some(name) =
                     context
                         .library
-                        .library_for_movie(object.movie())
+                        .library_for_movie(object.movie(), context.gc_context)
                         .and_then(|l| {
                             l.export_characters()
                                 .iter()
-                                .find_map(|(k, v)| if *v == id { Some(k) } else { None })
+                                .find_map(|(k, v)| if *v == id { Some(k.to_owned()) } else { None })
                         })
                 {
                     ui.label(format!("{id} {name}"));

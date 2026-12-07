@@ -16,6 +16,8 @@ const GRADIENT_SIZE: usize = 256;
 
 #[derive(Debug)]
 pub struct Mesh {
+    /// Local-space bounds of all tessellated fill and stroke vertices.
+    pub bounds: Option<[f32; 4]>,
     pub draws: Vec<Draw>,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
@@ -141,6 +143,7 @@ pub enum PendingDrawType {
     },
     Bitmap {
         binds: BitmapBinds,
+        texture: wgpu::Texture,
     },
 }
 
@@ -189,6 +192,7 @@ impl PendingDrawType {
 
         Some(PendingDrawType::Bitmap {
             binds: binds.clone(),
+            texture: texture.texture.clone(),
         })
     }
 
@@ -235,7 +239,7 @@ impl PendingDrawType {
                     });
                 DrawType::Gradient { bind_group }
             }
-            PendingDrawType::Bitmap { binds } => DrawType::Bitmap { binds },
+            PendingDrawType::Bitmap { binds, texture } => DrawType::Bitmap { binds, texture },
         }
     }
 }
@@ -243,8 +247,13 @@ impl PendingDrawType {
 #[derive(Debug)]
 pub enum DrawType {
     Color,
-    Gradient { bind_group: wgpu::BindGroup },
-    Bitmap { binds: BitmapBinds },
+    Gradient {
+        bind_group: wgpu::BindGroup,
+    },
+    Bitmap {
+        binds: BitmapBinds,
+        texture: wgpu::Texture,
+    },
 }
 
 #[derive(Debug)]

@@ -1,7 +1,7 @@
 //! `flash.net.URLLoader` native function definitions
 
 use crate::avm2::activation::Activation;
-use crate::avm2::error::make_error_2146;
+use crate::avm2::error::{make_error_2029, make_error_2146};
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::flash::display::loader::request_from_url_request;
 use crate::avm2::parameters::ParametersExt;
@@ -26,6 +26,19 @@ pub fn load<'gc>(
     }
 
     spawn_fetch(activation, this, request)
+}
+
+/// Native function definition for URLLoader.close.
+pub fn close<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
+    _args: FunctionArgs<'_, 'gc>,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let target = this.as_object().unwrap();
+    if !activation.context.load_manager.cancel_url_loader(target) {
+        return Err(make_error_2029(activation));
+    }
+    Ok(Value::Undefined)
 }
 
 fn spawn_fetch<'gc>(

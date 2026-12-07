@@ -83,7 +83,7 @@ pub fn has_event_listener<'gc>(
     let event_type = args.get_string(activation, 0);
 
     let does_have = dispatch_list
-        .as_dispatch_mut(activation.gc())
+        .as_dispatch()
         .expect("Internal properties should have what I put in them")
         .has_event_listener(event_type)
         .into();
@@ -103,7 +103,7 @@ pub fn will_trigger<'gc>(
     let event_type = args.get_string(activation, 0);
 
     if dispatch_list
-        .as_dispatch_mut(activation.gc())
+        .as_dispatch()
         .expect("Internal properties should have what I put in them")
         .has_event_listener(event_type)
     {

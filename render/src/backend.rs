@@ -25,7 +25,21 @@ pub struct BitmapCacheEntry {
     pub filters: Vec<Filter>,
 }
 
+/// Logical pool charges; these exclude live non-pooled resources and driver overhead.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderMemoryStats {
+    pub texture_cached_bytes: u64,
+    pub texture_reserved_bytes: u64,
+    pub readback_cached_bytes: u64,
+    pub readback_reserved_bytes: u64,
+}
+
 pub trait RenderBackend: Any {
+    /// Pool charges if supported by this backend.
+    fn memory_stats(&self) -> Option<RenderMemoryStats> {
+        None
+    }
+
     fn viewport_dimensions(&self) -> ViewportDimensions;
     // Do not call this method directly - use `player.set_viewport_dimensions`,
     // which will ensure that the stage is properly updated as well.

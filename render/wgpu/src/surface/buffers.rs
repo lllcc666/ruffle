@@ -8,11 +8,45 @@ use wgpu::util::StagingBelt;
 // [NA] The higher this value is, the more memory we'll reserve - ideally we can dynamically allocate this
 // but for now this feels reasonable
 const MAX_TRANSFORMS_PER_CHUNK: u64 = 512;
+const MIN_VERTEX_BUFFER_SIZE: u64 = 1024;
+const VERTEX_LOW_USAGE_FRAMES: u16 = 180;
+
+#[derive(Default)]
+struct VertexUsage {
+    frame_peak: u64,
+    low_period_peak: u64,
+    low_frames: u16,
+}
+
+impl VertexUsage {
+    fn note(&mut self, size: u64) {
+        self.frame_peak = self.frame_peak.max(size);
+    }
+
+    fn finish_frame(&mut self, capacity: u64) -> Option<u64> {
+        let peak = std::mem::take(&mut self.frame_peak);
+        if capacity > MIN_VERTEX_BUFFER_SIZE && peak <= capacity / 4 {
+            self.low_frames += 1;
+            self.low_period_peak = self.low_period_peak.max(peak);
+            if self.low_frames == VERTEX_LOW_USAGE_FRAMES {
+                let size = self.low_period_peak.saturating_mul(2).max(MIN_VERTEX_BUFFER_SIZE);
+                self.low_frames = 0;
+                self.low_period_peak = 0;
+                return (size < capacity).then_some(size);
+            }
+        } else {
+            self.low_frames = 0;
+            self.low_period_peak = 0;
+        }
+        None
+    }
+}
 
 pub struct ChunkBuffers {
     pub transforms: wgpu::Buffer,
     pub vertex_buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
+    vertex_usage: VertexUsage,
 }
 
 pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
@@ -33,7 +67,7 @@ impl ChunkBuffers {
         });
         let vertex_buffer = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
             label: create_debug_label!("Chunk vertex buffer").as_deref(),
-            size: 1024,
+            size: MIN_VERTEX_BUFFER_SIZE,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -51,10 +85,12 @@ impl ChunkBuffers {
             transforms,
             bind_group,
             vertex_buffer,
+            vertex_usage: VertexUsage::default(),
         }
     }
 
     pub fn ensure_vertex_buffer_fit(&mut self, device: &wgpu::Device, required_size: u64) {
+        self.vertex_usage.note(required_size);
         if self.vertex_buffer.size() < required_size {
             self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: create_debug_label!("Chunk vertex buffer").as_deref(),
@@ -63,6 +99,43 @@ impl ChunkBuffers {
                 mapped_at_creation: false,
             });
         }
+    }
+
+    pub(crate) fn finish_frame(&mut self, device: &wgpu::Device) {
+        if let Some(size) = self.vertex_usage.finish_frame(self.vertex_buffer.size()) {
+            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: create_debug_label!("Chunk vertex buffer").as_deref(),
+                size,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod vertex_usage_tests {
+    use super::*;
+
+    #[test]
+    fn shrinking_uses_the_peak_of_the_full_low_usage_period() {
+        let mut usage = VertexUsage::default();
+        for i in 0..179 {
+            usage.note(if i == 50 { 1500 } else { 100 });
+            assert_eq!(usage.finish_frame(16384), None);
+        }
+        usage.note(100);
+        assert_eq!(usage.finish_frame(16384), Some(3000));
+    }
+
+    #[test]
+    fn busy_frame_resets_the_low_usage_period() {
+        let mut usage = VertexUsage::default();
+        for _ in 0..179 { assert_eq!(usage.finish_frame(8192), None); }
+        usage.note(4096);
+        assert_eq!(usage.finish_frame(8192), None);
+        for _ in 0..179 { assert_eq!(usage.finish_frame(8192), None); }
+        assert_eq!(usage.finish_frame(8192), Some(MIN_VERTEX_BUFFER_SIZE));
     }
 }
 

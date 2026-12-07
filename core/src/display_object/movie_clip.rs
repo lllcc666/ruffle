@@ -18,17 +18,15 @@ use crate::backend::ui::MouseCursor;
 use crate::binary_data::BinaryData;
 use crate::character::{BitmapCharacter, Character, CompressedBitmap};
 use crate::config::NetworkingAccessMode;
+use super::DisplayObjectFlags;
 use crate::context::{ActionType, RenderContext, UpdateContext};
-use crate::display_object::container::{
-    ChildContainer, TDisplayObjectContainer, dispatch_removed_event,
-};
+use crate::display_object::container::{ChildContainer, dispatch_removed_event};
 use crate::display_object::interactive::{
     InteractiveObject, InteractiveObjectBase, TInteractiveObject,
 };
 use crate::display_object::{
-    Avm1Button, Avm1TextFieldBinding, Avm2Button, BoundsMode, Depth, DisplayObject,
-    DisplayObjectBase, DisplayObjectPtr, EditText, Graphic, HitTestOptions, MorphShape,
-    TDisplayObject, Text, Video,
+    Avm1Button, Avm1TextFieldBinding, Avm2Button, BoundsMode, DisplayObjectBase, DisplayObjectPtr,
+    EditText, Graphic, MorphShape, Text, Video,
 };
 use crate::drawing::Drawing;
 use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult};
@@ -38,6 +36,7 @@ use crate::library::MovieLibrary;
 use crate::limits::ExecutionLimit;
 use crate::loader::LoadManager;
 use crate::loader::{self, ContentType};
+use crate::prelude::*;
 use crate::streams::NetStream;
 use crate::string::{AvmString, SwfStrExt as _, WStr, WString};
 use crate::tag_utils::{self, ControlFlow, Error, SwfMovie, SwfMovieData, SwfSlice, SwfStream};
@@ -51,14 +50,13 @@ use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::cmp::max;
 use std::collections::HashMap;
+use std::rc::Rc;
 use swf::extensions::ReadSwfExt;
-use swf::{
-    CharacterId, ClipEventFlag, DefineBitsLossless, FrameLabelData, Point, Rectangle, TagCode,
-    Twips, UTF_8,
-};
+use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
 
 use super::BitmapClass;
 use super::interactive::Avm2MousePick;
@@ -378,6 +376,7 @@ impl<'gc> MovieClip<'gc> {
         is_root: bool,
         loader_info: Option<LoaderInfoObject<'gc>>,
     ) {
+        self.mark_subtree_all_dirty(context);
         let write = Gc::write(context.gc(), self.0);
 
         let movie = movie.unwrap_or_else(|| {
@@ -457,19 +456,8 @@ impl<'gc> MovieClip<'gc> {
         if !self.movie().is_action_script_3() {
             // Run my load/enterFrame clip event.
             let is_load_frame = !self.0.contains_flag(MovieClipFlags::INITIALIZED);
-            // The initial root movie's load event comes after its first frame's actions,
-            // so that `_root.onLoad` can be defined there. Movies loaded into a level or
-            // a clip later on never get their frame-1 `onLoad` called, and a clip whose
-            // content was replaced by `loadMovie` still fires its load event first.
-            // A loaded movie's loader is only removed in `LoadManager::movie_clip_on_load`,
-            // after all clips ran their frame, so it is still present here on its first frame.
-            let is_initial_root_load_frame = is_load_frame
-                && matches!(self.parent(), Some(DisplayObject::Stage(_)))
-                && !context.load_manager.is_loading_into(self.into());
             if is_load_frame {
-                if !is_initial_root_load_frame {
-                    self.event_dispatch(context, ClipEvent::Load);
-                }
+                self.event_dispatch(context, ClipEvent::Load);
                 self.0.set_initialized(true);
             } else {
                 self.event_dispatch(context, ClipEvent::EnterFrame);
@@ -479,10 +467,6 @@ impl<'gc> MovieClip<'gc> {
             // In AVM2, SWF tags are processed at enterFrame time.
             if self.playing() {
                 self.run_frame_internal(context, true, true, false);
-            }
-
-            if is_initial_root_load_frame {
-                self.event_dispatch(context, ClipEvent::Load);
             }
         }
     }
@@ -523,7 +507,7 @@ impl<'gc> MovieClip<'gc> {
         if let Some(symbol) = progress.cur_preload_symbol.take() {
             match context
                 .library
-                .library_for_movie_mut(self.movie())
+                .library_for_movie_mut(self.movie(), context.gc_context)
                 .character_by_id(symbol)
             {
                 Some(Character::MovieClip(mc)) => {
@@ -701,7 +685,7 @@ impl<'gc> MovieClip<'gc> {
         let data = reader.read_slice_to_end();
         if !data.is_empty() {
             let movie = self.movie();
-            let domain = context.library.library_for_movie_mut(movie).avm2_domain();
+            let domain = context.library.library_for_movie_mut(movie, context.gc_context).avm2_domain();
 
             // DoAbc tag seems to be equivalent to a DoAbc2 with no flags (eager)
             match Avm2::do_abc(
@@ -743,7 +727,7 @@ impl<'gc> MovieClip<'gc> {
         let do_abc = reader.read_do_abc_2()?;
         if !do_abc.data.is_empty() {
             let movie = self.movie();
-            let domain = context.library.library_for_movie_mut(movie).avm2_domain();
+            let domain = context.library.library_for_movie_mut(movie, context.gc_context).avm2_domain();
             let name = AvmString::new(context.gc(), do_abc.name.decode(reader.encoding()));
 
             match Avm2::do_abc(
@@ -801,7 +785,7 @@ impl<'gc> MovieClip<'gc> {
         }
 
         let mc = context.gc();
-        let library = context.library.library_for_movie_mut(self.movie());
+        let mut library = context.library.library_for_movie_mut(self.movie(), context.gc_context);
 
         for asset in exported_assets {
             let name = asset.name.decode(reader.encoding());
@@ -811,6 +795,7 @@ impl<'gc> MovieClip<'gc> {
 
             library.register_import(name, id);
         }
+        drop(library);
 
         let request = Request::get(asset_url);
 
@@ -942,13 +927,11 @@ impl<'gc> MovieClip<'gc> {
                 // On all other versions, as well as in SWFv9 for gotos not to
                 // the current frame, the goto is properly queued.
 
+                self.mark_subtree_all_dirty(context);
                 self.0.queued_goto.set(Some(goto_info));
 
-                // In SWFv9, the goto doesn't run a nested frame, so if we have
-                // a frame script on that frame, add ourselves to the frame
-                // script cleanup queue so that that frame script is correctly
-                // run. On later versions, the nested frame runs it, and it
-                // clears the queue before that anyway.
+                // SWF 9 skips the nested frame, so its target script needs the
+                // cleanup queue. Later versions run it in the nested frame.
                 if self.swf_version() <= 9 && self.has_frame_script(goto_info.frame) {
                     context.frame_script_cleanup_queue.push_back(self);
                 }
@@ -1133,18 +1116,41 @@ impl<'gc> MovieClip<'gc> {
         from: FrameNumber,
         to: FrameNumber,
     ) -> Vec<(WString, FrameNumber)> {
-        let mut values: Vec<(WString, FrameNumber)> = self
-            .0
-            .shared_cell()
+        self.shared_labels_in_range(from, to).to_vec()
+    }
+
+    /// Share sorted native metadata, not ActionScript arrays or FrameLabel objects.
+    pub(crate) fn shared_labels_in_range(
+        self,
+        from: FrameNumber,
+        to: FrameNumber,
+    ) -> Rc<[(WString, FrameNumber)]> {
+        let shared = self.0.shared_cell();
+        {
+            let last = shared.last_frame_label_range.borrow();
+            if let Some(last) = last.as_ref()
+                && last.from == from
+                && last.to == to
+            {
+                return Rc::clone(&last.labels);
+            }
+        }
+
+        let mut values: Vec<_> = shared
             .frame_labels
             .iter()
             .filter(|(frame, _label)| *frame >= from && *frame < to)
             .map(|(frame, label)| (label.clone(), *frame))
             .collect();
-
         values.sort_unstable_by_key(|(_, frame)| *frame);
 
-        values
+        let labels = Rc::from(values);
+        *shared.last_frame_label_range.borrow_mut() = Some(CachedFrameLabelRange {
+            from,
+            to,
+            labels: Rc::clone(&labels),
+        });
+        labels
     }
 
     /// Returns the frame count defined in the header.
@@ -1536,14 +1542,16 @@ impl<'gc> MovieClip<'gc> {
         depth: Depth,
         place_object: &swf::PlaceObject,
     ) -> Option<DisplayObject<'gc>> {
+        self.mark_subtree_all_dirty(context);
         if self.has_child_at_depth(depth) {
             context.avm_warning(&format!("Failed to place object at depth {depth}."));
             return None;
         }
 
         let movie = self.movie();
-        let library = context.library.library_for_movie_mut(movie);
-        match library.instantiate_by_id(id, context.gc_context) {
+        let child = context.library.library_for_movie_mut(movie, context.gc_context)
+            .instantiate_by_id(id, context.gc_context);
+        match child {
             Some(child) => {
                 // Remove previous child from children list,
                 // and add new child onto front of the list.
@@ -1670,6 +1678,7 @@ impl<'gc> MovieClip<'gc> {
     }
 
     fn run_goto(mut self, context: &mut UpdateContext<'gc>, frame: FrameNumber, is_implicit: bool) {
+        self.mark_subtree_all_dirty(context);
         if cfg!(feature = "timeline_debug") {
             tracing::debug!(
                 "[{}]: {} from frame {} to frame {}",
@@ -1700,6 +1709,7 @@ impl<'gc> MovieClip<'gc> {
         // This map will maintain a map of depth -> placement commands.
         // TODO: Move this to UpdateContext to avoid allocations.
         let mut goto_commands: Vec<GotoPlaceObject<'_>> = vec![];
+        let mut goto_depth_index = GotoDepthIndex::default();
 
         self.0.stop_audio_stream(context);
 
@@ -1768,6 +1778,7 @@ impl<'gc> MovieClip<'gc> {
                             reader,
                             version,
                             &mut goto_commands,
+                            &mut goto_depth_index,
                             is_rewind,
                             index,
                         )
@@ -1777,6 +1788,7 @@ impl<'gc> MovieClip<'gc> {
                         version,
                         context,
                         &mut goto_commands,
+                        &mut goto_depth_index,
                         is_rewind,
                         from_frame,
                         &mut removed_frame_scripts,
@@ -1886,6 +1898,7 @@ impl<'gc> MovieClip<'gc> {
         // First, sort the goto commands in the order of execution.
         // (Maybe it'd be better to keeps this list sorted as we create it?
         // Currently `swap_remove` calls futz with the order; but we could use `remove`).
+        drop(goto_depth_index);
         goto_commands.sort_by_key(|params| params.index);
 
         // Then, run frames for children that were created before this frame.
@@ -1929,6 +1942,23 @@ impl<'gc> MovieClip<'gc> {
             //
             // Our queued place tags will now run at this time, too.
             run_inner_goto_frame(context, &removed_frame_scripts, self);
+            if self.current_frame() != frame_before_rewind
+                && self.swf_version() <= 9
+                && self.movie().is_action_script_3()
+            {
+                // SWF 9 skips the nested frame. Construct new direct children
+                // before returning, including when their constructors reenter.
+                for child in self.iter_render_list() {
+                    let base = child.base();
+                    if child.object2().is_none()
+                        && !base.contains_flag(DisplayObjectFlags::SWF9_GOTO_CONSTRUCTING)
+                    {
+                        base.set_flag(DisplayObjectFlags::SWF9_GOTO_CONSTRUCTING, true);
+                        child.construct_frame(context);
+                        base.set_flag(DisplayObjectFlags::SWF9_GOTO_CONSTRUCTING, false);
+                    }
+                }
+            }
         }
 
         self.assert_expected_tag_end(hit_target_frame);
@@ -2173,6 +2203,9 @@ impl<'gc> MovieClip<'gc> {
         context: &mut UpdateContext<'gc>,
     ) {
         let current_frame = self.current_frame();
+        if frame_id == current_frame {
+            self.mark_subtree_scripts_dirty(context);
+        }
 
         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
         let mut frame_scripts = RefMut::map(write.borrow_mut(), |r| &mut r.frame_scripts);
@@ -2207,6 +2240,7 @@ impl<'gc> MovieClip<'gc> {
         version: u8,
         context: &mut UpdateContext<'gc>,
         goto_commands: &mut Vec<GotoPlaceObject<'a>>,
+        goto_depth_index: &mut GotoDepthIndex,
         is_rewind: bool,
         from_frame: FrameNumber,
         removed_frame_scripts: &mut Vec<DisplayObject<'gc>>,
@@ -2217,9 +2251,7 @@ impl<'gc> MovieClip<'gc> {
             reader.read_remove_object_2()
         }?;
         let depth: Depth = remove_object.depth.into();
-        if let Some(i) = goto_commands.iter().position(|o| o.depth() == depth) {
-            goto_commands.swap_remove(i);
-        }
+        goto_depth_index.remove(goto_commands, depth, |command| command.depth());
         if !is_rewind {
             // For fast-forwards, if this tag were to remove an object
             // that existed before the goto, then we can remove that child right away.
@@ -2497,17 +2529,18 @@ impl<'gc> MovieClip<'gc> {
                     let movie = self.movie();
                     let domain = context
                         .library
-                        .library_for_movie(movie)
+                        .library_for_movie(movie, context.gc_context)
                         .unwrap()
                         .avm2_domain();
 
                     let mut activation = Avm2Activation::from_domain(context, domain);
 
-                    if let Err(e) = callable.call(
+                    let result = callable.call(
                         &mut activation,
                         avm2_object.into(),
                         Avm2FunctionArgs::empty(),
-                    ) {
+                    );
+                    if let Err(e) = result {
                         Avm2::uncaught_error(
                             &mut activation,
                             Some(self.into()),
@@ -2525,21 +2558,18 @@ impl<'gc> MovieClip<'gc> {
         let goto_info = self.0.queued_goto.take();
         if let Some(goto_info) = goto_info {
             self.goto_frame_now(context, goto_info);
-
-            // In SWFv10+, the `goto_frame_now` above will trigger an inner goto
-            // frame, which will call `construct_frame`. However, this is not
-            // the case in SWFv9, where inner goto frames are no-ops, so we need
-            // to manually run `construct_frame` to ensure that children are
-            // constructed. This prevents situations such as a frame script
-            // queued to run on this frame seeing not-yet-constructed children.
+            // SWF 9 has no nested frame to construct existing children.
             if self.swf_version() <= 9 {
                 self.construct_frame(context);
             }
         }
     }
 
-    fn check_has_pending_script(self) {
+    fn check_has_pending_script(self, context: &mut UpdateContext<'gc>) {
         let has_pending_script = self.has_frame_script(self.0.current_frame.get());
+        if has_pending_script && !self.has_pending_script() {
+            self.mark_subtree_scripts_dirty(context);
+        }
         self.set_has_pending_script(has_pending_script);
     }
 }
@@ -2558,6 +2588,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+        self.mark_subtree_all_dirty(context);
         let skip_frame = self.base().should_skip_next_enter_frame();
         //Child removals from looping gotos appear to resolve in reverse order.
         for child in self.iter_render_list().rev() {
@@ -2611,6 +2642,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
 
     /// Construct objects placed on this frame.
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
+        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { return; }
+        let generation = context.frame_work.construct_dirty_gen;
         // AVM1 code expects to execute in line with timeline instructions, so
         // it's exempted from frame construction.
         if self.movie().is_action_script_3()
@@ -2670,16 +2703,20 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         if *context.frame_phase == FramePhase::Construct {
             // Check for frame-scripts before starting the frame-script phase,
             // to differentiate the pre-existing scripts from those introduced during frame-script phase.
-            self.check_has_pending_script();
+            self.check_has_pending_script(context);
         }
+        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
     }
 
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) { return; }
+        let generation = context.frame_work.scripts_dirty_gen;
         self.run_local_frame_scripts(context);
 
         for child in self.iter_render_list() {
             child.run_frame_scripts(context);
         }
+        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, generation != context.frame_work.scripts_dirty_gen);
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
@@ -2772,6 +2809,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             // Ensure that the same clip doesn't get post-instantiated twice.
             return;
         }
+        self.mark_subtree_all_dirty(context);
         self.0.set_flag(MovieClipFlags::POST_INSTANTIATED, true);
 
         self.set_default_instance_name(context);
@@ -2792,6 +2830,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn set_object2(self, context: &mut UpdateContext<'gc>, to: Avm2StageObject<'gc>) {
+        self.mark_subtree_all_dirty(context);
         let write = Gc::write(context.gc(), self.0);
         unlock!(write, MovieClipData, object2).set(Some(to));
         if self.parent().is_none() {
@@ -3441,6 +3480,7 @@ impl<'gc> MovieClipData<'gc> {
         reader: &mut SwfStream<'a>,
         version: u8,
         goto_commands: &mut Vec<GotoPlaceObject<'a>>,
+        goto_depth_index: &mut GotoDepthIndex,
         is_rewind: bool,
         index: usize,
     ) -> Result<(), Error> {
@@ -3459,10 +3499,11 @@ impl<'gc> MovieClipData<'gc> {
             tag_start,
             version,
         );
-        if let Some(i) = goto_commands.iter().position(|o| o.depth() == depth) {
+        if let Some(i) = goto_depth_index.find(goto_commands, depth, |command| command.depth()) {
             goto_commands[i].merge(&mut goto_place);
         } else {
             goto_commands.push(goto_place);
+            goto_depth_index.record_push(goto_commands, |command| command.depth());
         }
 
         Ok(())
@@ -3522,7 +3563,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
                 width: define_bits_lossless.width,
                 height: define_bits_lossless.height,
                 version: define_bits_lossless.version,
-                data: self.swf_data.to_subslice(define_bits_lossless.data),
+                data: Cow::Owned(define_bits_lossless.data.into_owned()),
             })),
         );
         self.library_mut(context)
@@ -3638,11 +3679,26 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
         let mc = context.gc();
-        let library = self.library_mut(context);
+        let mut library = self.library_mut(context);
         let (id, jpeg_data) = reader.read_define_bits()?;
+        let jpeg_tables = library.jpeg_tables();
+        let tables = jpeg_tables
+            .as_ref()
+            .map(|tables| ruffle_render::utils::remove_invalid_jpeg_data(tables.as_ref()));
+        let complete_data =
+            ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, tables.as_deref());
+        let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(&complete_data)?;
         let jpeg_data = self.swf_data.to_subslice(jpeg_data);
-        let compressed = CompressedBitmap::from_jpeg(jpeg_data, None, library.jpeg_tables())?;
-        let bitmap = Character::Bitmap(Gc::new(mc, BitmapCharacter::new(compressed)));
+        let bitmap = Character::Bitmap(Gc::new(
+            mc,
+            BitmapCharacter::new(CompressedBitmap::Jpeg {
+                data: jpeg_data,
+                alpha: None,
+                jpeg_tables,
+                width,
+                height,
+            }),
+        ));
         library.register_character(id, bitmap);
         Ok(())
     }
@@ -3654,10 +3710,17 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         reader: &mut SwfStream<'a>,
     ) -> Result<(), Error> {
         let (id, jpeg_data) = reader.read_define_bits_jpeg_2()?;
-        let jpeg_data = self.swf_data.to_subslice(jpeg_data);
-        let compressed = CompressedBitmap::from_jpeg(jpeg_data, None, None)?;
-        let mc = context.gc();
-        let bitmap = Character::Bitmap(Gc::new(mc, BitmapCharacter::new(compressed)));
+        let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(jpeg_data)?;
+        let bitmap = Character::Bitmap(Gc::new(
+            context.gc(),
+            BitmapCharacter::new(CompressedBitmap::Jpeg {
+                data: self.swf_data.to_subslice(jpeg_data),
+                alpha: None,
+                jpeg_tables: None,
+                width,
+                height,
+            }),
+        ));
         self.library_mut(context).register_character(id, bitmap);
         Ok(())
     }
@@ -3670,11 +3733,18 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         version: u8,
     ) -> Result<(), Error> {
         let jpeg = reader.read_define_bits_jpeg_3(version)?;
-        let jpeg_data = self.swf_data.to_subslice(jpeg.data);
-        let alpha_data = self.swf_data.to_subslice(jpeg.alpha_data);
-        let compressed = CompressedBitmap::from_jpeg(jpeg_data, Some(alpha_data), None)?;
-        let mc = context.gc();
-        let bitmap = Character::Bitmap(Gc::new(mc, BitmapCharacter::new(compressed)));
+        let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(jpeg.data)?;
+
+        let bitmap = Character::Bitmap(Gc::new(
+            context.gc(),
+            BitmapCharacter::new(CompressedBitmap::Jpeg {
+                data: self.swf_data.to_subslice(jpeg.data),
+                alpha: Some(self.swf_data.to_subslice(jpeg.alpha_data)),
+                jpeg_tables: None,
+                width,
+                height,
+            }),
+        ));
         self.library_mut(context)
             .register_character(jpeg.id, bitmap);
         Ok(())
@@ -3921,8 +3991,9 @@ impl<'gc, 'a> MovieClipShared<'gc> {
     ) -> Result<(), Error> {
         let sound = reader.read_define_sound()?;
         if let Ok(handle) = context.audio.register_sound(&sound) {
-            self.library_mut(context)
-                .register_character(sound.id, Character::Sound(handle));
+            if !self.library_mut(context).register_character(sound.id, Character::Sound(handle)) {
+                context.audio.unload_sound(handle);
+            }
         } else {
             tracing::error!(
                 "MovieClip::define_sound: Unable to register sound ID {}",
@@ -4018,9 +4089,10 @@ impl<'gc, 'a> MovieClipShared<'gc> {
 
     #[inline]
     fn import_exports_of_importer(&self, context: &mut UpdateContext<'gc>) {
-        let Some(importer_library) = self
-            .importer_movie
-            .and_then(|mc| context.library.library_for_movie(mc.movie()))
+        let Some(importer_movie) = self.importer_movie.map(|clip| clip.movie()) else {
+            return;
+        };
+        let Some(importer_library) = context.library.library_for_movie(importer_movie, context.gc_context)
         else {
             return;
         };
@@ -4033,11 +4105,12 @@ impl<'gc, 'a> MovieClipShared<'gc> {
                 (name, (*id, character))
             })
             .collect::<HashMap<AvmString<'gc>, (CharacterId, Character<'gc>)>>();
+        drop(importer_library);
 
-        let self_library = self.library_mut(context);
+        let mut self_library = self.library_mut(context);
         for (name, (id, character)) in exported_from_importer {
             if self_library.character_by_id(id).is_none() {
-                self_library.register_character(id, character);
+                self_library.register_imported_character(id, character, importer_movie);
                 self_library.register_export(id, name);
             }
         }
@@ -4060,7 +4133,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         movie: SwfMovie<'gc>,
     ) {
         let mc = context.gc();
-        let library = context.library.library_for_movie_mut(movie);
+        let mut library = context.library.library_for_movie_mut(movie, context.gc_context);
         library.register_export(id, name);
 
         // TODO: do other types of Character need to know their exported name?
@@ -4100,10 +4173,11 @@ impl<'gc, 'a> MovieClipShared<'gc> {
                 tracing::debug!("register_export asset: {} (ID: {})", name, export.id);
 
                 if let Some(parent) = importer_movie {
-                    let parent_library = context.library.library_for_movie_mut(parent);
+                    let mut parent_library = context.library.library_for_movie_mut(parent, context.gc_context);
 
                     if let Some(id) = parent_library.character_id_by_import_name(&name) {
-                        parent_library.register_character(id, character);
+                        parent_library.register_imported_character(id, character, self.movie());
+                        drop(parent_library);
 
                         Self::register_export(context, id, name, parent);
                         tracing::debug!(
@@ -4144,6 +4218,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         }
 
         shared.frame_labels.push((cur_frame, label.clone()));
+        *shared.last_frame_label_range.get_mut() = None;
         if let std::collections::hash_map::Entry::Vacant(v) = shared.frame_labels_map.entry(label) {
             v.insert(cur_frame);
         } else {
@@ -4181,6 +4256,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
             }
         }
 
+        *shared.last_frame_label_range.get_mut() = None;
         for FrameLabelData { frame_num, label } in sfl_data.frame_labels {
             let label = label.decode(reader.encoding()).into_owned();
             shared
@@ -4356,22 +4432,23 @@ impl<'gc, 'a> MovieClip<'gc> {
 
             let movie = self.movie();
 
-            let library = activation.context.library.library_for_movie_mut(movie);
-            let domain = library.avm2_domain();
+            let domain = activation.context.library
+                .library_for_movie_mut(movie, activation.context.gc_context).avm2_domain();
 
             for (class_name, id) in eager_tags.symbolclass_names {
                 let name = AvmString::new(activation.gc(), class_name);
                 match Avm2::lookup_class_for_character(&mut activation, self, domain, name, id) {
                     Ok(class_object) => {
-                        activation
-                            .context
-                            .library
-                            .avm2_class_registry_mut()
-                            .set_class_symbol(class_object.inner_class_definition(), movie, id);
+                        class_object.inner_class_definition().set_class_symbol(
+                            activation.gc(),
+                            movie,
+                            id,
+                        );
 
-                        let library = activation.context.library.library_for_movie_mut(movie);
+                        let character = activation.context.library
+                            .library_for_movie_mut(movie, activation.context.gc_context).character_by_id(id);
 
-                        match library.character_by_id(id) {
+                        match character {
                             Some(Character::EditText(edit_text)) => {
                                 edit_text.set_avm2_class(activation.gc(), class_object)
                             }
@@ -4417,8 +4494,8 @@ impl<'gc, 'a> MovieClip<'gc> {
 
                                 let instantiated = self.instantiate(activation.gc());
 
-                                let library =
-                                    activation.context.library.library_for_movie_mut(movie);
+                                let mut library =
+                                    activation.context.library.library_for_movie_mut(movie, activation.context.gc_context);
 
                                 library.register_character(id, Character::MovieClip(instantiated));
                             }
@@ -4718,9 +4795,16 @@ struct MovieClipShared<'gc> {
     importer_movie: Option<MovieClip<'gc>>,
 }
 
+struct CachedFrameLabelRange {
+    from: FrameNumber,
+    to: FrameNumber,
+    labels: Rc<[(WString, FrameNumber)]>,
+}
+
 #[derive(Default)]
 struct MovieClipSharedMut {
     frame_labels: Vec<(FrameNumber, WString)>,
+    last_frame_label_range: RefCell<Option<CachedFrameLabelRange>>,
     frame_labels_map: HashMap<WString, FrameNumber>,
     scene_labels: Vec<Scene>,
     scene_labels_map: HashMap<WString, Scene>,
@@ -4794,12 +4878,12 @@ impl<'gc> MovieClipShared<'gc> {
         self.movie
     }
 
-    fn library<'a>(&self, context: &'a UpdateContext<'gc>) -> Option<&'a MovieLibrary<'gc>> {
-        context.library.library_for_movie(self.movie())
+    fn library(&self, context: &UpdateContext<'gc>) -> Option<Ref<'gc, MovieLibrary<'gc>>> {
+        context.library.library_for_movie(self.movie(), context.gc_context)
     }
 
-    fn library_mut<'a>(&self, context: &'a mut UpdateContext<'gc>) -> &'a mut MovieLibrary<'gc> {
-        context.library.library_for_movie_mut(self.movie())
+    fn library_mut(&self, context: &mut UpdateContext<'gc>) -> RefMut<'gc, MovieLibrary<'gc>> {
+        context.library.library_for_movie_mut(self.movie(), context.gc_context)
     }
 
     fn take_eager_tags(&self, frame: FrameNumber) -> Option<EagerTags> {
@@ -4810,6 +4894,107 @@ impl<'gc> MovieClipShared<'gc> {
             write.eager_tags = HashMap::new();
         }
         tags
+    }
+}
+
+/// Depth lookup for a goto's pending placement commands. Small gotos stay
+/// allocation-free; after the threshold the table remains valid across removals.
+#[derive(Default)]
+struct GotoDepthIndex {
+    indices: Option<HashMap<Depth, usize>>,
+}
+
+impl GotoDepthIndex {
+    const THRESHOLD: usize = 16;
+
+    fn find<T>(&self, commands: &[T], depth: Depth, get_depth: impl Fn(&T) -> Depth) -> Option<usize> {
+        match &self.indices {
+            Some(indices) => indices.get(&depth).copied(),
+            None => commands.iter().position(|command| get_depth(command) == depth),
+        }
+    }
+
+    fn record_push<T>(&mut self, commands: &[T], get_depth: impl Fn(&T) -> Depth) {
+        if let Some(indices) = &mut self.indices {
+            let index = commands.len() - 1;
+            indices.insert(get_depth(&commands[index]), index);
+        } else if commands.len() >= Self::THRESHOLD {
+            self.indices = Some(commands.iter().enumerate()
+                .map(|(index, command)| (get_depth(command), index))
+                .collect());
+        }
+    }
+
+    fn remove<T>(
+        &mut self,
+        commands: &mut Vec<T>,
+        depth: Depth,
+        get_depth: impl Fn(&T) -> Depth,
+    ) {
+        if let Some(index) = self.find(commands, depth, &get_depth) {
+            commands.swap_remove(index);
+            if let Some(indices) = &mut self.indices {
+                indices.remove(&depth);
+                if let Some(moved) = commands.get(index) {
+                    indices.insert(get_depth(moved), index);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod goto_depth_index_tests {
+    use super::{Depth, GotoDepthIndex};
+
+    #[derive(Debug)]
+    struct Command { depth: Depth, index: usize, value: usize }
+
+    fn place(commands: &mut Vec<Command>, table: &mut GotoDepthIndex, depth: Depth, index: usize) {
+        if let Some(position) = table.find(commands, depth, |command| command.depth) {
+            commands[position].value += 1;
+        } else {
+            commands.push(Command { depth, index, value: 1 });
+            table.record_push(commands, |command| command.depth);
+        }
+    }
+
+    #[test]
+    fn small_gotos_use_linear_lookup_until_threshold() {
+        let mut table = GotoDepthIndex::default();
+        let mut commands = Vec::new();
+        for depth in 0..15 { place(&mut commands, &mut table, depth, depth as usize); }
+        assert!(table.indices.is_none());
+        place(&mut commands, &mut table, 3, 100);
+        assert_eq!(commands[3].value, 2);
+        assert!(table.indices.is_none());
+        place(&mut commands, &mut table, 15, 15);
+        assert!(table.indices.is_some());
+        for depth in 0..16 {
+            assert_eq!(table.find(&commands, depth, |command| command.depth), Some(depth as usize));
+        }
+    }
+
+    #[test]
+    fn indexed_removals_and_merges_keep_moved_indices_valid() {
+        let mut table = GotoDepthIndex::default();
+        let mut commands = Vec::new();
+        for depth in 0..20 { place(&mut commands, &mut table, depth, depth as usize); }
+        table.remove(&mut commands, 4, |command| command.depth);
+        assert_eq!(table.find(&commands, 4, |command| command.depth), None);
+        assert_eq!(table.find(&commands, 19, |command| command.depth), Some(4));
+        place(&mut commands, &mut table, 19, 200);
+        assert_eq!(commands[4].value, 2);
+        let last_depth = commands.last().unwrap().depth;
+        table.remove(&mut commands, last_depth, |command| command.depth);
+        assert_eq!(table.find(&commands, last_depth, |command| command.depth), None);
+        table.remove(&mut commands, 19, |command| command.depth);
+        place(&mut commands, &mut table, 4, 40);
+        assert!(table.find(&commands, 4, |command| command.depth).is_some());
+        let mut expected: Vec<_> = commands.iter().map(|command| command.index).collect();
+        expected.sort_unstable();
+        commands.sort_by_key(|command| command.index);
+        assert_eq!(commands.iter().map(|command| command.index).collect::<Vec<_>>(), expected);
     }
 }
 
@@ -5080,9 +5265,9 @@ pub struct ClipEventHandler {
 
 impl ClipEventHandler {
     /// Build an event handler from a SWF movie and a parsed ClipAction.
-    pub fn new(
-        swf_action: swf::ClipAction,
-        movie: SwfMovie,
+    pub fn new<'gc>(
+        swf_action: swf::ClipAction<'_>,
+        movie: SwfMovie<'gc>,
         all_event_flags: ClipEventFlag,
     ) -> Self {
         let declared_events = swf_action.events;

@@ -19,7 +19,6 @@ use anyhow::{Result, bail};
 use ruffle_render::quality::StageQuality;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, OnceLock};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 use vfs::VfsPath;
@@ -88,60 +87,20 @@ pub struct AudioAssertion {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedObjectConfig {
-    pub load: Option<String>,
-    pub expected: Option<String>,
+    pub expected: String,
     #[serde(default)]
-    pub nondeterministic: bool,
-    #[serde(default)]
-    pub known_failure: Option<bool>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TestSharedOptions {
-    #[serde(default)]
-    pub compilers: Vec<SwfCompilerOptions>,
-
-    // Used to only run compilers once per test group.
-    #[serde(skip, default)]
-    pub(crate) compile_ok: OnceLock<bool>,
-}
-
-impl TestSharedOptions {
-    const FIELD_NAMES: &[&str] = &["compilers"];
-
-    fn default_arc() -> Arc<Self> {
-        static DEFAULT: LazyLock<Arc<TestSharedOptions>> = LazyLock::new(|| {
-            Arc::new(TestSharedOptions {
-                compilers: Vec::new(),
-                compile_ok: OnceLock::from(true),
-            })
-        });
-        Arc::clone(&*DEFAULT)
-    }
-
-    fn validate(&self) -> Result<()> {
-        for options in &self.compilers {
-            options.validate()?;
-        }
-
-        Ok(())
-    }
+    pub known_failure: bool,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TestOptions {
-    // Only set when the `test.toml` file has multiple subtests,
+    // Only set when the `test.toml` file has multiple configs,
     // which we handle manually.
     #[serde(skip)]
     pub subtest_name: Option<String>,
 
-    // Options shared by every subtest in a test group.
-    // This will also be handled manually.
-    #[serde(skip, default = "TestSharedOptions::default_arc")]
-    pub shared: Arc<TestSharedOptions>,
-
+    pub num_frames: Option<u32>,
     pub num_ticks: Option<u32>,
     pub tick_rate: Option<f64>,
     pub output_path: String,
@@ -159,6 +118,7 @@ pub struct TestOptions {
     pub fonts: HashMap<String, FontOptions>,
     pub font_sorts: HashMap<String, FontSortOptions>,
     pub default_fonts: DefaultFontsOptions,
+    pub compilers: Vec<SwfCompilerOptions>,
     pub shared_objects: HashMap<String, SharedObjectConfig>,
 }
 
@@ -166,7 +126,7 @@ impl Default for TestOptions {
     fn default() -> Self {
         Self {
             subtest_name: None,
-            shared: TestSharedOptions::default_arc(),
+            num_frames: None,
             num_ticks: None,
             tick_rate: None,
             output_path: "output.txt".to_string(),
@@ -184,6 +144,7 @@ impl Default for TestOptions {
             fonts: Default::default(),
             font_sorts: Default::default(),
             default_fonts: Default::default(),
+            compilers: Default::default(),
             shared_objects: Default::default(),
         }
     }
@@ -191,55 +152,36 @@ impl Default for TestOptions {
 
 impl TestOptions {
     pub fn read_with_subtests(path: &VfsPath) -> Result<Vec<Self>> {
-        let contents = path.read_to_string()?;
-        let tests = Self::deserialize_toml(&contents).map_err(|mut e| {
-            // This improves TOML error messages.
-            e.set_input(Some(&contents));
-            e
-        })?;
-
-        if let Some(first) = tests.first() {
-            first.shared.validate()?;
-        }
-        for test in &tests {
-            test.validate()?;
-        }
-
-        Ok(tests)
-    }
-
-    fn deserialize_toml(contents: &str) -> Result<Vec<Self>, toml::de::Error> {
         use serde::de::{Error, IntoDeserializer};
 
-        let mut raw = DeTable::parse(contents)?;
+        let contents = path.read_to_string()?;
 
+        // This improves TOML error messages.
+        let err_with_input = |mut e: toml::de::Error| {
+            e.set_input(Some(&contents));
+            e
+        };
+
+        let mut raw = DeTable::parse(&contents)?;
         // `TestOptions` doesn't actually have this field, so remove it.
         let raw_subtests = raw.get_mut().remove("subtests");
-
-        // Manually pull out shared options.
-        let shared = Arc::new({
-            let shared: DeTable = TestSharedOptions::FIELD_NAMES
-                .iter()
-                .filter_map(|name| raw.get_mut().remove_entry(*name))
-                .collect();
-            let shared = Spanned::new(raw.span(), shared);
-            TestSharedOptions::deserialize(shared.into_deserializer())?
-        });
 
         let subtests = match raw_subtests.map(|spanned| spanned.into_inner()) {
             // This is a single test, parse and return it.
             None => {
-                let mut parsed = Self::deserialize(raw.into_deserializer())?;
-                parsed.shared = shared;
+                let parsed = Self::deserialize(raw.into_deserializer()).map_err(err_with_input)?;
+                parsed.validate()?;
                 return Ok(vec![parsed]);
             }
-            Some(DeValue::Table(table)) if table.len() >= 2 => table,
-            Some(_) => {
-                return Err(Error::custom(
-                    "'subtests' field should be a table with at least two entries",
-                ));
-            }
+            Some(DeValue::Table(table)) => table,
+            Some(_) => bail!(err_with_input(Error::custom(
+                "'configs' field should be a table"
+            ))),
         };
+
+        if subtests.len() < 2 {
+            bail!("If present, the [subtests] table must have at least two entries.");
+        }
 
         // Merge default values into each subtest, and deserialize the result.
         let raw = Spanned::new(0..contents.len(), DeValue::Table(raw.into_inner()));
@@ -249,14 +191,22 @@ impl TestOptions {
                 let mut name = name.into_inner().into_owned();
 
                 // Note: when this returns, `name` will be restored to its original value.
-                merge_into_subtest(&raw, &mut raw_config, &mut name)?;
+                merge_into_subtest(&raw, &mut raw_config, &mut name).map_err(err_with_input)?;
 
-                let mut parsed = Self::deserialize(raw_config.into_deserializer())?;
+                let mut parsed =
+                    Self::deserialize(raw_config.into_deserializer()).map_err(err_with_input)?;
+
                 parsed.subtest_name = Some(name);
-                parsed.shared = shared.clone();
+                parsed.validate()?;
                 Ok(parsed)
             })
             .collect()
+    }
+
+    pub fn read(path: &VfsPath) -> Result<Self> {
+        let result: Self = toml::from_str(&path.read_to_string()?)?;
+        result.validate()?;
+        Ok(result)
     }
 
     fn validate(&self) -> Result<()> {
@@ -278,25 +228,8 @@ impl TestOptions {
             approx.validate()?;
         }
 
-        for (name, shared_object) in &self.shared_objects {
-            if shared_object.load.is_none() && shared_object.expected.is_none() {
-                bail!("SharedObject '{name}' must specify either 'load' or 'expected'.");
-            }
-            if shared_object.nondeterministic && shared_object.expected.is_none() {
-                bail!(
-                    "SharedObject '{name}' cannot use 'nondeterministic = true' without an 'expected' output."
-                );
-            }
-            if shared_object.nondeterministic && shared_object.known_failure.is_some() {
-                bail!(
-                    "SharedObject '{name}' cannot specify 'known_failure' when 'nondeterministic = true'."
-                );
-            }
-            if shared_object.known_failure == Some(true) && shared_object.expected.is_none() {
-                bail!(
-                    "SharedObject '{name}' cannot set 'known_failure = true' without an 'expected' output."
-                );
-            }
+        for options in &self.compilers {
+            options.validate()?;
         }
 
         Ok(())
@@ -305,10 +238,7 @@ impl TestOptions {
     pub fn has_known_failure(&self) -> bool {
         !matches!(self.known_failure, KnownFailure::None)
             || self.image_comparisons.values().any(|cmp| cmp.known_failure)
-            || self
-                .shared_objects
-                .values()
-                .any(|so| so.known_failure == Some(true))
+            || self.shared_objects.values().any(|so| so.known_failure)
     }
 
     pub fn output_path(&self, test_directory: &VfsPath) -> Result<VfsPath> {
@@ -372,107 +302,5 @@ impl<'de> Deserialize<'de> for Quality {
         let quality = std::str::FromStr::from_str(&s)
             .map_err(|_| serde::de::Error::custom(format!("Unknown quality: {s}")))?;
         Ok(Quality(quality))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TestOptions;
-
-    #[test]
-    fn shared_objects_can_load_and_expect_outputs_independently() {
-        let options = TestOptions::deserialize_toml(
-            r#"
-num_ticks = 1
-
-[shared_objects."localhost//RuffleTest"]
-load = "initial"
-expected = "expected"
-
-[shared_objects."localhost//LoadOnly"]
-load = "load_only"
-
-[shared_objects."localhost//ExpectedOnly"]
-expected = "expected_only"
-"#,
-        )
-        .unwrap();
-
-        assert_eq!(options.len(), 1);
-        assert!(options[0].validate().is_ok());
-
-        let both = options[0]
-            .shared_objects
-            .get("localhost//RuffleTest")
-            .unwrap();
-        assert_eq!(both.load.as_deref(), Some("initial"));
-        assert_eq!(both.expected.as_deref(), Some("expected"));
-
-        let load_only = options[0]
-            .shared_objects
-            .get("localhost//LoadOnly")
-            .unwrap();
-        assert_eq!(load_only.load.as_deref(), Some("load_only"));
-        assert_eq!(load_only.expected.as_deref(), None);
-
-        let expected_only = options[0]
-            .shared_objects
-            .get("localhost//ExpectedOnly")
-            .unwrap();
-        assert_eq!(expected_only.load.as_deref(), None);
-        assert_eq!(expected_only.expected.as_deref(), Some("expected_only"));
-    }
-
-    #[test]
-    fn nondeterministic_shared_objects_use_only_ruffle_output() {
-        let options = TestOptions::deserialize_toml(
-            r#"
-num_ticks = 1
-
-[shared_objects."localhost//NonDeterministic"]
-expected = "expected"
-nondeterministic = true
-"#,
-        )
-        .unwrap();
-
-        assert!(options[0].validate().is_ok());
-        let config = options[0]
-            .shared_objects
-            .get("localhost//NonDeterministic")
-            .unwrap();
-        assert!(config.nondeterministic);
-        assert_eq!(config.known_failure, None);
-
-        for known_failure in ["true", "false"] {
-            let contents = format!(
-                r#"
-num_ticks = 1
-
-[shared_objects."localhost//NonDeterministic"]
-expected = "expected"
-nondeterministic = true
-known_failure = {known_failure}
-"#
-            );
-            let options = TestOptions::deserialize_toml(&contents).unwrap();
-            assert!(options[0].validate().is_err());
-        }
-
-        let options = TestOptions::deserialize_toml(
-            r#"
-num_ticks = 1
-
-[shared_objects."localhost//NonDeterministic"]
-load = "initial"
-nondeterministic = true
-"#,
-        )
-        .unwrap();
-        let error = options[0].validate().unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "SharedObject 'localhost//NonDeterministic' cannot use 'nondeterministic = true' without an 'expected' output."
-        );
     }
 }

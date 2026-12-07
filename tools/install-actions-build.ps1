@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Set-S
 if (-not $IsWindows -or $PWD.Provider.Name -ne 'FileSystem') { throw 'Use PowerShell 7 on Windows from a file-system location.' }
 if (-not $RunId -and (-not $Commit -or -not $ArtifactPath)) { throw 'Specify either -RunId <id> (parallel download) or -Commit <40-hex> -ArtifactPath <path>.' }
 Add-Type -AssemblyName System.IO.Compression.FileSystem, System.Net.Http
-$exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'; $manifestName = 'native-build-provenance.txt'; $maxExeBytes = 256MB; $maxManifestBytes = 64KB
+$exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'; $manifestName = 'provenance.json'; $maxExeBytes = 256MB; $maxManifestBytes = 64KB
 function Assert-NoReparse([string]$p) { if ((Test-Path -LiteralPath $p) -and ([IO.File]::GetAttributes($p) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device)) -ne 0) { throw "Reparse points/devices disallowed: $p" } }
 function Get-Sha256([string]$p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 
@@ -46,7 +46,9 @@ try {
                 $resTasks.Add($dl.SendAsync($req, [Net.Http.HttpCompletionOption]::ResponseContentRead))
             }
             $resps = [Threading.Tasks.Task]::WhenAll($resTasks).GetAwaiter().GetResult()
-            $downloadedZip = Join-Path $project "build/.art-$RunId-$([Guid]::NewGuid().ToString('N')).zip"
+            $downloadPath = Join-Path $project 'build/.molehero-actions-download.zip'
+            if (Test-Path -LiteralPath $downloadPath) { throw "Download staging file already exists: $downloadPath" }
+            $downloadedZip = $downloadPath
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $downloadedZip))
             $out = [IO.File]::Create($downloadedZip)
             try {
@@ -62,28 +64,17 @@ try {
     }
     $commit = $Commit.ToLowerInvariant()
     function Read-ExpectedDigest([byte[]]$Bytes, [long]$ExeLength) {
-        $f = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-        foreach ($line in ([Text.UTF8Encoding]::new($false, $true).GetString($Bytes).TrimStart([char]0xFEFF) -split '\r?\n')) {
-            if (-not $line) { continue }
-            if ($line -cnotmatch '\A([a-z][a-z0-9-]*)=([^\p{Cc}]*)\z' -or -not $f.TryAdd($Matches[1], $Matches[2])) { throw 'Invalid or duplicate provenance line.' }
+        try { $f = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json -AsHashtable }
+        catch { throw 'Invalid direct-source provenance JSON.' }
+        if ($f['source_mode'] -cne 'direct-ci' -or $f['recipe_commit'] -cne $commit -or
+            $f['recipe_repository'] -cne $Repo -or $f['target'] -cne 'x86_64-pc-windows-msvc') {
+            throw 'Direct-source provenance does not match the requested repository, commit, or target.'
         }
-        $req = @{ recipe='lllcc666/ruffle@refs/heads/molehero'; 'recipe-commit'=$commit; upstream='https://github.com/ruffle-rs/ruffle.git'; 'upstream-tag'='v0.8.0'; 'upstream-commit'='cd4cb8f45f144d5a9209f496ee09b60ad136b5b3'; target='x86_64-pc-windows-msvc'; executable=$exeName; 'executable-machine'='AMD64 PE (0x8664)' }
-        foreach ($k in $req.Keys) { if (-not $f.ContainsKey($k) -or $f[$k] -cne $req[$k]) { throw "Provenance must declare $k=$($req[$k])." } }
-        if (-not $f.ContainsKey('run') -or $f['run'] -cnotmatch '\A[1-9][0-9]*/[1-9][0-9]*\z') { throw 'Invalid provenance run field.' }
-        if ($f.ContainsKey('executable-bytes') -and ($f['executable-bytes'] -cnotmatch '\A[1-9][0-9]{0,8}\z' -or [long]$f['executable-bytes'] -ne $ExeLength)) { throw 'Provenance executable-bytes mismatch.' }
-        if (-not $f.ContainsKey('executable-sha256') -or $f['executable-sha256'] -cnotmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid executable-sha256.' }
-        $recipeText = [IO.File]::ReadAllText((Join-Path $project 'tools/build-ruffle-native.ps1'))
-        $m = [regex]::Match($recipeText, '(?s)\$requiredPatches\s*=\s*@\((.*?)\)')
-        if (-not $m.Success) { throw 'Cannot parse patch recipe.' }
-        $patches = @([regex]::Matches($m.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
-        if ($patches.Count -ne 6 -or ($patches | Select-Object -Unique).Count -ne 6) { throw 'Expected six unique recipe patches.' }
-        for ($i = 0; $i -lt $patches.Count; $i++) {
-            $key = "patch-$($i + 1)"; $path = Join-Path $project $patches[$i]
-            $expected = "$($patches[$i]) sha256=$(Get-Sha256 $path)"
-            if (-not $f.ContainsKey($key) -or $f[$key] -cne $expected) { throw "Provenance patch mismatch: $key ($($patches[$i]))." }
-        }
-        Write-Host 'PATCHES_VERIFIED=6/6'
-        return $f['executable-sha256'].ToLowerInvariant()
+        if ([string]$f['run_id'] -notmatch '^[1-9][0-9]*$' -or [string]$f['run_attempt'] -notmatch '^[1-9][0-9]*$') { throw 'Invalid provenance run.' }
+        if ($RunId -and [string]$f['run_id'] -cne $RunId) { throw 'Provenance run does not match requested run.' }
+        if ([string]$f['runtime_sha256'] -notmatch '^[0-9a-f]{64}$') { throw 'Invalid runtime SHA-256.' }
+        Write-Host 'DIRECT_SOURCE_PROVENANCE_VERIFIED=1'
+        return [string]$f['runtime_sha256']
     }
     function Assert-Executable([string]$p, [long]$len, [string]$exp) {
         $fs = [IO.File]::OpenRead($p)
@@ -100,7 +91,9 @@ try {
     $source = [IO.Path]::GetFullPath($ArtifactPath, $PWD.ProviderPath); Assert-NoReparse $source; if (-not (Test-Path -LiteralPath $source)) { throw "Artifact not found: $source" }
     $kindRoot = [IO.Path]::Combine($project, 'runtime', 'native'); $dest = [IO.Path]::Combine($kindRoot, $commit)
     [void][IO.Directory]::CreateDirectory($kindRoot); Assert-NoReparse $kindRoot; Assert-NoReparse $dest
-    $stage = [IO.Path]::Combine($kindRoot, '.install-' + [Guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory($stage); $zip = $null
+    $stagePath = [IO.Path]::Combine($kindRoot, '.install')
+    if (Test-Path -LiteralPath $stagePath) { throw "Runtime staging directory already exists: $stagePath" }
+    [void][IO.Directory]::CreateDirectory($stagePath); $stage = $stagePath; $zip = $null
     try {
         $stagedExe = [IO.Path]::Combine($stage, $exeName); $stagedMan = [IO.Path]::Combine($stage, $manifestName)
         if (Test-Path -LiteralPath $source -PathType Container) {

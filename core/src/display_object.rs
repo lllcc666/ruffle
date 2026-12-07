@@ -8,6 +8,7 @@ use crate::avm2::{
 };
 use crate::context::{RenderContext, UpdateContext};
 use crate::drawing::Drawing;
+use crate::prelude::*;
 use crate::string::{AvmString, WString};
 use crate::tag_utils::SwfMovie;
 use crate::types::{Degrees, Percent};
@@ -17,7 +18,6 @@ use gc_arena::barrier::{Write, unlock};
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_macros::{enum_trait_object, istr};
-use ruffle_render::matrix::Matrix;
 use ruffle_render::perspective_projection::PerspectiveProjection;
 use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 use ruffle_render::transform::{Transform, TransformStack};
@@ -25,7 +25,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
-use swf::{CharacterId, Color, ColorTransform, Fixed8, Point, Rectangle, Twips};
+use swf::{ColorTransform, Fixed8};
 
 mod avm1_button;
 mod avm2_button;
@@ -359,7 +359,7 @@ impl Default for DisplayObjectBase<'_> {
             sound_transform: Default::default(),
             blend_mode: Default::default(),
             opaque_background: Default::default(),
-            flags: Cell::new(DisplayObjectFlags::VISIBLE),
+            flags: Cell::new(DisplayObjectFlags::VISIBLE | DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT | DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS),
             scroll_rect: Cell::new(None),
             next_scroll_rect: Default::default(),
             scaling_grid: Default::default(),
@@ -381,7 +381,7 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// Reset all properties that would be adjusted by a movie load.
     fn reset_for_movie_load(&self) {
         let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
-        self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
+        self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE | DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT | DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS);
     }
 
     fn depth(&self) -> Depth {
@@ -1104,7 +1104,6 @@ pub fn render_base<'gc>(
                 is_offscreen: true,
                 use_bitmap_cache: true,
                 stage: context.stage,
-                player_runtime: context.player_runtime,
             };
             this.render_self(&mut offscreen_context);
             offscreen_context.cache_draws.push(BitmapCacheEntry {
@@ -1304,6 +1303,24 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
     }
 }
 
+fn mark_subtree_dirty_flags<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    flags: DisplayObjectFlags,
+) {
+    if flags.contains(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) {
+        context.frame_work.mark_construct_dirty();
+    }
+    if flags.contains(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) {
+        context.frame_work.mark_scripts_dirty();
+    }
+    let mut current = Some(this);
+    while let Some(object) = current {
+        object.base().set_flag(flags, true);
+        current = object.parent();
+    }
+}
+
 #[enum_trait_object(
     #[derive(Clone, Collect, Debug, Copy)]
     #[collect(no_drop)]
@@ -1326,6 +1343,21 @@ pub trait TDisplayObject<'gc>:
     'gc + Clone + Copy + Collect<'gc> + Debug + Into<DisplayObject<'gc>>
 {
     fn base(self) -> Gc<'gc, DisplayObjectBase<'gc>>;
+
+    #[no_dynamic]
+    fn mark_subtree_construct_dirty(self, context: &mut UpdateContext<'gc>) {
+        mark_subtree_dirty_flags(self.into(), context, DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT);
+    }
+
+    #[no_dynamic]
+    fn mark_subtree_scripts_dirty(self, context: &mut UpdateContext<'gc>) {
+        mark_subtree_dirty_flags(self.into(), context, DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS);
+    }
+
+    #[no_dynamic]
+    fn mark_subtree_all_dirty(self, context: &mut UpdateContext<'gc>) {
+        mark_subtree_dirty_flags(self.into(), context, DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT | DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS);
+    }
 
     #[no_dynamic]
     fn as_ptr(self) -> *const DisplayObjectPtr {
@@ -1954,9 +1986,16 @@ pub trait TDisplayObject<'gc>:
     /// Set the parent of this display object.
     #[no_dynamic]
     fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
-        let had_parent = self.parent().is_some();
+        let old_parent = self.parent();
+        if let Some(old_parent) = old_parent
+            && !parent.is_some_and(|new_parent| DisplayObject::ptr_eq(old_parent, new_parent))
+        {
+            old_parent.mark_subtree_all_dirty(context);
+        }
+        let had_parent = old_parent.is_some();
         let write = Gc::write(context.gc(), self.base());
         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
+        self.mark_subtree_all_dirty(context);
         let parent_removed = had_parent && parent.is_none();
 
         if parent_removed {
@@ -2468,7 +2507,7 @@ pub trait TDisplayObject<'gc>:
             {
                 let domain = context
                     .library
-                    .library_for_movie(self.movie())
+                    .library_for_movie(self.movie(), context.gc_context)
                     .unwrap()
                     .avm2_domain();
 
@@ -2490,11 +2529,14 @@ pub trait TDisplayObject<'gc>:
 
     /// Run any frame scripts (if they exist and this object needs to run them).
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) { return; }
+        let generation = context.frame_work.scripts_dirty_gen;
         if let Some(container) = self.as_container() {
             for child in container.iter_render_list() {
                 child.run_frame_scripts(context);
             }
         }
+        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, generation != context.frame_work.scripts_dirty_gen);
     }
 
     /// Called before the child is about to be rendered.
@@ -3060,6 +3102,10 @@ bitflags! {
         /// events before removing it. Removing it again with these methods in
         /// the meantime throws an error.
         const BEING_REMOVED_BY_AVM2   = 1 << 17;
+        const SUBTREE_NEEDS_CONSTRUCT = 1 << 18;
+        const SUBTREE_NEEDS_SCRIPTS   = 1 << 19;
+        /// A SWF 9 goto is constructing this child synchronously.
+        const SWF9_GOTO_CONSTRUCTING  = 1 << 20;
     }
 }
 
@@ -3267,12 +3313,6 @@ impl Default for SoundTransform {
         }
     }
 }
-
-/// A depth for a Flash display object in AVM1.
-/// This is different than defined in `swf`; during execution, clips
-/// created from SWF tags have their depth biased to negative numbers,
-/// and clips can be dynamically switched by AS to depths in the range of 32-bits.
-pub type Depth = i32;
 
 /// A version of `DisplayObject` that holds weak pointers.
 /// Currently, this is only used by orphan handling, so we only

@@ -29,19 +29,15 @@ pub fn init<'gc>(
     if let Some(sound_object) = this.as_object().and_then(|o| o.as_sound_object()) {
         let class_def = this.instance_class(activation);
 
-        if let Some((movie, symbol)) = activation
-            .context
-            .library
-            .avm2_class_registry()
-            .class_symbol(class_def)
+        if let Some((movie, symbol)) = class_def.class_symbol()
         {
             if let Some(Character::Sound(sound)) = activation
                 .context
                 .library
-                .library_for_movie_mut(movie)
+                .library_for_movie_mut(movie, activation.context.gc_context)
                 .character_by_id(symbol)
             {
-                sound_object.set_sound(activation.context, sound);
+                sound_object.set_sound(activation.context, sound, Some(movie));
             } else {
                 tracing::warn!(
                     "Attempted to construct subclass of Sound, {}, which is associated with non-Sound character {}",
@@ -302,7 +298,7 @@ pub fn load_compressed_data_from_byte_array<'gc>(
     Avm2::dispatch_event(activation.context, progress_evt, this_object);
 
     this.read_and_call_id3_event(activation, bytes);
-    this.set_sound(activation.context, handle);
+    this.set_sound(activation.context, handle, None);
 
     Ok(Value::Undefined)
 }

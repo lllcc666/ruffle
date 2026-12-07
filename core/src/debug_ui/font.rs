@@ -17,10 +17,10 @@ pub struct FontWindow {
 }
 
 impl FontWindow {
-    pub fn show(
+    pub fn show<'gc>(
         &mut self,
         egui_ctx: &egui::Context,
-        font: Font,
+        font: Font<'gc>,
         messages: &mut Vec<Message>,
     ) -> bool {
         let mut keep_open = true;

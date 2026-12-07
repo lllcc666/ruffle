@@ -6,6 +6,7 @@ use crate::avm1::{ExecutionReason, NativeObject};
 use crate::avm1::{Object, ObjectHandle, Value};
 use crate::avm2::bytearray::ByteArrayStorage;
 use crate::avm2::globals::flash::utils::byte_array::strip_bom;
+use crate::avm2::globals::slots::flash_net_url_loader as url_loader_slots;
 use crate::avm2::object::{
     ByteArrayObject, EventObject as Avm2EventObject, FileReferenceObject,
     FileReferenceObjectHandle, LoaderInfoObject, LoaderStream, ScriptObject as Avm2ScriptObject,
@@ -37,18 +38,19 @@ use crate::streams::{NetStream, NetStreamHandle};
 use crate::string::{AvmString, StringContext};
 use crate::tag_utils::{SwfMovie, SwfMovieData};
 use crate::vminterface::Instantiator;
-use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use chardetng::EncodingDetector;
 use encoding_rs::{UTF_8, WINDOWS_1252};
 use gc_arena::Collect;
 use indexmap::IndexMap;
-use memchr::memmem;
 use ruffle_common::tag_utils::LoadBytesInfo;
 use ruffle_macros::istr;
 use ruffle_render::utils::{JpegTagFormat, determine_jpeg_tag_format};
 use slotmap::{SlotMap, new_key_type};
 use std::fmt;
+use std::future::{Future, poll_fn};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::Poll;
 use std::time::Duration;
 use swf::read::{extract_swz, read_compression_type};
 use thiserror::Error;
@@ -217,15 +219,36 @@ impl From<crate::avm1::Error<'_>> for Error {
     }
 }
 
+#[derive(Collect)]
+#[collect(require_static)]
+struct UrlLoaderCancellation {
+    // Dropping the only sender closes the channel and wakes the cancelled load.
+    _sender: async_channel::Sender<()>,
+}
+
 /// Holds all in-progress loads for the player.
 #[derive(Collect)]
 #[collect(no_drop)]
-pub struct LoadManager<'gc>(SlotMap<LoaderHandle, MovieLoader<'gc>>);
+pub struct LoadManager<'gc>(
+    SlotMap<LoaderHandle, MovieLoader<'gc>>,
+    IndexMap<Avm2Object<'gc>, UrlLoaderCancellation>,
+);
 
 impl<'gc> LoadManager<'gc> {
     /// Construct a new `LoadManager`.
     pub fn new() -> Self {
-        Self(SlotMap::with_key())
+        Self(SlotMap::with_key(), IndexMap::new())
+    }
+
+    fn start_url_loader(&mut self, target: Avm2Object<'gc>) -> async_channel::Receiver<()> {
+        let (sender, cancelled) = async_channel::bounded(1);
+        // Replacing an active load must not allow stale events to mutate this object.
+        self.1.insert(target, UrlLoaderCancellation { _sender: sender });
+        cancelled
+    }
+
+    pub(crate) fn cancel_url_loader(&mut self, target: Avm2Object<'gc>) -> bool {
+        self.1.swap_remove(&target).is_some()
     }
 
     /// Add a new loader to the `LoadManager`.
@@ -258,14 +281,6 @@ impl<'gc> LoadManager<'gc> {
     /// Retrieve a loader by handle for mutation.
     pub fn get_loader_mut(&mut self, handle: LoaderHandle) -> Option<&mut MovieLoader<'gc>> {
         self.0.get_mut(handle)
-    }
-
-    /// Whether a movie loader targeting `clip` is still around, i.e. `clip` is
-    /// being loaded into, or its loaded content hasn't finished its first frame yet.
-    pub fn is_loading_into(&self, clip: DisplayObject<'gc>) -> bool {
-        self.0
-            .values()
-            .any(|loader| DisplayObject::ptr_eq(loader.target_clip, clip))
     }
 
     /// Checks if the target clip on the given handle's loader
@@ -379,7 +394,7 @@ impl<'gc> LoadManager<'gc> {
                             tracing::debug!("Preloading swf to run exports {:?}", url);
 
                             // Create library for exports before preloading
-                            uc.library.library_for_movie_mut(clip.movie());
+                            uc.library.library_for_movie_mut(clip.movie(), uc.gc_context);
                             let res = clip.preload(uc, &mut execution_limit);
                             tracing::debug!(
                                 "Preloaded swf to run exports result {:?} {}",
@@ -564,7 +579,7 @@ pub enum MovieLoaderVMData<'gc> {
     },
 }
 
-impl MovieLoaderVMData<'_> {
+impl<'gc> MovieLoaderVMData<'gc> {
     fn load_bytes_info(&self) -> Option<LoadBytesInfo> {
         match self {
             MovieLoaderVMData::Avm2 {
@@ -1017,9 +1032,9 @@ pub fn load_form_into_object<'gc>(
                 let encoding = if let Some(encoding) = response_encoding {
                     encoding
                 } else {
-                    let mut encoding_detector = EncodingDetector::new(Iso2022JpDetection::Allow);
+                    let mut encoding_detector = EncodingDetector::new();
                     encoding_detector.feed(&body, true);
-                    encoding_detector.guess(None, Utf8Detection::Allow)
+                    encoding_detector.guess(None, true)
                 };
 
                 // Convert the text into UTF-8
@@ -1221,157 +1236,258 @@ pub fn load_stylesheet<'gc>(
 ///
 /// Returns the loader's async process, which you will need to spawn.
 pub fn load_data_into_url_loader<'gc>(
-    uc: &UpdateContext<'gc>,
+    uc: &mut UpdateContext<'gc>,
     target: Avm2ScriptObject<'gc>,
     request: Request,
 ) -> OwnedFuture<(), Error> {
+    let object = Avm2Object::from(target);
+    let buffered = matches!(
+        object.get_slot(url_loader_slots::BUFFERED),
+        Avm2Value::Bool(true)
+    );
+    let cancelled = uc.load_manager.start_url_loader(object);
+    object.set_slot_no_coerce(url_loader_slots::BYTES_LOADED, 0u32.into(), uc.gc());
+    object.set_slot_no_coerce(url_loader_slots::BYTES_TOTAL, 0u32.into(), uc.gc());
+
     let player = uc.player_handle();
     let target = Avm2ScriptObjectHandle::stash(uc, target);
 
     Box::pin(async move {
-        let fetch = player
-            .lock()
-            .unwrap()
-            .fetch(request, FetchReason::UrlLoader);
-        let response = wait_for_full_response(fetch).await;
+        let mut stop = std::pin::pin!(cancelled.recv());
+        let mut load = std::pin::pin!(async {
+            let fetch = player
+                .lock()
+                .unwrap()
+                .fetch(request, FetchReason::UrlLoader);
 
-        player.lock().unwrap().update(|uc| {
-            let target = Avm2Object::from(target.fetch(uc));
-
-            let mut activation = Avm2Activation::from_nothing(uc);
-
-            fn set_data<'a, 'gc: 'a>(
-                body: Vec<u8>,
-                activation: &mut Avm2Activation<'a, 'gc>,
-                target: Avm2Object<'gc>,
-            ) {
-                use crate::avm2::globals::slots::flash_net_url_loader as url_loader_slots;
-
-                let body_len = Avm2Value::from_usize_lossy(body.len());
-
-                // TODO - update these as the download progresses
-                target
-                    .set_slot(url_loader_slots::BYTES_LOADED, body_len, activation)
-                    .unwrap();
-                target
-                    .set_slot(url_loader_slots::BYTES_TOTAL, body_len, activation)
-                    .unwrap();
-
-                let data_format = target
-                    .get_slot(url_loader_slots::DATA_FORMAT)
-                    .coerce_to_string(activation)
-                    .expect("The dataFormat field is typed String");
-
-                let data_object = if &data_format == b"binary" {
-                    let storage = ByteArrayStorage::from_vec(activation.context, body);
-                    let bytearray = ByteArrayObject::from_storage(activation.context, storage);
-
-                    Some(bytearray.into())
-                } else if &data_format == b"variables" {
-                    if body.is_empty() {
-                        None
-                    } else {
-                        let string_value = strip_bom(activation, &body);
-
-                        activation
-                            .avm2()
-                            .classes()
-                            .urlvariables
-                            .construct(activation, &[string_value.into()])
-                            .ok()
-                    }
-                } else {
-                    if &data_format != b"text" {
-                        tracing::warn!("Invalid URLLoaderDataFormat: {}", data_format);
-                    }
-
-                    Some(strip_bom(activation, &body).into())
+            let result = 'response: {
+                if buffered {
+                    break 'response wait_for_full_response(fetch).await.map(
+                        |(body, _, status, redirected)| {
+                            let reported = body.len();
+                            (body, status, redirected, reported)
+                        },
+                    );
+                }
+                let mut response = match fetch.await {
+                    Ok(response) => response,
+                    Err(error) => break 'response Err(error),
                 };
-
-                if let Some(data_object) = data_object {
-                    target
-                        .set_slot(url_loader_slots::DATA, data_object, activation)
-                        .unwrap();
+                let url = response.url().into_owned();
+                let status = response.status();
+                let redirected = response.redirected();
+                let expected = response
+                    .expected_length()
+                    .ok()
+                    .flatten()
+                    .and_then(|length| usize::try_from(length).ok())
+                    .unwrap_or(0);
+                let mut body = Vec::new();
+                loop {
+                    let chunk = match response.next_chunk().await {
+                        Ok(Some(chunk)) if chunk.is_empty() => continue,
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => break,
+                        Err(error) => break 'response Err(ErrorResponse { url, error }),
+                    };
+                    let first = body.is_empty();
+                    if first {
+                        body = chunk;
+                    } else {
+                        body.extend_from_slice(&chunk);
+                    }
+                    let keep_loading = player.lock().unwrap().update(|uc| {
+                        if cancelled.is_closed() {
+                            return false;
+                        }
+                        let target = Avm2Object::from(target.fetch(uc));
+                        if first {
+                            let open = Avm2EventObject::bare_default_event(uc, "open");
+                            Avm2::dispatch_event(uc, open, target);
+                            if cancelled.is_closed() {
+                                return false;
+                            }
+                        }
+                        let mut activation = Avm2Activation::from_nothing(uc);
+                        target
+                            .set_slot(
+                                url_loader_slots::BYTES_LOADED,
+                                Avm2Value::from_usize_lossy(body.len()),
+                                &mut activation,
+                            )
+                            .unwrap();
+                        target
+                            .set_slot(
+                                url_loader_slots::BYTES_TOTAL,
+                                Avm2Value::from_usize_lossy(expected),
+                                &mut activation,
+                            )
+                            .unwrap();
+                        let progress = Avm2EventObject::progress_event(
+                            &mut activation,
+                            "progress",
+                            body.len(),
+                            expected,
+                        );
+                        Avm2::dispatch_event(activation.context, progress, target);
+                        !cancelled.is_closed()
+                    });
+                    if !keep_loading {
+                        return Ok(());
+                    }
                 }
-            }
+                Ok((body, status, redirected, expected))
+            };
 
-            match response {
-                Ok((body, _, status, redirected)) => {
-                    let total_len = body.len();
-
-                    // FIXME - the "open" event should be fired earlier, just before
-                    // we start to fetch the data.
-                    // However, the "open" event should not be fired if an IO error
-                    // occurs opening the connection (e.g. if a file does not exist on disk).
-                    // We currently have no way of detecting this, so we settle for firing
-                    // the event after the entire fetch is complete. This causes there
-                    // to a longer delay between the initial load triggered by the script
-                    // and the "load" event firing, but it ensures that we match
-                    // the Flash behavior w.r.t when an event is fired vs not fired.
-                    let open_evt = Avm2EventObject::bare_default_event(activation.context, "open");
-                    Avm2::dispatch_event(activation.context, open_evt, target);
-                    set_data(body, &mut activation, target);
-
-                    // FIXME - we should fire "progress" events as we receive data, not
-                    // just at the end
-                    let progress_evt = Avm2EventObject::progress_event(
-                        &mut activation,
-                        "progress",
-                        total_len,
-                        total_len,
-                    );
-
-                    Avm2::dispatch_event(activation.context, progress_evt, target);
-
-                    let http_status_evt =
-                        Avm2EventObject::http_status_event(&mut activation, status, redirected);
-
-                    Avm2::dispatch_event(activation.context, http_status_evt, target);
-
-                    let complete_evt =
-                        Avm2EventObject::bare_default_event(activation.context, "complete");
-                    Avm2::dispatch_event(uc, complete_evt, target);
+            player.lock().unwrap().update(|uc| {
+                if cancelled.is_closed() {
+                    return;
                 }
-                Err(response) => {
-                    tracing::error!(
-                        "Error during URLLoader load of {:?}: {:?}",
-                        response.url,
-                        response.error
-                    );
+                let target = Avm2Object::from(target.fetch(uc));
+                let mut activation = Avm2Activation::from_nothing(uc);
 
-                    // Testing with Flash shoes that the 'data' property is cleared
-                    // when an error occurs
-
-                    set_data(Vec::new(), &mut activation, target);
-
-                    let (status_code, redirected) =
-                        if let Error::HttpNotOk(_, status_code, redirected, _) = response.error {
-                            (status_code, redirected)
-                        } else {
-                            (0, false)
+                let (status, redirected, success) = match result {
+                    Ok((body, status, redirected, reported)) => {
+                        let total_len = body.len();
+                        let needs_open = buffered || total_len == 0;
+                        if needs_open {
+                            let open =
+                                Avm2EventObject::bare_default_event(activation.context, "open");
+                            Avm2::dispatch_event(activation.context, open, target);
+                            if cancelled.is_closed() {
+                                return;
+                            }
+                        }
+                        if !set_url_loader_data(body, &mut activation, target, &cancelled) {
+                            return;
+                        }
+                        // Some transports cannot report a length until EOF. Preserve a final
+                        // usable total for downloaders that derive their progress from events.
+                        if needs_open || reported != total_len {
+                            let progress = Avm2EventObject::progress_event(
+                                &mut activation,
+                                "progress",
+                                total_len,
+                                total_len,
+                            );
+                            Avm2::dispatch_event(activation.context, progress, target);
+                        }
+                        (status, redirected, true)
+                    }
+                    Err(response) => {
+                        tracing::error!(
+                            "Error during URLLoader load of {:?}: {:?}",
+                            response.url,
+                            response.error
+                        );
+                        // Flash clears data when a load fails.
+                        if !set_url_loader_data(Vec::new(), &mut activation, target, &cancelled) {
+                            return;
+                        }
+                        let (status, redirected) = match response.error {
+                            Error::HttpNotOk(_, status, redirected, _) => (status, redirected),
+                            _ => (0, false),
                         };
-                    let http_status_evt = Avm2EventObject::http_status_event(
-                        &mut activation,
-                        status_code,
-                        redirected,
-                    );
+                        (status, redirected, false)
+                    }
+                };
+                if cancelled.is_closed() {
+                    return;
+                }
 
-                    Avm2::dispatch_event(activation.context, http_status_evt, target);
+                let http_status =
+                    Avm2EventObject::http_status_event(&mut activation, status, redirected);
+                Avm2::dispatch_event(activation.context, http_status, target);
+                if cancelled.is_closed() {
+                    return;
+                }
 
-                    // FIXME - Match the exact error message generated by Flash
-                    let io_error_evt = Avm2EventObject::io_error_event(
+                // Retire this request before user code can start its successor.
+                activation.context.load_manager.cancel_url_loader(target);
+                let terminal = if success {
+                    Avm2EventObject::bare_default_event(activation.context, "complete")
+                } else {
+                    Avm2EventObject::io_error_event(
                         &mut activation,
                         "Error #2032: Stream Error",
                         2032,
-                    );
-
-                    Avm2::dispatch_event(uc, io_error_evt, target);
-                }
-            }
-
+                    )
+                };
+                Avm2::dispatch_event(activation.context, terminal, target);
+            });
             Ok(())
+        });
+        // Race cancellation against the whole operation, including pending headers
+        // and chunks. Dropping load also drops the owned backend response.
+        poll_fn(|cx| {
+            if stop.as_mut().poll(cx).is_ready() {
+                Poll::Ready(Ok(()))
+            } else {
+                load.as_mut().poll(cx)
+            }
         })
+        .await
     })
+}
+
+fn set_url_loader_data<'a, 'gc: 'a>(
+    body: Vec<u8>,
+    activation: &mut Avm2Activation<'a, 'gc>,
+    target: Avm2Object<'gc>,
+    cancelled: &async_channel::Receiver<()>,
+) -> bool {
+    let body_len = Avm2Value::from_usize_lossy(body.len());
+
+    let data_format = target
+        .get_slot(url_loader_slots::DATA_FORMAT)
+        .coerce_to_string(activation)
+        .expect("The dataFormat field is typed String");
+
+    let data_object: Option<Avm2Value<'gc>> = if &data_format == b"binary" {
+        let storage = ByteArrayStorage::from_vec(activation.context, body);
+        let bytearray = ByteArrayObject::from_storage(activation.context, storage);
+
+        Some(bytearray.into())
+    } else if &data_format == b"variables" {
+        if body.is_empty() {
+            None
+        } else {
+            let string_value = strip_bom(activation, &body);
+
+            activation
+                .avm2()
+                .classes()
+                .urlvariables
+                .construct(activation, &[string_value.into()])
+                .ok()
+        }
+    } else {
+        if &data_format != b"text" {
+            tracing::warn!("Invalid URLLoaderDataFormat: {}", data_format);
+        }
+
+        Some(strip_bom(activation, &body).into())
+    };
+
+    // URLVariables decoding may run script. Do not write to a replaced request.
+    if cancelled.is_closed() {
+        return false;
+    }
+    target
+        .set_slot(url_loader_slots::BYTES_LOADED, body_len, activation)
+        .unwrap();
+    target
+        .set_slot(url_loader_slots::BYTES_TOTAL, body_len, activation)
+        .unwrap();
+
+    target
+        .set_slot(
+            url_loader_slots::DATA,
+            data_object.unwrap_or(Avm2Value::Null),
+            activation,
+        )
+        .unwrap();
+    true
 }
 
 /// Kick off an AVM1 audio load.
@@ -1415,8 +1531,8 @@ pub fn load_sound_avm1_blocking<'gc>(
     load_sound_avm1_data(uc, sound_object, response, load_id)
 }
 
-fn load_sound_avm1_data(
-    uc: &mut UpdateContext,
+fn load_sound_avm1_data<'gc>(
+    uc: &mut UpdateContext<'gc>,
     sound_object: ObjectHandle,
     response: Result<(Vec<u8>, String, u16, bool), ErrorResponse>,
     load_id: u32,
@@ -1443,7 +1559,7 @@ fn load_sound_avm1_data(
         .map_err(|e| e.error)
         .and_then(|(body, _, _, _)| {
             let handle = activation.context.audio.register_mp3(&body)?;
-            sound.set_sound(&mut activation, sound_object, Some(handle));
+            sound.set_sound(&mut activation, sound_object, Some(handle), None);
             sound.set_duration(Some(0));
             sound.load_id3(&mut activation, sound_object, &body)?;
             let duration = activation
@@ -1501,7 +1617,7 @@ pub fn load_sound_avm2<'gc>(
             match response {
                 Ok((body, _, _, _)) => {
                     let handle = uc.audio.register_mp3(&body)?;
-                    sound.set_sound(uc, handle);
+                    sound.set_sound(uc, handle, None);
 
                     let total_len = body.len();
 
@@ -1786,9 +1902,7 @@ impl<'gc> MovieLoader<'gc> {
 
         match sniffed_type {
             ContentType::Swf => {
-                let library = uc.library.library_for_movie_mut(movie);
-
-                library.set_avm2_domain(domain);
+                uc.library.library_for_movie_mut(movie, uc.gc_context).set_avm2_domain(domain);
 
                 if let Some(mc) = clip.as_movie_clip() {
                     let loader_info = if let MovieLoaderVMData::Avm2 { loader_info, .. } = vm_data {
@@ -1874,13 +1988,12 @@ impl<'gc> MovieLoader<'gc> {
             ContentType::Gif | ContentType::Jpeg | ContentType::JpegXr | ContentType::Png => {
                 let mut activation = Avm2Activation::from_nothing(uc);
 
-                let library = activation.context.library.library_for_movie_mut(movie);
-
-                library.set_avm2_domain(domain);
+                activation.context.library
+                    .library_for_movie_mut(movie, activation.context.gc_context).set_avm2_domain(domain);
 
                 // This will construct AVM2-side objects even under AVM1, but it doesn't matter,
                 // since Bitmap and BitmapData never have AVM1-side objects.
-                let bitmap = ruffle_render::utils::decode_define_bits_jpeg(data, None, None)?;
+                let bitmap = ruffle_render::utils::decode_define_bits_jpeg(data, None)?;
 
                 let transparency = bitmap.format().supports_transparency();
                 let bitmapdata = BitmapData::new_with_pixels(
@@ -2792,18 +2905,8 @@ pub fn download_file_dialog<'gc>(
     })
 }
 
-/// Escapes a field or file name for a `multipart/form-data` header, like
-/// Flash Player and browsers do.
-fn escape_form_data_name(name: &str) -> String {
-    name.replace('"', "%22")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
-}
-
 /// Uploads the given `data` to the provided `url`.
-/// `file_name` is sent along with the data, as part of the multipart/form-data body,
-/// in the field named `field_name`. `post_data` is a URL-encoded variable string whose
-/// variables are sent as additional form fields.
+/// `file_name` is sent along with the data, as part of the multipart/form-data body.
 ///
 /// `target_object` is the AVM1 `FileReference` object which initialized the upload.
 ///
@@ -2814,8 +2917,6 @@ pub fn upload_file<'gc>(
     url: String,
     data: Vec<u8>,
     file_name: String,
-    field_name: String,
-    post_data: Option<String>,
 ) -> OwnedFuture<(), Error> {
     let player = uc.player_handle();
     let target_object = ObjectHandle::stash(uc, target_object);
@@ -2823,77 +2924,42 @@ pub fn upload_file<'gc>(
     Box::pin(async move {
         let total_size_bytes = data.len();
 
-        // Lowercase: the web backend sends the MIME type through `Blob.type`,
-        // which is ASCII-lowercased by the browser.
-        const BOUNDARY: &str = "----------ruffleformboundaryei4ch2ei4gl6";
-        let boundary_bytes = BOUNDARY.as_bytes();
-
-        let mut out_data = Vec::new();
-        let mut contains_boundary = false;
-
-        let mut add_field = |name: &str, filename: Option<&str>, value: &[u8]| {
-            let name = escape_form_data_name(name);
-            let filename = filename.map(escape_form_data_name);
-
-            contains_boundary |= [
-                name.as_bytes(),
-                filename.as_deref().unwrap_or_default().as_bytes(),
-                value,
-            ]
-            .into_iter()
-            .any(|part| memmem::find(part, boundary_bytes).is_some());
-
-            let start: &[&[u8]] = &[
-                b"--",
-                boundary_bytes,
-                b"\r\nContent-Disposition: form-data; name=\"",
-                name.as_bytes(),
-                b"\"",
-            ];
-
-            let file: &[&[u8]] = match &filename {
-                Some(filename) => &[
-                    b"; filename=\"",
-                    filename.as_bytes(),
-                    b"\"\r\nContent-Type: application/octet-stream",
-                ],
-                None => &[],
-            };
-
-            let end: &[&[u8]] = &[b"\r\n\r\n", value, b"\r\n"];
-
-            out_data.extend([start, file, end].into_iter().flatten().copied().flatten());
-        };
-
-        add_field("Filename", None, file_name.as_bytes());
-
-        if let Some(post_data) = &post_data {
-            for (key, value) in form_urlencoded::parse(post_data.as_bytes()) {
-                add_field(&key, None, value.as_bytes());
-            }
-        }
-
-        add_field(&field_name, Some(&file_name), &data);
-        add_field("Upload", None, b"Submit Query");
-        let closing: [&[u8]; 3] = [b"--", boundary_bytes, b"--\r\n"];
-        out_data.extend(closing.into_iter().flatten());
-
-        if contains_boundary {
+        //FIXME: The code below won't work if the payload contains the boundary separator
+        if file_name.contains("------------BOUNDARY")
+            || data.windows(20).any(|b| b == b"------------BOUNDARY")
+        {
             tracing::error!("File upload data contains boundary separator, request cannot be sent");
-
             return Err(Error::Cancelled);
         }
 
+        // Format the data into multipart/form-data
+        let mut out_data = Vec::new();
+        out_data.extend_from_slice(b"------------BOUNDARY\n");
+        out_data.extend_from_slice(b"Content-Disposition: form-data; name=\"Filename\"\n\n");
+        out_data.extend_from_slice(file_name.as_bytes());
+        out_data.extend_from_slice(b"\n------------BOUNDARY\n");
+        out_data
+            .extend_from_slice(b"Content-Disposition: form-data; name=\"Filedata\"; filename=\"");
+        out_data.extend_from_slice(file_name.as_bytes());
+        out_data.extend_from_slice(b"\"\n");
+        out_data.extend_from_slice(b"Content-Type: application/octet-stream\n\n");
+        out_data.extend_from_slice(&data);
+        out_data.extend_from_slice(b"\n------------BOUNDARY\n");
+        out_data.extend_from_slice(b"Content-Disposition: form-data; name=\"Upload\"\n\n");
+        out_data.extend_from_slice(b"Submit Query");
+        out_data.extend_from_slice(b"\n------------BOUNDARY\n");
+
+        // Upload the data
         let req = Request::post(
             url,
             Some((
                 out_data,
-                format!("multipart/form-data; boundary={BOUNDARY}"),
+                "multipart/form-data; boundary=------------BOUNDARY".to_string(),
             )),
         );
         // Doing this in two steps to prevent holding the player lock during fetch
         let future = player.lock().unwrap().fetch(req, FetchReason::Other);
-        let result = wait_for_full_response(future).await;
+        let result = future.await;
 
         // Fire the load handler.
         player.lock().unwrap().update(|uc| -> Result<(), Error> {
@@ -2911,7 +2977,7 @@ pub fn upload_file<'gc>(
             )?;
 
             match result {
-                Ok((body, _, _, _)) => {
+                Ok(_) => {
                     broadcast_internal(
                         target_object,
                         &[
@@ -2929,17 +2995,6 @@ pub fn upload_file<'gc>(
                         istr!("onComplete"),
                         &mut activation,
                     )?;
-
-                    if !body.is_empty() {
-                        let data = AvmString::new_utf8_bytes(activation.gc(), &body);
-
-                        broadcast_internal(
-                            target_object,
-                            &[target_object.into(), data.into()],
-                            istr!("onUploadCompleteData"),
-                            &mut activation,
-                        )?;
-                    }
                 }
                 Err(err) => {
                     // If the error was due to the domain not existing, then this should call
@@ -2957,7 +3012,7 @@ pub fn upload_file<'gc>(
                                 &mut activation,
                             )?;
                         }
-                        Error::HttpNotOk(_, status, _, _) => {
+                        Error::HttpNotOk(_, _, _, _) => {
                             broadcast_internal(
                                 target_object,
                                 &[
@@ -2971,7 +3026,7 @@ pub fn upload_file<'gc>(
 
                             broadcast_internal(
                                 target_object,
-                                &[target_object.into(), status.into()],
+                                &[target_object.into()],
                                 istr!("onHTTPError"),
                                 &mut activation,
                             )?;

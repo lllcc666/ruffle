@@ -4,16 +4,14 @@ use crate::backend::audio::AudioManager;
 use crate::backend::ui::MouseCursor;
 use crate::context::{ActionType, RenderContext, UpdateContext};
 use crate::display_object::container::{
-    ChildContainer, TDisplayObjectContainer, dispatch_added_event, dispatch_removed_event,
+    ChildContainer, dispatch_added_event, dispatch_removed_event,
 };
 use crate::display_object::interactive::{
     Avm2MousePick, InteractiveObject, InteractiveObjectBase, TInteractiveObject,
 };
-use crate::display_object::{
-    Avm1TextFieldBinding, BoundsMode, Depth, DisplayObject, DisplayObjectBase, HitTestOptions,
-    TDisplayObject,
-};
+use crate::display_object::{Avm1TextFieldBinding, BoundsMode, DisplayObjectBase};
 use crate::events::{ClipEvent, ClipEventResult};
+use crate::prelude::*;
 use crate::string::AvmString;
 use crate::tag_utils::{SwfMovie, SwfSlice};
 use crate::vminterface::Instantiator;
@@ -26,7 +24,7 @@ use ruffle_macros::istr;
 use ruffle_render::filters::Filter;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::BTreeMap;
-use swf::{ButtonActionCondition, CharacterId, Point, Rectangle, Twips};
+use swf::ButtonActionCondition;
 
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
@@ -170,7 +168,7 @@ impl<'gc> Avm1Button<'gc> {
                     _ => {
                         if let Some(child) = context
                             .library
-                            .library_for_movie_mut(movie)
+                            .library_for_movie_mut(movie, context.gc_context)
                             .instantiate_by_id(record.id, context.gc_context)
                         {
                             // New child that did not previously exist, create it.
@@ -303,7 +301,7 @@ impl<'gc> TDisplayObject<'gc> for Avm1Button<'gc> {
                 if record.states.contains(swf::ButtonState::HIT_TEST) {
                     match context
                         .library
-                        .library_for_movie_mut(self.0.movie())
+                        .library_for_movie_mut(self.0.movie(), context.gc_context)
                         .instantiate_by_id(record.id, context.gc_context)
                     {
                         Some(child) => {

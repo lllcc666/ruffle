@@ -217,10 +217,9 @@ pub type StaticDeclarations = for<'gc> fn(&DeclContext<'_, 'gc>) -> &'gc [Declar
 /// Flash Player doesn't define some properties of native classes on their
 /// prototype up front, but only when an instance with a native object is
 /// created, on the prototype that instance gets. This happens at most once for
-/// each prototype object, regardless of what it contains, and regardless of the
-/// class: existing values are overwritten, deleted properties are never defined
-/// on that prototype again, and a prototype that got the properties of one
-/// class doesn't get those of another class.
+/// each prototype object, regardless of what it contains: existing values are
+/// overwritten, and deleted properties are never defined on that prototype
+/// again.
 pub fn define_lazy_proto_properties<'gc>(
     activation: &mut Activation<'_, 'gc>,
     proto: Object<'gc>,
@@ -236,18 +235,6 @@ pub fn define_lazy_proto_properties<'gc>(
 
     let mut context = DeclContext::from_activation(activation);
     context.define_properties_on(proto, decls(&context));
-}
-
-/// Like [`define_lazy_proto_properties`], but on the prototype of `instance`,
-/// for native constructors.
-pub fn define_lazy_proto_properties_of<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    instance: Object<'gc>,
-    decls: StaticDeclarations,
-) {
-    if let Some(Value::Object(proto)) = instance.get_data(istr!("__proto__"), activation) {
-        define_lazy_proto_properties(activation, proto, decls);
-    }
 }
 
 /// The declaration of a property, method, or simple field, that

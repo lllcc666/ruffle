@@ -71,16 +71,6 @@ fn get_rectangle_x_y_width_height<'gc>(
     Ok((x_int, y_int, width_int, height_int))
 }
 
-fn get_point_x_y<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    point: Object<'gc>,
-) -> Result<(i32, i32), Error<'gc>> {
-    let x = point.get_slot(point_slots::X).coerce_to_i32(activation)?;
-    let y = point.get_slot(point_slots::Y).coerce_to_i32(activation)?;
-
-    Ok((x, y))
-}
-
 /// Copy the static data from a given Bitmap into a new BitmapData.
 ///
 /// `bd` is assumed to be an uninstantiated library symbol, associated with the
@@ -114,16 +104,13 @@ pub fn init<'gc>(
     // We set the underlying BitmapData instance - we start out with a dummy BitmapData,
     // which makes custom classes see a disposed BitmapData before they call super()
     let name = this.instance_class().name();
-    let character = activation
-        .context
-        .library
-        .avm2_class_registry()
-        .class_symbol(this.instance_class())
+    let character = this.instance_class()
+        .class_symbol()
         .and_then(|(movie, chara_id)| {
             activation
                 .context
                 .library
-                .library_for_movie_mut(movie)
+                .library_for_movie_mut(movie, activation.context.gc_context)
                 .character_by_id(chara_id)
         });
 
@@ -256,7 +243,12 @@ pub fn copy_pixels<'gc>(
 
         let dest_point = args.get_object(activation, 2, "destPoint")?;
 
-        let (dest_x, dest_y) = get_point_x_y(activation, dest_point)?;
+        let dest_x = dest_point
+            .get_slot(point_slots::X)
+            .coerce_to_i32(activation)?;
+        let dest_y = dest_point
+            .get_slot(point_slots::Y)
+            .coerce_to_i32(activation)?;
 
         if let Some(src_bitmap) = source_bitmap.as_bitmap_data() {
             src_bitmap.check_valid(activation)?;
@@ -270,7 +262,12 @@ pub fn copy_pixels<'gc>(
                 let mut y = 0;
 
                 if let Some(alpha_point) = args.try_get_object(4) {
-                    (x, y) = get_point_x_y(activation, alpha_point)?;
+                    x = alpha_point
+                        .get_slot(point_slots::X)
+                        .coerce_to_i32(activation)?;
+                    y = alpha_point
+                        .get_slot(point_slots::Y)
+                        .coerce_to_i32(activation)?;
                 }
 
                 alpha_source = Some((alpha_bitmap, (x, y)));
@@ -590,7 +587,12 @@ pub fn copy_channel<'gc>(
         let source_rect = args.get_object(activation, 1, "sourceRect")?;
         let dest_point = args.get_object(activation, 2, "destPoint")?;
 
-        let (dest_x, dest_y) = get_point_x_y(activation, dest_point)?;
+        let dest_x = dest_point
+            .get_slot(point_slots::X)
+            .coerce_to_i32(activation)?;
+        let dest_y = dest_point
+            .get_slot(point_slots::Y)
+            .coerce_to_i32(activation)?;
 
         let source_channel = args.get_i32(3);
 
@@ -785,7 +787,14 @@ pub fn hit_test<'gc>(
     };
 
     let first_point = args.get_object(activation, 0, "firstPoint")?;
-    let top_left = get_point_x_y(activation, first_point)?;
+    let top_left = (
+        first_point
+            .get_slot(point_slots::X)
+            .coerce_to_i32(activation)?,
+        first_point
+            .get_slot(point_slots::Y)
+            .coerce_to_i32(activation)?,
+    );
     let source_threshold = args.get_u32(1).clamp(0, u8::MAX.into()) as u8;
     let compare_object = args.get_value(2);
     let point_class = activation.avm2().classes().point.inner_class_definition();
@@ -801,8 +810,16 @@ pub fn hit_test<'gc>(
     };
 
     if compare_object.is_of_type(point_class) {
-        let (x, y) = get_point_x_y(activation, compare_object)?;
-        let test_point = (x - top_left.0, y - top_left.1);
+        let test_point = (
+            compare_object
+                .get_slot(point_slots::X)
+                .coerce_to_i32(activation)?
+                - top_left.0,
+            compare_object
+                .get_slot(point_slots::Y)
+                .coerce_to_i32(activation)?
+                - top_left.1,
+        );
 
         Ok(Value::Bool(operations::hit_test_point(
             activation.context.renderer,
@@ -840,7 +857,14 @@ pub fn hit_test<'gc>(
     } else if let Some(other_bmd) = compare_object.as_bitmap_data() {
         other_bmd.check_valid(activation)?;
         let second_point = args.get_object(activation, 3, "secondBitmapDataPoint")?;
-        let second_point = get_point_x_y(activation, second_point)?;
+        let second_point = (
+            second_point
+                .get_slot(point_slots::X)
+                .coerce_to_i32(activation)?,
+            second_point
+                .get_slot(point_slots::Y)
+                .coerce_to_i32(activation)?,
+        );
         let second_threshold = args.get_u32(4).clamp(0, u8::MAX.into()) as u8;
 
         let result = operations::hit_test_bitmapdata(
@@ -861,7 +885,14 @@ pub fn hit_test<'gc>(
         let other_bmd = bitmap.bitmap_data();
         other_bmd.check_valid(activation)?;
         let second_point = args.get_object(activation, 3, "secondBitmapDataPoint")?;
-        let second_point = get_point_x_y(activation, second_point)?;
+        let second_point = (
+            second_point
+                .get_slot(point_slots::X)
+                .coerce_to_i32(activation)?,
+            second_point
+                .get_slot(point_slots::Y)
+                .coerce_to_i32(activation)?,
+        );
         let second_threshold = args.get_u32(4).clamp(0, u8::MAX.into()) as u8;
 
         Ok(Value::Bool(operations::hit_test_bitmapdata(
@@ -1153,7 +1184,14 @@ pub fn apply_filter<'gc>(
             source_rect.height().to_pixels().ceil() as u32,
         );
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = get_point_x_y(activation, dest_point)?;
+        let dest_point = (
+            dest_point
+                .get_slot(point_slots::X)
+                .coerce_to_i32(activation)?,
+            dest_point
+                .get_slot(point_slots::Y)
+                .coerce_to_i32(activation)?,
+        );
 
         operations::apply_filter(
             activation.context,
@@ -1216,7 +1254,14 @@ pub fn palette_map<'gc>(
             source_rect.height().to_pixels().ceil() as i32,
         );
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = get_point_x_y(activation, dest_point)?;
+        let dest_point = (
+            dest_point
+                .get_slot(point_slots::X)
+                .coerce_to_i32(activation)?,
+            dest_point
+                .get_slot(point_slots::Y)
+                .coerce_to_i32(activation)?,
+        );
 
         let mut get_channel = |index: usize, shift: usize| -> Result<[u32; 256], Error<'gc>> {
             let arg = args.try_get_object(index);
@@ -1328,7 +1373,14 @@ pub fn threshold<'gc>(
         let src_bitmap = args.get_object(activation, 0, "sourceBitmapData")?;
         let source_rect = args.get_object(activation, 1, "sourceRect")?;
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = get_point_x_y(activation, dest_point)?;
+        let dest_point = (
+            dest_point
+                .get_slot(point_slots::X)
+                .coerce_to_i32(activation)?,
+            dest_point
+                .get_slot(point_slots::Y)
+                .coerce_to_i32(activation)?,
+        );
         let operation = args.get_string_non_null(activation, 3, "operationStr")?;
         let threshold = args.get_u32(4);
         let color = args.get_u32(5);
@@ -1454,7 +1506,14 @@ pub fn pixel_dissolve<'gc>(
             get_rectangle_x_y_width_height(activation, source_rect)?;
 
         let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = get_point_x_y(activation, dest_point)?;
+        let dest_point = (
+            dest_point
+                .get_slot(point_slots::X)
+                .coerce_to_i32(activation)?,
+            dest_point
+                .get_slot(point_slots::Y)
+                .coerce_to_i32(activation)?,
+        );
 
         let random_seed = args.get_i32(3);
 
@@ -1504,8 +1563,19 @@ pub fn merge<'gc>(
             get_rectangle_x_y_width_height(activation, source_rect)?
         };
 
-        let dest_point = args.get_object(activation, 2, "destPoint")?;
-        let dest_point = get_point_x_y(activation, dest_point)?;
+        let dest_point = {
+            let dest_point = args.get_object(activation, 2, "destPoint")?;
+
+            let x = dest_point
+                .get_slot(point_slots::X)
+                .coerce_to_i32(activation)?;
+
+            let y = dest_point
+                .get_slot(point_slots::Y)
+                .coerce_to_i32(activation)?;
+
+            (x, y)
+        };
 
         let red_mult = args.get_i32(3);
         let green_mult = args.get_i32(4);

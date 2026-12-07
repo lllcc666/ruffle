@@ -1,9 +1,4 @@
-import {
-    openTest,
-    injectRuffleAndWait,
-    getFrame,
-    getInnerHTML,
-} from "../../utils.js";
+import { openTest, injectRuffleAndWait } from "../../utils.js";
 import { expect, use } from "chai";
 import chaiHtml from "chai-html";
 import fs from "fs";
@@ -11,18 +6,18 @@ import fs from "fs";
 use(chaiHtml);
 
 describe("Flash inside frame with injected ruffle", () => {
-    let page: WebdriverIO.BrowsingContext;
-
     it("loads the test", async () => {
-        page = await openTest(browser, `polyfill/classic_frames_injected`);
+        await openTest(browser, `polyfill/classic_frames_injected`);
     });
 
     it("polyfills inside a frame", async () => {
         await injectRuffleAndWait(browser);
-        const frame = await getFrame(browser, page, "#test-frame");
-        await frame.$("<ruffle-object />").waitForExist();
+        await browser.switchFrame(await browser.$("#test-frame"));
+        await browser.$("<ruffle-object />").waitForExist();
 
-        const actual = await getInnerHTML(frame.$("#test-container"));
+        const actual = await browser
+            .$("#test-container")
+            .getHTML({ includeSelectorTag: false, pierceShadowRoot: false });
         const expected = fs.readFileSync(
             `${import.meta.dirname}/expected.html`,
             "utf8",
@@ -32,20 +27,23 @@ describe("Flash inside frame with injected ruffle", () => {
 
     it("polyfills even after a reload", async () => {
         // Contaminate the old contents, to ensure we get a "fresh" state
-        let frame = await getFrame(browser, page, "#test-frame");
-        await frame.execute(() => {
+        await browser.execute(() => {
             document.getElementById("test-container")?.remove();
         });
 
         // Then reload
-        const nav = await getFrame(browser, page, "#nav-frame");
-        await nav.$("#reload-link").click();
+        await browser.switchFrame(null);
+        await browser.switchFrame(await browser.$("#nav-frame"));
+        await browser.$("#reload-link").click();
 
         // And finally, check
-        frame = await getFrame(browser, page, "#test-frame");
-        await frame.$("<ruffle-object />").waitForExist();
+        await browser.switchFrame(null);
+        await browser.switchFrame(await browser.$("#test-frame"));
+        await browser.$("<ruffle-object />").waitForExist();
 
-        const actual = await getInnerHTML(frame.$("#test-container"));
+        const actual = await browser
+            .$("#test-container")
+            .getHTML({ includeSelectorTag: false, pierceShadowRoot: false });
         const expected = fs.readFileSync(
             `${import.meta.dirname}/expected.html`,
             "utf8",

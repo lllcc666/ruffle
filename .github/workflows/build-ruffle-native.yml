@@ -6,8 +6,25 @@ on:
     branches: [molehero]
     paths:
       - .github/workflows/build-ruffle-native.yml
+      - .cargo/**
+      - Cargo.toml
+      - Cargo.lock
+      - core/**
+      - desktop/**
+      - render/**
+      - swf/**
+      - video/**
+      - flv/**
+      - frontend-utils/**
+      - wstr/**
+      - scanner/**
+      - exporter/**
+      - web/**
+      - tests/**
+      - tools/asc/**
+      - tools/fuzzer/**
+      - tools/stub-report/**
       - tools/build-ruffle-native.ps1
-      - 'docs/ruffle-*.patch'
 
 permissions:
   contents: read
@@ -22,26 +39,18 @@ jobs:
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: 'false'
     steps:
-      - name: Check out the exact build recipe
+      - name: Check out direct source
         uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
-          repository: lllcc666/ruffle
           ref: ${{ github.sha }}
-          path: native-recipe
           fetch-depth: 1
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /.github/workflows/build-ruffle-native.yml
-            /tools/build-ruffle-native.ps1
-            /docs/ruffle-native-host-child.patch
-            /docs/ruffle-desktop-shell-and-fonts.patch
-            /docs/ruffle-text-and-fonts.patch
-            /docs/ruffle-avm2-and-loader.patch
-            /docs/ruffle-frame-and-diagnostics.patch
-            /docs/ruffle-wgpu-and-bitmap.patch
+            /*
+            !/tests/tests/swfs/
 
-      - name: Cache immutable Rust toolchain, Cargo registry, and upstream v0.8.0 mirror
+      - name: Cache Rust toolchain and Cargo dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -49,31 +58,29 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ${{ runner.temp }}/mrn-upstream.git
-          key: molehero-static-v0.8.0-1.99.0-cd4cb8f4
+          key: molehero-static-v0.8.0-1.99.0-direct
 
       - name: Cache incremental Cargo release target
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.temp }}/molehero-cargo-target
-          key: molehero-target-v0.8.0-1.99.0-${{ hashFiles('native-recipe/docs/ruffle-*.patch') }}
+          key: molehero-target-direct-1.99.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            molehero-target-v0.8.0-1.99.0-
+            molehero-target-direct-1.99.0-${{ hashFiles('Cargo.lock') }}-
+            molehero-target-direct-1.99.0-
 
-      - name: Compile the patched Windows x64 runtime without launching it
+      - name: Compile Windows x64 runtime without launching it
         shell: pwsh
-        working-directory: native-recipe
         env:
-          MOLEHERO_INSTALL_ARTIFACTS: 'true'
           MOLEHERO_CARGO_TARGET_DIR: ${{ runner.temp }}/molehero-cargo-target
         run: ./tools/build-ruffle-native.ps1
 
-      - name: Upload the Windows executable and its compile provenance
+      - name: Upload runtime and direct-source provenance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: molehero-ruffle-native-v0.8.0-win64-compile-only
           path: |
             ${{ runner.temp }}/molehero-ruffle-native-artifact/ruffle-molehero-native-v0.8.0-win64.exe
-            ${{ runner.temp }}/molehero-ruffle-native-artifact/native-build-provenance.txt
+            ${{ runner.temp }}/molehero-ruffle-native-artifact/provenance.json
           if-no-files-found: error
           retention-days: 7

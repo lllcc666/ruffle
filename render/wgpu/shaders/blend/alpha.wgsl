@@ -8,10 +8,12 @@ struct VertexOutput {
 @group(2) @binding(0) var parent_texture: texture_2d<f32>;
 @group(2) @binding(1) var current_texture: texture_2d<f32>;
 @group(2) @binding(2) var texture_sampler: sampler;
+@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
 
 @vertex
 fn main_vertex(in: common__VertexInput) -> VertexOutput {
-    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
+    let pixel_uv = blend_rect.xy + in.position.xy * blend_rect.zw;
+    let pos = vec4<f32>(pixel_uv.x * 2.0 - 1.0, 1.0 - pixel_uv.y * 2.0, 0.0, 1.0);
     let uv = vec2<f32>(in.position.xy);
     return VertexOutput(pos, uv);
 }

@@ -93,7 +93,7 @@ impl<'gc> OrphanManager<'gc> {
     }
 }
 
-impl Default for OrphanManager<'_> {
+impl<'gc> Default for OrphanManager<'gc> {
     fn default() -> Self {
         Self {
             orphans: Rc::new(Vec::new()),

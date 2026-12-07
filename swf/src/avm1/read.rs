@@ -2,7 +2,6 @@ use crate::avm1::opcode::OpCode;
 use crate::avm1::types::*;
 use crate::error::{Avm1ParseError, UnexpectedEof};
 use crate::extensions::ReadSwfExt;
-use crate::string::SwfStr;
 use std::fmt;
 use std::num::NonZeroU8;
 
@@ -11,12 +10,6 @@ type Result<T, E = UnexpectedEof> = std::result::Result<T, E>;
 #[derive(Clone)]
 pub struct Reader<'a> {
     input: &'a [u8],
-}
-
-impl fmt::Debug for Reader<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("Reader { .. }")
-    }
 }
 
 impl<'a> ReadSwfExt<'a> for Reader<'a> {
@@ -122,7 +115,7 @@ impl<'a> Reader<'a> {
                 OpCode::CastOp => Action::CastOp,
                 OpCode::CharToAscii => Action::CharToAscii,
                 OpCode::CloneSprite => Action::CloneSprite,
-                OpCode::ConstantPool => Action::ConstantPool(self.read_constant_pool(*length)?),
+                OpCode::ConstantPool => Action::ConstantPool(self.read_constant_pool()?),
                 OpCode::Decrement => Action::Decrement,
                 OpCode::DefineFunction => {
                     Action::DefineFunction(self.read_define_function(length)?)
@@ -218,11 +211,16 @@ impl<'a> Reader<'a> {
         Ok(action)
     }
 
-    fn read_constant_pool(&mut self, length: usize) -> Result<ConstantPoolStrings<'a>> {
-        // Even in old FP versions, a ConstantPool action cannot read data beyond it's length.
-        let mut inner = Reader::new(self.read_slice(length)?);
-        let count = inner.read_u16()?;
-        Ok(ConstantPoolStrings { inner, count })
+    fn read_constant_pool(&mut self) -> Result<ConstantPool<'a>> {
+        let count = self.read_u16()?;
+        let mut strings = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let string = self.read_str();
+            if let Ok(string) = string {
+                strings.push(string);
+            }
+        }
+        Ok(ConstantPool { strings })
     }
 
     fn read_define_function(&mut self, action_length: &mut usize) -> Result<DefineFunction<'a>> {
@@ -421,57 +419,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ConstantPoolStrings<'a> {
-    pub(crate) inner: Reader<'a>,
-    pub(crate) count: u16,
-}
-
-impl PartialEq for ConstantPoolStrings<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.count == other.count && self.inner.as_slice() == other.inner.as_slice()
-    }
-}
-
-impl<'a> Iterator for ConstantPoolStrings<'a> {
-    type Item = Result<&'a SwfStr, Avm1ParseError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.count == 0 {
-            if !self.inner.as_slice().is_empty() {
-                // There is some trailing unused data.
-                self.inner.read_slice_to_end();
-                Reader::on_length_mismatch(OpCode::ConstantPool as u8);
-            }
-            return None;
-        }
-
-        self.count -= 1;
-        match self.inner.read_str() {
-            Ok(s) => Some(Ok(s)),
-            Err(e) => {
-                self.inner.read_slice_to_end();
-                Some(Err(Avm1ParseError::new(
-                    Some(OpCode::ConstantPool as u8),
-                    e,
-                )))
-            }
-        }
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.len(), Some(self.len()))
-    }
-}
-
-impl ExactSizeIterator for ConstantPoolStrings<'_> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.count.into()
-    }
-}
-
 #[derive(Clone)]
 pub struct PushValues<'a> {
     inner: Reader<'a>,
@@ -494,13 +441,13 @@ impl<'a> PushValues<'a> {
     }
 }
 
-impl fmt::Debug for PushValues<'_> {
+impl<'a> fmt::Debug for PushValues<'a> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("PushValues { .. }")
     }
 }
 
-impl PartialEq for PushValues<'_> {
+impl<'a> PartialEq for PushValues<'a> {
     fn eq(&self, other: &Self) -> bool {
         Iterator::eq(self.clone().map(Result::ok), other.clone().map(Result::ok))
     }
@@ -648,13 +595,11 @@ pub mod tests {
         let mut reader = Reader::new(&action_bytes[..]);
 
         let action = reader.read_action().unwrap();
-        let Action::ConstantPool(strings) = action else {
-            panic!("expected ConstantPool");
-        };
-
         assert_eq!(
-            strings.collect::<Result<Vec<_>, _>>().unwrap().as_slice(),
-            &[SwfStr::from_bytes(b"a")],
+            action,
+            Action::ConstantPool(ConstantPool {
+                strings: vec!["a".into()]
+            })
         );
 
         let action = reader.read_action().unwrap();

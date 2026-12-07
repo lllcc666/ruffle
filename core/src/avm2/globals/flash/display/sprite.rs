@@ -30,16 +30,12 @@ pub fn sprite_allocator<'gc>(
             );
         }
 
-        if let Some((movie, symbol)) = activation
-            .context
-            .library
-            .avm2_class_registry()
-            .class_symbol(class)
+        if let Some((movie, symbol)) = class.class_symbol()
         {
             let child = activation
                 .context
                 .library
-                .library_for_movie_mut(movie)
+                .library_for_movie_mut(movie, activation.context.gc_context)
                 .instantiate_by_id(symbol, activation.context.gc_context);
 
             if let Some(child) = child {

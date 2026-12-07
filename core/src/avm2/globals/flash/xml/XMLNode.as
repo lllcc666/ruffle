@@ -47,7 +47,7 @@ package flash.xml {
         }
 
         public function hasChildNodes():Boolean {
-            return firstChild != null;
+            return _children.length > 0;
         }
 
         public function cloneNode(deep:Boolean):XMLNode {

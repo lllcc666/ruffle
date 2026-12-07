@@ -98,8 +98,16 @@ pub trait AudioBackend: Any {
     fn play(&mut self);
     fn pause(&mut self);
 
+    /// Number of registered sounds, if the backend exposes this information.
+    fn registered_sound_count(&self) -> Option<usize> {
+        None
+    }
+
     /// Registers an sound embedded in an SWF.
     fn register_sound(&mut self, swf_sound: &swf::Sound) -> Result<SoundHandle, RegisterError>;
+
+    /// Release a registered sound when it is no longer needed.
+    fn unload_sound(&mut self, _sound: SoundHandle) {}
 
     /// Registers MP3 audio from an external source.
     fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError>;
@@ -232,6 +240,14 @@ impl NullAudioBackend {
 }
 
 impl AudioBackend for NullAudioBackend {
+    fn registered_sound_count(&self) -> Option<usize> {
+        Some(self.sounds.len())
+    }
+
+    fn unload_sound(&mut self, sound: SoundHandle) {
+        self.sounds.remove(sound);
+    }
+
     fn play(&mut self) {}
     fn pause(&mut self) {}
     fn register_sound(&mut self, sound: &swf::Sound) -> Result<SoundHandle, RegisterError> {
@@ -435,8 +451,6 @@ impl<'gc> AudioManager<'gc> {
                 }
 
                 if let Some(object) = sound.avm2_object {
-                    object.set_position(duration.as_millis());
-
                     event_targets.push(object);
                 }
 
@@ -804,7 +818,7 @@ impl<'gc> AudioManager<'gc> {
     ) {
         if let Some(handle) = context
             .library
-            .library_for_movie_mut(display_object.movie())
+            .library_for_movie_mut(display_object.movie(), context.gc_context)
             .get_sound(character_id)
         {
             use swf::SoundEvent;

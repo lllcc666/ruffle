@@ -157,7 +157,7 @@ impl<'gc> AvmSerializer<'gc> {
         activation: &mut Activation<'_, 'gc>,
         obj: Object<'gc>,
     ) -> Result<JsonValue, Error<'gc>> {
-        fn skip_value(value: Value) -> bool {
+        fn skip_value<'gc>(value: Value<'gc>) -> bool {
             match value {
                 Value::Undefined => true,
                 Value::Object(obj) => obj.as_function_object().is_some(),
@@ -190,7 +190,20 @@ impl<'gc> AvmSerializer<'gc> {
                     );
                 }
             }
-            for i in 1.. {
+            // Weak dictionaries can skip and prune collected keys while advancing.
+            let has_weak_keys = obj
+                .as_dictionary_object()
+                .is_some_and(|dictionary| dictionary.has_weak_keys());
+            let mut i = 0;
+            loop {
+                i = if has_weak_keys {
+                    obj.get_next_enumerant(i, activation)?
+                } else {
+                    i + 1
+                };
+                if i == 0 {
+                    break;
+                }
                 match obj.get_enumerant_name(i, activation)? {
                     Value::Null => break,
                     name_val => {

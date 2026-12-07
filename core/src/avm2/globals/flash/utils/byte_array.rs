@@ -8,7 +8,7 @@ use crate::avm2::object::Object;
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::string::AvmString;
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{Encoding, GBK, UTF_8, UTF_16BE, UTF_16LE};
 use flash_lso::amf0::read::AMF0Decoder;
 use flash_lso::amf3::read::AMF3Decoder;
 use flash_lso::types::{AMFVersion, Element};
@@ -695,8 +695,12 @@ pub fn read_multi_byte<'gc>(
             .read_bytes(len as usize)
             .map_err(|e| e.to_avm(activation))?;
 
-        let encoder =
-            Encoding::for_label(charset_label.to_utf8_lossy().as_bytes()).unwrap_or(UTF_8);
+        let label = charset_label.to_utf8_lossy();
+        let encoder = if label.eq_ignore_ascii_case("cn-gb") {
+            GBK
+        } else {
+            Encoding::for_label(label.as_bytes()).unwrap_or(UTF_8)
+        };
         let (decoded_str, _, _) = encoder.decode(bytes);
 
         // Flash cuts off the string at the first null character (after checking that

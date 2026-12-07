@@ -1,7 +1,7 @@
 use crate::backend::RenderTargetMode;
 use crate::buffer_pool::{AlwaysCompatible, PoolEntry, TexturePool};
 use crate::descriptors::Descriptors;
-use crate::globals::Globals;
+use crate::globals::{Globals, ViewRegion};
 use crate::utils::run_copy_pipeline;
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -212,7 +212,29 @@ impl CommandTarget {
         render_target_mode: RenderTargetMode,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Self {
-        let globals = pool.get_globals(descriptors, size.width, size.height);
+        Self::new_with_view(
+            descriptors,
+            pool,
+            size,
+            ViewRegion::full(size.width, size.height),
+            format,
+            sample_count,
+            render_target_mode,
+            encoder,
+        )
+    }
+
+    pub fn new_with_view(
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        size: wgpu::Extent3d,
+        view: ViewRegion,
+        format: wgpu::TextureFormat,
+        sample_count: u32,
+        render_target_mode: RenderTargetMode,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Self {
+        let globals = pool.get_globals(descriptors, view);
 
         let mut make_pooled_frame_buffer = || {
             FrameBuffer::new(
@@ -233,7 +255,9 @@ impl CommandTarget {
         };
 
         let (frame_buffer, resolve_buffer) =
-            if let RenderTargetMode::ExistingWithColor(texture, _) = &render_target_mode {
+            if let RenderTargetMode::ExistingWithColor(texture, _)
+            | RenderTargetMode::ExistingWithTexture(texture) = &render_target_mode
+            {
                 if sample_count > 1 {
                     (
                         make_pooled_frame_buffer(),
@@ -290,6 +314,21 @@ impl CommandTarget {
                     texture.as_image_copy(),
                     frame_buffer.texture().as_image_copy(),
                     size,
+                );
+            }
+        } else if let RenderTargetMode::ExistingWithTexture(texture) = &render_target_mode {
+            if sample_count > 1 {
+                // The multisampled frame buffer has to start out as a copy of the
+                // existing texture, so that the resolve finishing each pass keeps the
+                // pixels this draw does not touch. The texture is the resolve target
+                // itself, so there is no separate resolve buffer and no copy back.
+                run_copy_pipeline(
+                    descriptors,
+                    format,
+                    frame_buffer.texture.view(),
+                    &texture.create_view(&Default::default()),
+                    sample_count,
+                    encoder,
                 );
             }
         }
@@ -424,6 +463,46 @@ impl CommandTarget {
             self.frame_buffer.size(),
         );
         blend_buffer
+    }
+
+    pub fn copy_blend_region(
+        &self,
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        encoder: &mut wgpu::CommandEncoder,
+        [x, y, width, height]: [u32; 4],
+    ) -> BlendBuffer {
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let buffer = BlendBuffer::new(
+            descriptors,
+            size,
+            self.format,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            pool,
+        );
+        self.ensure_cleared(encoder);
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.color_texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: Default::default(),
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: buffer.texture(),
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            size,
+        );
+        buffer
     }
 
     pub fn color_view(&self) -> &wgpu::TextureView {

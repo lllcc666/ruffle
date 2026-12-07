@@ -45,6 +45,7 @@ pub struct RuffleGui {
     context_menu: Option<ContextMenu>,
     dialogs: Dialogs,
     menu_bar: MenuBar,
+    allow_menu_shortcuts: bool,
 
     was_suspended_before_debug: bool,
     preferences: GlobalPreferences,
@@ -57,8 +58,10 @@ impl RuffleGui {
         default_content: Option<ContentDescriptor>,
         default_launch_options: LaunchOptions,
         preferences: GlobalPreferences,
+        embedded: bool,
     ) -> Self {
         Self {
+            allow_menu_shortcuts: !embedded,
             was_suspended_before_debug: false,
 
             context_menu: None,
@@ -91,8 +94,10 @@ impl RuffleGui {
     ) {
         let locale = self.preferences.language();
 
-        self.menu_bar
-            .consume_shortcuts(egui_ctx, &mut self.dialogs, player.as_deref_mut());
+        if self.allow_menu_shortcuts {
+            self.menu_bar
+                .consume_shortcuts(egui_ctx, &mut self.dialogs, player.as_deref_mut());
+        }
         if show_menu {
             self.menu_bar
                 .show(&locale, egui_ui, &mut self.dialogs, player.as_deref_mut());

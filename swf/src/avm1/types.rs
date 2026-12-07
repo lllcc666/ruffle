@@ -20,7 +20,7 @@ pub enum Action<'a> {
     CastOp,
     CharToAscii,
     CloneSprite,
-    ConstantPool(ConstantPoolStrings<'a>),
+    ConstantPool(ConstantPool<'a>),
     Decrement,
     DefineFunction(DefineFunction<'a>),
     DefineFunction2(DefineFunction2<'a>),
@@ -107,7 +107,12 @@ pub enum Action<'a> {
     Unknown(Unknown<'a>),
 }
 
-pub use crate::avm1::read::{ConstantPoolStrings, PushValues};
+pub use crate::avm1::read::PushValues;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConstantPool<'a> {
+    pub strings: Vec<&'a SwfStr>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DefineFunction<'a> {

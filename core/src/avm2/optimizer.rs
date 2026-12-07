@@ -54,6 +54,7 @@ pub fn optimize<'gc>(
         code_slice,
         method_exceptions,
         &jump_targets,
+        sets_local_0,
     );
 
     peephole::postprocess_peephole(code_slice, &jump_targets);
@@ -65,7 +66,7 @@ pub fn optimize<'gc>(
     Ok(())
 }
 
-fn determine_sets_local_0(ops: &[Cell<Op>]) -> bool {
+fn determine_sets_local_0<'gc>(ops: &[Cell<Op<'gc>>]) -> bool {
     for op in ops {
         match op.get() {
             Op::SetLocal { index }

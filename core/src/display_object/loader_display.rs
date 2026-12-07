@@ -2,14 +2,16 @@ use crate::avm1::Object as Avm1Object;
 use crate::avm2::Activation;
 use crate::avm2::StageObject as Avm2StageObject;
 use crate::backend::ui::MouseCursor;
+use super::DisplayObjectFlags;
 use crate::context::RenderContext;
 use crate::context::UpdateContext;
-use crate::display_object::container::{ChildContainer, TDisplayObjectContainer};
-use crate::display_object::interactive::{InteractiveObjectBase, TInteractiveObject};
-use crate::display_object::{
-    BoundsMode, DisplayObject, DisplayObjectBase, DisplayObjectPtr, HitTestOptions, TDisplayObject,
-};
+use crate::display_object::TInteractiveObject;
+use crate::display_object::{BoundsMode, DisplayObjectBase, DisplayObjectPtr};
 use crate::events::{ClipEvent, ClipEventResult};
+use crate::prelude::*;
+
+use crate::display_object::container::ChildContainer;
+use crate::display_object::interactive::InteractiveObjectBase;
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -18,7 +20,6 @@ use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use std::cell::{Ref, RefMut};
-use swf::{CharacterId, Point, Rectangle, Twips};
 
 use super::interactive::Avm2MousePick;
 
@@ -57,6 +58,7 @@ impl<'gc> LoaderDisplay<'gc> {
         ));
 
         obj.set_placed_by_avm2_script(true);
+        obj.mark_subtree_all_dirty(activation.context);
         activation.context.orphan_manager.add_orphan_obj(obj.into());
         obj
     }
@@ -97,6 +99,7 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
     }
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+        self.mark_subtree_all_dirty(context);
         let skip_frame = self.base().should_skip_next_enter_frame();
         for child in self.iter_render_list() {
             // See MovieClip::enter_frame for an explanation of this.
@@ -109,9 +112,12 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
+        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { return; }
+        let generation = context.frame_work.construct_dirty_gen;
         for child in self.iter_render_list() {
             child.construct_frame(context);
         }
+        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
     }
 
     fn post_instantiation(
@@ -121,6 +127,7 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
         _instantiated_by: Instantiator,
         _run_frame: bool,
     ) {
+        self.mark_subtree_all_dirty(context);
         self.set_default_instance_name(context);
     }
 

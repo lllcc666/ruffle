@@ -477,8 +477,15 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move { sender.send(future.await) });
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // If the caller drops the receiver, stop the pending operation as well.
+        tokio::select! {
+            biased;
+            _ = sender.closed() => {},
+            value = future => { let _ = sender.send(value); },
+        }
+    });
     tokio::task::unconstrained(receiver)
         .await
         .expect("Oneshot should succeed")

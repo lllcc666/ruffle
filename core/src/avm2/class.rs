@@ -18,11 +18,13 @@ use crate::avm2::value::Value;
 use crate::avm2::vtable::{VTable, VTableInitError};
 use crate::context::UpdateContext;
 use crate::string::{AvmString, WString};
+use crate::tag_utils::SwfMovie;
 use bitflags::bitflags;
 use fnv::FnvHashMap;
 use gc_arena::barrier::unlock;
 use gc_arena::lock::{OnceLock, RefLock};
 use gc_arena::{Collect, Gc, Lock, Mutation};
+use swf::CharacterId;
 use swf::avm2::types::Trait as AbcTrait;
 
 use std::cell::{Cell, Ref};
@@ -176,6 +178,9 @@ pub struct ClassData<'gc> {
     #[collect(require_static)]
     builtin_type: Cell<Option<BuiltinType>>,
 
+    /// SymbolClass binding, owned by the class rather than a global strong root.
+    symbol: Lock<Option<(SwfMovie<'gc>, CharacterId)>>,
+
     cell: RefLock<ClassDataMut<'gc>>,
 }
 
@@ -233,6 +238,7 @@ impl<'gc> ClassData<'gc> {
             custom_constructor: None,
             linked_class: Lock::new(ClassLink::Unlinked),
             builtin_type: Cell::new(None),
+            symbol: Lock::new(None),
             cell: RefLock::new(ClassDataMut {
                 applications: FnvHashMap::default(),
                 class_objects: Vec::new(),
@@ -244,6 +250,24 @@ impl<'gc> ClassData<'gc> {
 impl<'gc> Class<'gc> {
     pub fn as_ptr(self) -> *const () {
         Gc::as_ptr(self.0).cast()
+    }
+
+    /// The first SymbolClass binding wins, as it does in Flash Player.
+    pub fn class_symbol(self) -> Option<(SwfMovie<'gc>, CharacterId)> {
+        self.0.symbol.get()
+    }
+
+    pub fn set_class_symbol(self, mc: &Mutation<'gc>, movie: SwfMovie<'gc>, symbol: CharacterId) {
+        if let Some((old_movie, old_symbol)) = self.class_symbol() {
+            if SwfMovie::ptr_eq(&movie, &old_movie) && symbol != old_symbol {
+                tracing::warn!(
+                    "Tried to overwrite class {:?} id={:?} with symbol id={:?} from same movie",
+                    self, old_symbol, symbol,
+                );
+            }
+            return;
+        }
+        unlock!(Gc::write(mc, self.0), ClassData, symbol).set(Some((movie, symbol)));
     }
 
     /// Create an unlinked class from its name, superclass, and traits.
@@ -1215,4 +1239,45 @@ pub enum BuiltinType {
 
     // Any script `global` class
     ScriptTraits,
+}
+
+#[cfg(test)]
+mod symbol_lifetime_tests {
+    use super::{Class, Namespace, QName};
+    use crate::string::AvmString;
+    use crate::tag_utils::{SwfMovie, SwfMovieData, SwfMovieWeak};
+    use gc_arena::{Arena, Collect, Rootable};
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct Root<'gc> {
+        class: Option<Class<'gc>>,
+        movie: Option<SwfMovieWeak<'gc>>,
+    }
+
+    #[test]
+    fn symbol_class_keeps_its_movie_alive_until_the_class_is_unreachable() {
+        let mut arena = Arena::<Rootable![Root<'_>]>::new(|_| Root {
+            class: None,
+            movie: None,
+        });
+        arena.mutate_root(|mc, root| {
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let other = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let name = QName::new(Namespace::any(), AvmString::new_utf8(mc, "asset"));
+            let class = Class::custom_new(name, None, None, Box::new([]), mc);
+            class.set_class_symbol(mc, movie, 1);
+            class.set_class_symbol(mc, other, 2);
+            let (bound_movie, id) = class.class_symbol().unwrap();
+            assert!(SwfMovie::ptr_eq(&bound_movie, &movie));
+            assert_eq!(id, 1);
+            root.movie = Some(movie.downgrade());
+            root.class = Some(class);
+        });
+        arena.finish_cycle();
+        arena.mutate(|mc, root| assert!(root.movie.unwrap().upgrade(mc).is_some()));
+        arena.mutate_root(|_, root| root.class = None);
+        arena.finish_cycle();
+        arena.mutate(|mc, root| assert!(root.movie.unwrap().upgrade(mc).is_none()));
+    }
 }

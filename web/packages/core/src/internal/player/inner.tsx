@@ -10,7 +10,6 @@ import {
     UnmuteOverlay,
     URLLoadOptions,
     WindowMode,
-    BfcacheBehavior,
 } from "../../public/config/index.js";
 import { MovieMetadata, ReadyState } from "../../public/player/index.js";
 import { ruffleShadowTemplate } from "../ui/shadow-template.js";
@@ -2217,15 +2216,8 @@ export class InnerPlayer {
      * Inform the user that the browser restored the file from the back/forward cache.
      */
     protected displayRestoredFromBfcacheMessage(): void {
-        // Do not display the message if another one is already shown or website opted out.
-        if (
-            this.container.querySelector("#message-overlay") !== null ||
-            this.loadedConfig?.bfcacheBehavior === BfcacheBehavior.Restore
-        ) {
-            return;
-        }
-        if (this.loadedConfig?.bfcacheBehavior === BfcacheBehavior.Reload) {
-            this.reload();
+        // Do not display the message if another one is already shown.
+        if (this.container.querySelector("#message-overlay") !== null) {
             return;
         }
         const message = textAsParagraphs("message-restored-from-bfcache");

@@ -91,6 +91,10 @@ impl WebAudioBackend {
 impl AudioBackend for WebAudioBackend {
     impl_audio_mixer_backend!(mixer);
 
+    fn tick(&mut self) {
+        self.mixer.collect_pending_unloads();
+    }
+
     fn play(&mut self) {
         let _ = self.context.resume();
     }

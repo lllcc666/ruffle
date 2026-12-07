@@ -6,6 +6,7 @@ param(
     [string]$DeliverName = '',
     [string]$RuntimeDir = '',
     [string]$ClientDir = 'D:\new-molehero\Client',
+    [switch]$LocalBuild,
     [switch]$RunTests,
     [switch]$SkipTests, # Compatibility: tests are skipped by default.
     [switch]$VerifyGameInputs,
@@ -16,24 +17,41 @@ $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $rtRoot = Join-Path $repo 'runtime/native'
 
+if ($LocalBuild -and ($RunId -or $Commit -or $RuntimeDir)) { throw 'LocalBuild cannot be combined with RunId, Commit or RuntimeDir.' }
 if ($RunId -and $RuntimeDir) { throw 'Use either -RunId or -RuntimeDir.' }
-if ($RunId) {
+if ($LocalBuild) {
+    $p = @{}; if ($KeepOldRuntimes) { $p.KeepOld = $true }
+    $inst = & (Join-Path $PSScriptRoot 'build-local-runtime.ps1') @p
+    $Commit = $inst.RecipeCommit; $RuntimeDir = $inst.RuntimeDir
+} elseif ($RunId) {
     $p = @{ RunId = $RunId }; if ($Commit) { $p.Commit = $Commit }; if ($KeepOldRuntimes) { $p.KeepOld = $true }
     $inst = & (Join-Path $PSScriptRoot 'install-actions-build.ps1') @p
     $Commit = $inst.RecipeCommit
-} elseif ($RuntimeDir) {
-    $runtime = Get-Item -LiteralPath $RuntimeDir
-    if (-not $runtime.PSIsContainer -or $runtime.Name -notmatch '^[0-9a-fA-F]{40}$') { throw 'RuntimeDir must be an installed <40-hex-commit> directory.' }
-    if ($Commit -and $Commit -ine $runtime.Name) { throw 'RuntimeDir does not match Commit.' }
-    $Commit = $runtime.Name; $RuntimeDir = $runtime.FullName
-} elseif (-not $Commit) {
-    $dirs = @(Get-ChildItem -LiteralPath $rtRoot -Directory | Where-Object { $_.Name -match '^[0-9a-f]{40}$' })
+} elseif (-not $Commit -and -not $RuntimeDir) {
+    $dirs = @(Get-ChildItem -LiteralPath $rtRoot -Directory | Where-Object { $_.Name -match '^([0-9a-f]{40}|local-[0-9a-f]{7,40})$' })
     if ($dirs.Count -ne 1) { throw "Specify -Commit, -RunId or -RuntimeDir (found $($dirs.Count) runtimes in $rtRoot)." }
-    $Commit = $dirs[0].Name
+    $RuntimeDir = $dirs[0].FullName
 }
-
+if ($RuntimeDir) {
+    $runtime = Get-Item -LiteralPath $RuntimeDir
+    if (-not $runtime.PSIsContainer) { throw 'RuntimeDir must be an installed runtime directory.' }
+    if ($runtime.Name -match '^[0-9a-fA-F]{40}$') {
+        $directoryCommit = $runtime.Name
+    } elseif ($runtime.Name -match '^local-([0-9a-fA-F]{7,40})$') {
+        $shortCommit = $Matches[1]
+        $provenance = Get-Content -Raw -LiteralPath (Join-Path $runtime.FullName 'provenance.json') | ConvertFrom-Json
+        if ($provenance.source_mode -cne 'direct-local' -or $provenance.recipe_commit -notmatch '^[0-9a-f]{40}$' -or
+            -not $provenance.recipe_commit.StartsWith($shortCommit, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Invalid local runtime provenance.'
+        }
+        $directoryCommit = $provenance.recipe_commit
+    } else { throw 'RuntimeDir must be a 40-hex or local-<short-commit> runtime directory.' }
+    if ($Commit -and $Commit -ine $directoryCommit) { throw 'RuntimeDir does not match Commit.' }
+    $Commit = $directoryCommit; $RuntimeDir = $runtime.FullName
+}
 if ($Commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Commit must be a 40-digit hexadecimal SHA.' }
 if (-not $RuntimeDir) { $RuntimeDir = Join-Path $rtRoot $Commit }
+
 if (-not $DeliverName) { $DeliverName = "摩尔勇士桌面版-字体清晰度与性能工作流优化-$($Commit.Substring(0, 8).ToLowerInvariant()).exe" }
 if ($DeliverName -and ([IO.Path]::GetFileName($DeliverName) -cne $DeliverName -or $DeliverName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0)) {
     throw 'DeliverName must be a standalone file name.'
@@ -57,7 +75,8 @@ if ($RunTests) {
     & (Join-Path $repo 'launcher/client/tests/run-webview2-fixture.ps1'); if ($LASTEXITCODE -ne 0) { throw 'webview2_fixture failed' }
 }
 
-$rtExe = Join-Path $RuntimeDir 'ruffle-molehero-native-v0.8.0-win64.exe'
+$rtExe = Join-Path $RuntimeDir 'ruffle.exe'
+if (-not (Test-Path -LiteralPath $rtExe -PathType Leaf)) { $rtExe = Join-Path $RuntimeDir 'ruffle-molehero-native-v0.8.0-win64.exe' }
 $rtSha = (Get-FileHash -LiteralPath $rtExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $buildName = 'desktop-de2bf33f'; $buildDir = Join-Path $repo "build/$buildName"
 $wv2Sdk = (Resolve-Path (Join-Path $repo 'tools/dependencies/webview2-1.0.3595.46')).Path
@@ -83,7 +102,7 @@ $artDir = Join-Path $repo 'artifacts'; [void][IO.Directory]::CreateDirectory($ar
 $artExe = Join-Path $artDir 'MoleHeroDesktop.exe'; [IO.File]::Copy($builtExe, $artExe, $true)
 
 if (-not $KeepOldRuntimes) {
-    Get-ChildItem -LiteralPath $rtRoot -Directory | Where-Object { $_.Name -match '^[0-9a-f]{40}$' -and $_.Name -ne $Commit } | ForEach-Object {
+    Get-ChildItem -LiteralPath $rtRoot -Directory | Where-Object { $_.Name -match '^([0-9a-f]{40}|local-[0-9a-f]{7,40})$' -and $_.FullName -ine $RuntimeDir } | ForEach-Object {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force
     }
 }
