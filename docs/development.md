@@ -43,6 +43,10 @@ git fetch origin molehero --depth=1
 
    [预演脚本](../tools/validate-ruffle-patches.ps1) 使用固定目录 `build/ruffle-patch-check`，结束时自动清理。需要继续运行 GPU 像素夹具时可加 `-KeepSource`；测试结束后必须清理 `build/ruffle-patch-check`。
 
+   **协作与编译预算**：遵循 [多代理高效协作与编译预算铁律](../AGENTS.md#5-多代理高效协作与编译预算铁律)。多补丁或跨目录修改先并行只改源码，再由专职构建代理执行 1 次合并编译测试、1 次导出和 1 次校验；全轮最多 1 次合并 `cargo test`，仅修复编译或断言报错后复跑报错项，基线哈希只在补丁导出后核算一次。
+
+   **中断止损与先停后换**：替代或接管运行中子代理前，必须先调用 `interrupt_agent`，并经 `delegate_status` 确认其 `ended` 且租约释放，严禁凭推断启动重叠写代理；巡检无实质进展时第 1 次直接纠偏收口，第 2 次直接中断并切换 0 历史轻量代理接管。
+
    **本地快速 `cargo check` / 单元测试（固定缓存原地复用）**：
 
    ```powershell

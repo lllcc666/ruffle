@@ -87,7 +87,7 @@ index d5c5a71..dc65156 100644
      match &face.source {
          fontdb::Source::File(path) => load_font_from_file(
 diff --git a/desktop/src/main.rs b/desktop/src/main.rs
-index 4a89f2a..ca8a968 100644
+index 4a89f2a..3171c41 100644
 --- a/desktop/src/main.rs
 +++ b/desktop/src/main.rs
 @@ -141,19 +141,72 @@ fn panic_hook(info: &PanicHookInfo) {
@@ -167,19 +167,20 @@ index 4a89f2a..ca8a968 100644
          let _ = file.flush();
      }
      std::process::exit(101);
-@@ -195,7 +248,14 @@ fn main() -> Result<(), Error> {
+@@ -195,8 +248,14 @@ fn main() -> Result<(), Error> {
  
      // [NA] `_guard` cannot be `_` or it'll immediately drop
      // https://docs.rs/tracing-appender/latest/tracing_appender/non_blocking/index.html
 -    let (non_blocking_file, _file_guard) = tracing_appender::non_blocking(File::create(log_path)?);
+-    let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
 +    // Append rather than truncate: the log used to describe only the last session, so a
 +    // comparison against the run that showed the problem was impossible.
-+    let (non_blocking_file, _file_guard) = tracing_appender::non_blocking(
-+        std::fs::OpenOptions::new()
-+            .create(true)
-+            .append(true)
-+            .open(log_path)?,
-+    );
-     let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
++    let (non_blocking_file, _file_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
++        .buffered_lines_limit(4096)
++        .finish(std::fs::OpenOptions::new().create(true).append(true).open(log_path)?);
++    let (non_blocking_stdout, _stdout_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
++        .buffered_lines_limit(4096)
++        .finish(std::io::stdout());
  
      let env_filter = tracing_subscriber::EnvFilter::builder().parse_lossy(
+         env::var("RUST_LOG")

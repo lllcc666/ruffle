@@ -223,6 +223,12 @@ bool PreparePreferences(const fs::path& dir, std::wstring& err) {
     return ok;
 }
 
+bool PrepareRuntime(const fs::path& state, const fs::path& saves, std::wstring& err) {
+    return ExtractResource(1001, state / L"runtime" / kRuntimeSha / L"runtime.exe", kRuntimeSha, err) &&
+           PreparePreferences(state / L"config", err) &&
+           EnsureDirectory(state / L"cache" / L"log", err) && EnsureDirectory(saves, err);
+}
+
 std::wstring ResourceText(WORD id) {
     const HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
     const DWORD len = res ? SizeofResource(nullptr, res) : 0;
@@ -279,11 +285,7 @@ public:
         // Pre-verify/extract runtime in parallel with WebView2 initialization.
         prewarm_ = std::thread([this, st = state_, sv = saves_]() {
             std::wstring e;
-            prewarmOk_ = ExtractResource(1001, st / L"runtime" / kRuntimeSha / L"runtime.exe", kRuntimeSha, e) &&
-                         PreparePreferences(st / L"config", e) &&
-                         EnsureDirectory(st / L"cache" / L"log", e) &&
-                         EnsureDirectory(sv, e);
-            if (!prewarmOk_) prewarmErr_ = std::move(e);
+            prewarmOk_ = PrepareRuntime(st, sv, e);
         });
 
         WNDCLASSEXW cls{sizeof(cls), 0, WindowProc, 0, 0, inst, LoadIconW(nullptr, IDI_APPLICATION),
@@ -318,7 +320,6 @@ private:
     DWORD processId_ = 0;
     std::thread prewarm_;
     bool prewarmOk_ = false;
-    std::wstring prewarmErr_;
     ShellNavigationGuard nav_;
     bool navReady_ = false, vpReady_ = false, stopping_ = false, closing_ = false, restart_ = false, launched_ = false;
     ULONGLONG stopTime_ = 0;
@@ -540,11 +541,8 @@ private:
         const fs::path rt = state_ / L"runtime" / kRuntimeSha / L"runtime.exe";
         const fs::path cfg = state_ / L"config", cache = state_ / L"cache";
         JoinPrewarm();
-        if (!prewarmOk_) {
-            if (!ExtractResource(1001, rt, kRuntimeSha, err) || !PreparePreferences(cfg, err) ||
-                !EnsureDirectory(cache / L"log", err) || !EnsureDirectory(saves_, err)) {
-                PostStatus(L"error", err); return;
-            }
+        if (!prewarmOk_ && !PrepareRuntime(state_, saves_, err)) {
+            PostStatus(L"error", err); return;
         }
         prewarmOk_ = false; // Re-verify on any future manual restart.
         WriteSessionBanner(cache / L"log");
@@ -555,7 +553,7 @@ private:
         if (!job || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &lim, sizeof(lim))) {
             PostStatus(L"error", L"无法创建游戏运行环境：" + SystemMessage(GetLastError())); return;
         }
-        std::wstring cmd = QuoteArg(rt.wstring()) + L" --no-gui --graphics dx12 --storage disk --config " + QuoteArg(cfg.wstring()) +
+        std::wstring cmd = QuoteArg(rt.wstring()) + L" --no-gui --graphics dx12 --frame-rate 30 --storage disk --config " + QuoteArg(cfg.wstring()) +
             L" --cache-directory " + QuoteArg(cache.wstring()) + L" --save-directory " + QuoteArg(saves_.wstring()) +
             L" --tcp-connections allow --filesystem-access-mode deny " + QuoteArg(movie_.wstring());
         auto env = ChildEnv(viewport_, cache / L"log" / L"runtime-panic.log");

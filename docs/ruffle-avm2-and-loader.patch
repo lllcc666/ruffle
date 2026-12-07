@@ -13,7 +13,7 @@ index cdce466..70cf2a1 100644
                  let id = match get_or_create_object_id(o, object_table, amf_version) {
                      Ok(id) => id,
 diff --git a/core/src/avm2/dynamic_map.rs b/core/src/avm2/dynamic_map.rs
-index 6a0c92a..6e637f0 100644
+index 6a0c92a..41668f7 100644
 --- a/core/src/avm2/dynamic_map.rs
 +++ b/core/src/avm2/dynamic_map.rs
 @@ -1,11 +1,11 @@
@@ -58,10 +58,22 @@ index 6a0c92a..6e637f0 100644
  }
  
  /// A HashMap designed for dynamic properties on an object.
-@@ -113,6 +134,24 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+@@ -113,6 +134,36 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
          None
      }
  
++    /// Release values without moving buckets or invalidating an active enumeration.
++    pub fn clear_values_where(&mut self, mut predicate: impl FnMut(&K) -> bool, empty: V)
++    where
++        V: Clone,
++    {
++        for (key, property) in self.table.iter_mut() {
++            if predicate(key) {
++                property.value = empty.clone();
++            }
++        }
++    }
++
 +    /// Insert a weak-dictionary pair, pruning only if a new entry needs space.
 +    pub fn insert_with_pruning(&mut self, key: K, new_value: V, mut retain: impl FnMut(&K) -> bool) {
 +        if self.table.len() == self.table.capacity() {
@@ -83,6 +95,34 @@ index 6a0c92a..6e637f0 100644
      pub fn insert(&mut self, key: K, new_value: V) {
          let hash = self.hash_key(&key);
  
+@@ -233,6 +284,27 @@ mod tests {
+ 
+     use super::DynamicMap;
+ 
++    #[test]
++    fn clearing_dead_values_preserves_enumeration_and_drops_values() {
++        let heavy = std::rc::Rc::new(());
++        let weak = std::rc::Rc::downgrade(&heavy);
++        let mut map = DynamicMap::new();
++        map.insert(1, Some(heavy));
++        map.insert(2, Some(std::rc::Rc::new(())));
++        let first = map.next(0).unwrap();
++        let first_key = *map.key_at(first).unwrap();
++        let next_before = map.next(first).unwrap();
++        let second_key = *map.key_at(next_before).unwrap();
++        let first = map.next(0).unwrap();
++        map.clear_values_where(|key| *key == 1, None);
++        assert!(weak.upgrade().is_none());
++        assert_eq!(*map.key_at(first).unwrap(), first_key);
++        let next = map.next(first).unwrap();
++        assert_eq!(*map.key_at(next).unwrap(), second_key);
++        assert!(map.get(&1).unwrap().value.is_none());
++        assert!(map.get(&2).unwrap().value.is_some());
++    }
++
+     #[test]
+     fn test_dynamic_map() {
+         let mut map: DynamicMap<&'static str, i32> = DynamicMap::new();
 diff --git a/core/src/avm2/error.rs b/core/src/avm2/error.rs
 index 198f618..93f9e89 100644
 --- a/core/src/avm2/error.rs
@@ -541,7 +581,7 @@ index ff146c5..7ae94e6 100644
      pub fn as_dispatch_mut(&self, mc: &Mutation<'gc>) -> Option<RefMut<'_, DispatchList<'gc>>> {
          self.as_dispatch_object().map(|o| o.dispatch_mut(mc))
 diff --git a/core/src/avm2/object/dictionary_object.rs b/core/src/avm2/object/dictionary_object.rs
-index 095b4c0..71d877c 100644
+index 095b4c0..5a85679 100644
 --- a/core/src/avm2/object/dictionary_object.rs
 +++ b/core/src/avm2/object/dictionary_object.rs
 @@ -2,12 +2,12 @@
@@ -559,7 +599,7 @@ index 095b4c0..71d877c 100644
  use gc_arena::{Collect, Gc, GcWeak, Mutation};
  use ruffle_common::utils::HasPrefixField;
  
-@@ -18,7 +18,14 @@ pub fn dictionary_allocator<'gc>(
+@@ -18,7 +18,15 @@ pub fn dictionary_allocator<'gc>(
  ) -> Result<Object<'gc>, Error<'gc>> {
      let base = ScriptObjectData::new(class);
  
@@ -569,23 +609,27 @@ index 095b4c0..71d877c 100644
 +        DictionaryObjectData {
 +            base,
 +            weak_keys: Cell::new(false),
++            weak_writes: Cell::new(0),
 +        },
 +    ))
 +    .into())
  }
  
  /// An object that allows associations between objects and values.
-@@ -48,32 +55,60 @@ impl fmt::Debug for DictionaryObject<'_> {
+@@ -48,32 +56,75 @@ impl fmt::Debug for DictionaryObject<'_> {
  pub struct DictionaryObjectData<'gc> {
      /// Base script object
      base: ScriptObjectData<'gc>,
 +    #[collect(require_static)]
 +    weak_keys: Cell<bool>,
++    #[collect(require_static)]
++    weak_writes: Cell<u8>,
  }
  
  impl<'gc> DictionaryObject<'gc> {
 +    pub fn init_weak_keys(self, mc: &Mutation<'gc>) {
 +        self.0.weak_keys.set(true);
++        self.0.weak_writes.set(0);
 +        // Flash installs a fresh weak table, including for a subclass that
 +        // wrote properties before calling its Dictionary constructor.
 +        *self.base().values_mut(mc) = DynamicMap::new();
@@ -625,6 +669,18 @@ index 095b4c0..71d877c 100644
 +            values.insert_with_pruning(key, value, |key| {
 +                !matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none())
 +            });
++            let writes = self.0.weak_writes.get() + 1;
++            if writes == 64 {
++                self.0.weak_writes.set(0);
++                // Keeping the dead key as a tombstone preserves active enumeration
++                // indices; capacity pruning and enumeration remove it later.
++                values.clear_values_where(
++                    |key| matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none()),
++                    Value::Undefined,
++                );
++            } else {
++                self.0.weak_writes.set(writes);
++            }
 +        } else {
 +            values.insert(key, value);
 +        }
@@ -642,7 +698,7 @@ index 095b4c0..71d877c 100644
      }
  }
  
-@@ -92,15 +127,65 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
+@@ -92,15 +143,65 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
      ) {
      }
  
@@ -751,8 +807,133 @@ index a4485ef..4069ed8 100644
              DynamicKey::Uint(val) => Value::Number(*val as f64),
          })
      }
+diff --git a/core/src/display_object.rs b/core/src/display_object.rs
+index 2425006..c02f8aa 100644
+--- a/core/src/display_object.rs
++++ b/core/src/display_object.rs
+@@ -1953,6 +1953,7 @@ pub trait TDisplayObject<'gc>:
+     /// Set the parent of this display object.
+     #[no_dynamic]
+     fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
++        context.frame_work.mark_all_dirty();
+         let had_parent = self.parent().is_some();
+         let write = Gc::write(context.gc(), self.base());
+         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
+diff --git a/core/src/display_object/avm2_button.rs b/core/src/display_object/avm2_button.rs
+index b7cfc01..4a52754 100644
+--- a/core/src/display_object/avm2_button.rs
++++ b/core/src/display_object/avm2_button.rs
+@@ -281,6 +281,7 @@ impl<'gc> Avm2Button<'gc> {
+ 
+     /// Change the rendered state of the button.
+     pub fn set_state(self, context: &mut UpdateContext<'gc>, state: ButtonState) {
++        context.frame_work.mark_all_dirty();
+         self.invalidate_cached_bitmap();
+         self.0.state.set(state);
+ 
+@@ -333,6 +334,7 @@ impl<'gc> Avm2Button<'gc> {
+         state: swf::ButtonState,
+         child: Option<DisplayObject<'gc>>,
+     ) {
++        context.frame_work.mark_all_dirty();
+         let child_was_on_stage = child.map(|c| c.is_on_stage(context)).unwrap_or(false);
+         let old_state_child = self.get_state_child(state);
+         let is_cur_state = swf::ButtonState::from(self.0.state.get()) == state;
+@@ -434,10 +436,12 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+         _instantiated_by: Instantiator,
+         _run_frame: bool,
+     ) {
++        context.frame_work.mark_all_dirty();
+         self.set_default_instance_name(context);
+     }
+ 
+     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
++        context.frame_work.mark_all_dirty();
+         for state in self.all_state_children(false) {
+             state.enter_frame(context);
+         }
+@@ -525,6 +529,7 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+                 self.set_state(context, ButtonState::Up);
+ 
+                 if has_movie_clip_state && self.movie().version() > 9 {
++                    context.frame_work.mark_scripts_dirty();
+                     self.0.weird_framescript_order.set(true);
+ 
+                     let stage = context.stage;
+diff --git a/core/src/display_object/container.rs b/core/src/display_object/container.rs
+index 6e53763..11e07f4 100644
+--- a/core/src/display_object/container.rs
++++ b/core/src/display_object/container.rs
+@@ -210,6 +210,7 @@ pub trait TDisplayObjectContainer<'gc>:
+         child: DisplayObject<'gc>,
+         depth: Depth,
+     ) -> Option<DisplayObject<'gc>> {
++        context.frame_work.mark_all_dirty();
+         let removed_child = self
+             .raw_container_mut(context.gc())
+             .replace_at_depth(child, depth);
+@@ -249,6 +250,7 @@ pub trait TDisplayObjectContainer<'gc>:
+         child: DisplayObject<'gc>,
+         depth: Depth,
+     ) {
++        context.frame_work.mark_all_dirty();
+         let this: DisplayObject<'_> = (*self).into();
+         // Verify this is actually our child.
+         // TODO: This seems unnecessary (especially since AS3 MovieClips
+@@ -274,6 +276,7 @@ pub trait TDisplayObjectContainer<'gc>:
+         child: DisplayObject<'gc>,
+         index: usize,
+     ) {
++        context.frame_work.mark_all_dirty();
+         let this: DisplayObject<'_> = (*self).into();
+         let parent_changed = if let Some(old_parent) = child.parent() {
+             if !DisplayObject::ptr_eq(old_parent, this) {
+@@ -312,6 +315,7 @@ pub trait TDisplayObjectContainer<'gc>:
+     /// No changes to the depth or render lists are made by this function.
+     #[no_dynamic]
+     fn swap_at_index(&mut self, context: &mut UpdateContext<'gc>, index1: usize, index2: usize) {
++        context.frame_work.mark_all_dirty();
+         self.raw_container_mut(context.gc())
+             .swap_at_id(index1, index2);
+         let this: DisplayObject<'_> = (*self).into();
+@@ -425,6 +429,7 @@ pub trait TDisplayObjectContainer<'gc>:
+         context: &mut UpdateContext<'gc>,
+         child: DisplayObject<'gc>,
+     ) {
++        context.frame_work.mark_all_dirty();
+         debug_assert!(DisplayObject::ptr_eq(
+             child.parent().unwrap(),
+             (*self).into()
+diff --git a/core/src/display_object/loader_display.rs b/core/src/display_object/loader_display.rs
+index 94b7ee8..f17054c 100644
+--- a/core/src/display_object/loader_display.rs
++++ b/core/src/display_object/loader_display.rs
+@@ -57,6 +57,7 @@ impl<'gc> LoaderDisplay<'gc> {
+         ));
+ 
+         obj.set_placed_by_avm2_script(true);
++        activation.context.frame_work.mark_all_dirty();
+         activation.context.orphan_manager.add_orphan_obj(obj.into());
+         obj
+     }
+@@ -97,6 +98,7 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
+     }
+ 
+     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
++        context.frame_work.mark_all_dirty();
+         let skip_frame = self.base().should_skip_next_enter_frame();
+         for child in self.iter_render_list() {
+             // See MovieClip::enter_frame for an explanation of this.
+@@ -121,6 +123,7 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
+         _instantiated_by: Instantiator,
+         _run_frame: bool,
+     ) {
++        context.frame_work.mark_all_dirty();
+         self.set_default_instance_name(context);
+     }
+ 
 diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
-index efde9c2..8e4b8b5 100644
+index efde9c2..8736793 100644
 --- a/core/src/display_object/movie_clip.rs
 +++ b/core/src/display_object/movie_clip.rs
 @@ -6,7 +6,7 @@ use crate::avm1::globals::AVM_DEPTH_BIAS;
@@ -781,7 +962,23 @@ index efde9c2..8e4b8b5 100644
  use swf::extensions::ReadSwfExt;
  use swf::{ClipEventFlag, DefineBitsLossless, FrameLabelData, TagCode, UTF_8};
  
-@@ -961,12 +964,16 @@ impl<'gc> MovieClip<'gc> {
+@@ -374,6 +377,7 @@ impl<'gc> MovieClip<'gc> {
+         is_root: bool,
+         loader_info: Option<LoaderInfoObject<'gc>>,
+     ) {
++        context.frame_work.mark_all_dirty();
+         let write = Gc::write(context.gc(), self.0);
+ 
+         let movie = movie.unwrap_or_else(|| {
+@@ -923,6 +927,7 @@ impl<'gc> MovieClip<'gc> {
+                 // On all other versions, as well as in SWFv9 for gotos not to
+                 // the current frame, the goto is properly queued.
+ 
++                context.frame_work.mark_all_dirty();
+                 self.0.queued_goto.set(Some(goto_info));
+ 
+                 // If we have a frame script on that frame, add ourselves to the
+@@ -961,12 +966,16 @@ impl<'gc> MovieClip<'gc> {
      ///
      /// In AVM1, no-op gotos have no effects, so this does nothing.
      fn no_op_goto(self, context: &mut UpdateContext<'gc>) {
@@ -796,9 +993,9 @@ index efde9c2..8e4b8b5 100644
 +            goto_timer.map(|timer| duration_ns(timer.elapsed())).unwrap_or(0),
 +        );
      }
-
+ 
      pub fn current_frame(self) -> FrameNumber {
-@@ -1112,18 +1119,41 @@ impl<'gc> MovieClip<'gc> {
+@@ -1112,18 +1121,41 @@ impl<'gc> MovieClip<'gc> {
          from: FrameNumber,
          to: FrameNumber,
      ) -> Vec<(WString, FrameNumber)> {
@@ -845,23 +1042,32 @@ index efde9c2..8e4b8b5 100644
      }
  
      /// Returns the frame count defined in the header.
-@@ -1649,6 +1679,7 @@ impl<'gc> MovieClip<'gc> {
+@@ -1515,6 +1547,7 @@ impl<'gc> MovieClip<'gc> {
+         depth: Depth,
+         place_object: &swf::PlaceObject,
+     ) -> Option<DisplayObject<'gc>> {
++        context.frame_work.mark_all_dirty();
+         if self.has_child_at_depth(depth) {
+             context.avm_warning(&format!("Failed to place object at depth {depth}."));
+             return None;
+@@ -1649,6 +1682,8 @@ impl<'gc> MovieClip<'gc> {
      }
-
+ 
      fn run_goto(mut self, context: &mut UpdateContext<'gc>, frame: FrameNumber, is_implicit: bool) {
++        context.frame_work.mark_all_dirty();
 +        let goto_timer = context.slow_frame.begin_goto(false).then(Instant::now);
          if cfg!(feature = "timeline_debug") {
              tracing::debug!(
                  "[{}]: {} from frame {} to frame {}",
-@@ -1679,6 +1710,7 @@ impl<'gc> MovieClip<'gc> {
+@@ -1679,6 +1714,7 @@ impl<'gc> MovieClip<'gc> {
          // This map will maintain a map of depth -> placement commands.
          // TODO: Move this to UpdateContext to avoid allocations.
          let mut goto_commands: Vec<GotoPlaceObject<'_>> = vec![];
 +        let mut goto_depth_index = GotoDepthIndex::default();
-
+ 
          self.0.stop_audio_stream(context);
-
-@@ -1747,6 +1779,7 @@ impl<'gc> MovieClip<'gc> {
+ 
+@@ -1747,6 +1783,7 @@ impl<'gc> MovieClip<'gc> {
                              reader,
                              version,
                              &mut goto_commands,
@@ -869,7 +1075,7 @@ index efde9c2..8e4b8b5 100644
                              is_rewind,
                              index,
                          )
-@@ -1756,6 +1789,7 @@ impl<'gc> MovieClip<'gc> {
+@@ -1756,6 +1793,7 @@ impl<'gc> MovieClip<'gc> {
                          version,
                          context,
                          &mut goto_commands,
@@ -877,25 +1083,41 @@ index efde9c2..8e4b8b5 100644
                          is_rewind,
                          from_frame,
                          &mut removed_frame_scripts,
-@@ -1865,6 +1899,7 @@ impl<'gc> MovieClip<'gc> {
+@@ -1865,6 +1903,7 @@ impl<'gc> MovieClip<'gc> {
          // First, sort the goto commands in the order of execution.
          // (Maybe it'd be better to keeps this list sorted as we create it?
          // Currently `swap_remove` calls futz with the order; but we could use `remove`).
 +        drop(goto_depth_index);
          goto_commands.sort_by_key(|params| params.index);
-
+ 
          // Then, run frames for children that were created before this frame.
-@@ -1911,6 +1946,9 @@ impl<'gc> MovieClip<'gc> {
+@@ -1908,9 +1947,17 @@ impl<'gc> MovieClip<'gc> {
+             //
+             // Our queued place tags will now run at this time, too.
+             run_inner_goto_frame(context, &removed_frame_scripts, self);
++            if self.swf_version() <= 9 && self.movie().is_action_script_3() {
++                // SWF 9 skips the nested frame, but new timeline children must
++                // be constructed before this clip can run its frame script.
++                self.construct_frame(context);
++            }
          }
-
+ 
          self.assert_expected_tag_end(hit_target_frame);
 +        context.slow_frame.end_goto(
 +            goto_timer.map(|timer| duration_ns(timer.elapsed())).unwrap_or(0),
 +        );
      }
-
+ 
      fn survives_rewind(
-@@ -2186,6 +2224,7 @@ impl<'gc> MovieClip<'gc> {
+@@ -2151,6 +2198,7 @@ impl<'gc> MovieClip<'gc> {
+         callable: Option<Avm2Object<'gc>>,
+         context: &mut UpdateContext<'gc>,
+     ) {
++        context.frame_work.mark_all_dirty();
+         let current_frame = self.current_frame();
+ 
+         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
+@@ -2186,6 +2234,7 @@ impl<'gc> MovieClip<'gc> {
          version: u8,
          context: &mut UpdateContext<'gc>,
          goto_commands: &mut Vec<GotoPlaceObject<'a>>,
@@ -903,7 +1125,7 @@ index efde9c2..8e4b8b5 100644
          is_rewind: bool,
          from_frame: FrameNumber,
          removed_frame_scripts: &mut Vec<DisplayObject<'gc>>,
-@@ -2196,9 +2235,7 @@ impl<'gc> MovieClip<'gc> {
+@@ -2196,9 +2245,7 @@ impl<'gc> MovieClip<'gc> {
              reader.read_remove_object_2()
          }?;
          let depth: Depth = remove_object.depth.into();
@@ -914,12 +1136,12 @@ index efde9c2..8e4b8b5 100644
          if !is_rewind {
              // For fast-forwards, if this tag were to remove an object
              // that existed before the goto, then we can remove that child right away.
-@@ -2481,12 +2518,24 @@ impl<'gc> MovieClip<'gc> {
+@@ -2481,12 +2528,24 @@ impl<'gc> MovieClip<'gc> {
                          .avm2_domain();
-
+ 
                      let mut activation = Avm2Activation::from_domain(context, domain);
 +                    let script_timer = activation.context.slow_frame.begin_script();
-
+ 
 -                    if let Err(e) = callable.call(
 +                    let result = callable.call(
                          &mut activation,
@@ -941,7 +1163,71 @@ index efde9c2..8e4b8b5 100644
                          Avm2::uncaught_error(
                              &mut activation,
                              Some(self.into()),
-@@ -3420,6 +3469,7 @@ impl<'gc> MovieClipData<'gc> {
+@@ -2503,22 +2562,22 @@ impl<'gc> MovieClip<'gc> {
+ 
+         let goto_info = self.0.queued_goto.take();
+         if let Some(goto_info) = goto_info {
++            let no_op = goto_info.frame == self.current_frame();
+             self.goto_frame_now(context, goto_info);
+ 
+-            // In SWFv10+, the `goto_frame_now` above will trigger an inner goto
+-            // frame, which will call `construct_frame`. However, this is not
+-            // the case in SWFv9, where inner goto frames are no-ops, so we need
+-            // to manually run `construct_frame` to ensure that children are
+-            // constructed. This prevents situations such as a frame script
+-            // queued to run on this frame seeing not-yet-constructed children.
+-            if self.swf_version() <= 9 {
++            // Cross-frame SWF 9 gotos construct in `run_goto`; preserve the
++            // existing catch-up for a queued goto to the current frame.
++            if self.swf_version() <= 9 && no_op {
+                 self.construct_frame(context);
+             }
+         }
+     }
+ 
+-    fn check_has_pending_script(self) {
++    fn check_has_pending_script(self, context: &mut UpdateContext<'gc>) {
+         let has_pending_script = self.has_frame_script(self.0.current_frame.get());
++        if has_pending_script {
++            context.frame_work.mark_scripts_dirty();
++        }
+         self.set_has_pending_script(has_pending_script);
+     }
+ }
+@@ -2537,6 +2596,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+     }
+ 
+     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
++        context.frame_work.mark_all_dirty();
+         let skip_frame = self.base().should_skip_next_enter_frame();
+         //Child removals from looping gotos appear to resolve in reverse order.
+         for child in self.iter_render_list().rev() {
+@@ -2649,7 +2709,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+         if *context.frame_phase == FramePhase::Construct {
+             // Check for frame-scripts before starting the frame-script phase,
+             // to differentiate the pre-existing scripts from those introduced during frame-script phase.
+-            self.check_has_pending_script();
++            self.check_has_pending_script(context);
+         }
+     }
+ 
+@@ -2751,6 +2811,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+             // Ensure that the same clip doesn't get post-instantiated twice.
+             return;
+         }
++        context.frame_work.mark_all_dirty();
+         self.0.set_flag(MovieClipFlags::POST_INSTANTIATED, true);
+ 
+         self.set_default_instance_name(context);
+@@ -2771,6 +2832,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+     }
+ 
+     fn set_object2(self, context: &mut UpdateContext<'gc>, to: Avm2StageObject<'gc>) {
++        context.frame_work.mark_all_dirty();
+         let write = Gc::write(context.gc(), self.0);
+         unlock!(write, MovieClipData, object2).set(Some(to));
+         if self.parent().is_none() {
+@@ -3420,6 +3482,7 @@ impl<'gc> MovieClipData<'gc> {
          reader: &mut SwfStream<'a>,
          version: u8,
          goto_commands: &mut Vec<GotoPlaceObject<'a>>,
@@ -949,7 +1235,7 @@ index efde9c2..8e4b8b5 100644
          is_rewind: bool,
          index: usize,
      ) -> Result<(), Error> {
-@@ -3438,10 +3488,11 @@ impl<'gc> MovieClipData<'gc> {
+@@ -3438,10 +3501,11 @@ impl<'gc> MovieClipData<'gc> {
              tag_start,
              version,
          );
@@ -960,9 +1246,9 @@ index efde9c2..8e4b8b5 100644
              goto_commands.push(goto_place);
 +            goto_depth_index.record_push(goto_commands, |command| command.depth());
          }
-
+ 
          Ok(())
-@@ -4145,6 +4196,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+@@ -4145,6 +4209,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
          }
  
          shared.frame_labels.push((cur_frame, label.clone()));
@@ -970,7 +1256,7 @@ index efde9c2..8e4b8b5 100644
          if let std::collections::hash_map::Entry::Vacant(v) = shared.frame_labels_map.entry(label) {
              v.insert(cur_frame);
          } else {
-@@ -4182,6 +4234,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+@@ -4182,6 +4247,7 @@ impl<'gc, 'a> MovieClipShared<'gc> {
              }
          }
  
@@ -978,7 +1264,7 @@ index efde9c2..8e4b8b5 100644
          for FrameLabelData { frame_num, label } in sfl_data.frame_labels {
              let label = label.decode(reader.encoding()).into_owned();
              shared
-@@ -4719,9 +4772,16 @@ struct MovieClipShared<'gc> {
+@@ -4719,9 +4785,16 @@ struct MovieClipShared<'gc> {
      importer_movie: Option<MovieClip<'gc>>,
  }
  
@@ -995,10 +1281,10 @@ index efde9c2..8e4b8b5 100644
      frame_labels_map: HashMap<WString, FrameNumber>,
      scene_labels: Vec<Scene>,
      scene_labels_map: HashMap<WString, Scene>,
-@@ -4814,6 +4874,107 @@ impl<'gc> MovieClipShared<'gc> {
+@@ -4814,6 +4887,107 @@ impl<'gc> MovieClipShared<'gc> {
      }
  }
-
+ 
 +/// Depth lookup for a goto's pending placement commands. Small gotos stay
 +/// allocation-free; after the threshold the table remains valid across removals.
 +#[derive(Default)]

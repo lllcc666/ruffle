@@ -215,7 +215,7 @@ index 6749ad4..b027f9e 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -233,7 +233,7 @@ index 8e534ac..b136c67 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -262,7 +262,7 @@ index 1acb660..71d33d0 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -291,7 +291,7 @@ index f4ea515..ddc9e4c 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -309,7 +309,7 @@ index 7331b98..1c63a5d 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -338,7 +338,7 @@ index 39f4037..9ebd1b7 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -367,7 +367,7 @@ index be7f3d0..a5d77a1 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -396,7 +396,7 @@ index 3d853f0..59c91e5 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -414,7 +414,7 @@ index 78ac6ca..6a8b661 100644
  @group(2) @binding(1) var current_texture: texture_2d<f32>;
  @group(2) @binding(2) var texture_sampler: sampler;
 +@group(2) @binding(3) var<uniform> blend_rect: vec4<f32>;
-
+ 
  @vertex
  fn main_vertex(in: common__VertexInput) -> VertexOutput {
 -    let pos = vec4<f32>((in.position.x * 2.0) - 1.0, -(in.position.y * 2.0) + 1.0, 0.0, 1.0);
@@ -459,7 +459,7 @@ index b30fc1a..accd303 100644
      return vec4<f32>(color.rgb * color.a, color.a);
  }
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 0e6995e..dc53939 100644
+index 0e6995e..e5f0baf 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
 @@ -1,8 +1,8 @@
@@ -502,7 +502,7 @@ index 0e6995e..dc53939 100644
  /// Creates a wgpu instance with Ruffle's required configuration.
  ///
  /// This disables indirect call validation because wgpu's validation runs a compute
-@@ -68,6 +76,32 @@ pub fn create_wgpu_instance(
+@@ -68,11 +76,36 @@ pub fn create_wgpu_instance(
      })
  }
  
@@ -535,7 +535,12 @@ index 0e6995e..dc53939 100644
  pub struct WgpuRenderBackend<T: RenderTarget> {
      pub(crate) descriptors: Arc<Descriptors>,
      target: T,
-@@ -83,6 +117,49 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
+     surface: Surface,
+-    meshes: Vec<Mesh>,
+     shape_tessellator: ShapeTessellator,
+     // This is currently unused - we just store it to report in
+     // `get_viewport_dimensions`
+@@ -83,6 +116,50 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
      chunk_buffers: ChunkBuffers,
      active_frame: ActiveFrame,
      profiler: GpuProfiler,
@@ -571,16 +576,17 @@ index 0e6995e..dc53939 100644
 +    /// Frames between reports; at the game's 25 fps this is roughly half a minute.
 +    const REPORT_INTERVAL: u32 = 600;
 +
-+    fn note_frame(&self) {
-+        let frames = self.frames.fetch_add(1, Ordering::Relaxed) + 1;
++    fn note_frame(&self) -> bool {
++        let frames = self.frames.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
 +        if frames % Self::REPORT_INTERVAL != 0 {
-+            return;
++            return false;
 +        }
 +        let created = self.created.load(Ordering::Relaxed);
 +        let mib = self.bytes_created.load(Ordering::Relaxed) / (1024 * 1024);
 +        tracing::info!(
 +            "Bitmap textures after {frames} frames: {created} created ({mib} MiB); recycling disabled"
 +        );
++        true
 +    }
  }
  
@@ -593,7 +599,7 @@ index 0e6995e..dc53939 100644
 -            |descriptors: &Descriptors, dimensions: &BufferDimensions| {
 +        // The limit covers idle logical buffer bytes, not in-flight resources or
 +        // allocation overhead. Large buffers are dropped instead of kept forever.
-+        const MAX_CACHED_READBACK_BYTES: u64 = 64 * 1024 * 1024;
++        const MAX_CACHED_READBACK_BYTES: u64 = 16 * 1024 * 1024;
 +        let offscreen_buffer_pool = BufferPool::new_bounded(
 +            Box::new(|descriptors: &Descriptors, dimensions: &BufferDimensions| {
                  descriptors.device.create_buffer(&wgpu::BufferDescriptor {
@@ -612,10 +618,10 @@ index 0e6995e..dc53939 100644
          let chunk_buffers = ChunkBuffers::new(&descriptors);
 -        let active_frame = ActiveFrame::new(&descriptors);
 +        let mut active_frame = ActiveFrame::new(&descriptors);
-
+ 
          let profiler_settings = GpuProfilerSettings {
              enable_timer_queries: cfg!(feature = "profile-with-tracy"),
-@@ -267,6 +349,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -267,19 +349,27 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
          #[cfg(not(feature = "profile-with-tracy"))]
          let profiler = GpuProfiler::new(&descriptors.device, profiler_settings)?;
  
@@ -626,8 +632,8 @@ index 0e6995e..dc53939 100644
          Ok(Self {
              descriptors,
              target,
-@@ -274,12 +360,17 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
-             meshes: Vec::new(),
+             surface,
+-            meshes: Vec::new(),
              shape_tessellator: ShapeTessellator::new(),
              viewport_scale_factor: 1.0,
 -            texture_pool: TexturePool::new(),
@@ -646,10 +652,10 @@ index 0e6995e..dc53939 100644
          })
      }
  
-@@ -294,6 +385,27 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -294,6 +384,27 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
              self.shape_tessellator
                  .tessellate_shape_with_scale(shape, bitmap_source, scale);
-
+ 
 +        let mut bounds: Option<[f32; 4]> = None;
 +        let mut finite_vertices = true;
 +        for vertex in lyon_mesh.draws.iter().flat_map(|draw| &draw.vertices) {
@@ -674,15 +680,15 @@ index 0e6995e..dc53939 100644
          let mut draws = Vec::with_capacity(lyon_mesh.draws.len());
          let mut uniform_buffer = BufferBuilder::new(
              &self.descriptors.limits,
-@@ -350,6 +462,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -350,6 +461,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
              .collect();
-
+ 
          Mesh {
 +            bounds,
              draws,
              vertex_buffer,
              index_buffer,
-@@ -454,7 +567,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -454,7 +566,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          );
  
          self.viewport_scale_factor = dimensions.scale_factor;
@@ -691,7 +697,7 @@ index 0e6995e..dc53939 100644
      }
  
      fn create_context3d(
-@@ -529,7 +642,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -529,7 +641,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          shape: DistilledShape,
          bitmap_source: &dyn BitmapSource,
      ) -> ShapeHandle {
@@ -705,7 +711,7 @@ index 0e6995e..dc53939 100644
          ShapeHandle(Arc::new(mesh))
      }
  
-@@ -551,6 +670,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -551,6 +669,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          commands: CommandList,
          cache_entries: Vec<BitmapCacheEntry>,
      ) {
@@ -718,7 +724,7 @@ index 0e6995e..dc53939 100644
          let Some(frame_output) = self.target.get_next_texture() else {
              // Attempt to recreate the swap chain in this case.
              self.target.resize(
-@@ -561,11 +686,48 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -561,11 +685,48 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              return;
          };
  
@@ -768,7 +774,23 @@ index 0e6995e..dc53939 100644
                  texture.texture.width(),
                  texture.texture.height(),
                  wgpu::TextureFormat::Rgba8Unorm,
-@@ -641,8 +803,42 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -582,7 +743,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                         },
+                     ),
+                     &self.descriptors,
+-                    &self.meshes,
+                     entry.commands,
+                     &mut self.active_frame.staging_belt,
+                     &mut self.chunk_buffers,
+@@ -611,7 +771,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+                         },
+                     ),
+                     &self.descriptors,
+-                    &self.meshes,
+                     entry.commands,
+                     &mut self.active_frame.staging_belt,
+                     &mut self.chunk_buffers,
+@@ -641,8 +800,42 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              // Periodically flush GPU work to prevent OOM when many cache entries
              // accumulate (e.g. when a large container's cacheAsBitmap is skipped
              // but its hundreds of children each have their own bitmap caches).
@@ -812,7 +834,12 @@ index 0e6995e..dc53939 100644
  
          self.surface.draw_commands_and_copy_to(
              frame_output.view(),
-@@ -663,22 +859,65 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -658,27 +851,77 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+             &mut self
+                 .profiler
+                 .scope("Frame commands", &mut self.active_frame.command_encoder),
+-            &self.meshes,
+             commands,
              LayerRef::None,
              &mut self.texture_pool,
          );
@@ -828,7 +855,15 @@ index 0e6995e..dc53939 100644
 +        // The offscreen pool used to be replaced here on every frame, which threw away the
 +        // render targets the map caches had just paid for and left the pool useless for the
 +        // one workload it exists for. Its byte budget in `buffer_pool.rs` keeps it bounded.
-+        self.bitmap_stats.note_frame();
++        self.offscreen_texture_pool.advance_frame();
++        self.offscreen_buffer_pool.advance_frame();
++        self.chunk_buffers.finish_frame(&self.descriptors.device);
++        if self.bitmap_stats.note_frame() {
++            let texture_idle = self.offscreen_texture_pool.statistics().3;
++            let readback_idle = self.offscreen_buffer_pool.cached_bytes();
++            let vertex_bytes = self.chunk_buffers.vertex_buffer.size();
++            tracing::info!("GPU logical buffer bytes: texture_idle={texture_idle}, readback_idle={readback_idle}, vertices={vertex_bytes}; live resources and driver overhead excluded");
++        }
          self.profiler
              .end_frame()
              .expect("Frame should end successfully");
@@ -879,7 +914,7 @@ index 0e6995e..dc53939 100644
          let mut bitmap = bitmap.to_rgba();
  
          self.clamp_bitmap(&mut bitmap);
-@@ -689,6 +928,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -689,6 +932,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              depth_or_array_layers: 1,
          };
  
@@ -890,7 +925,7 @@ index 0e6995e..dc53939 100644
          let texture_label = create_debug_label!("Bitmap");
          let texture = self
              .descriptors
-@@ -706,23 +949,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -706,23 +953,31 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                      | wgpu::TextureUsages::RENDER_ATTACHMENT
                      | wgpu::TextureUsages::COPY_SRC,
              });
@@ -937,7 +972,7 @@ index 0e6995e..dc53939 100644
          let handle = BitmapHandle(Arc::new(Texture {
              view: texture.create_view(&Default::default()),
              texture,
-@@ -732,6 +983,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -732,6 +987,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              clamped_nearest: Default::default(),
              copy_count: Cell::new(0),
          }));
@@ -949,15 +984,15 @@ index 0e6995e..dc53939 100644
  
          Ok(handle)
      }
-@@ -764,6 +1020,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -764,6 +1024,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              depth_or_array_layers: 1,
          };
-
+ 
 +        self.active_frame.telemetry.update_texture_flush();
          self.active_frame.submit_direct(&self.descriptors);
          self.descriptors.queue.write_texture(
              wgpu::TexelCopyTextureInfo {
-@@ -797,6 +1054,83 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -797,6 +1058,83 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          quality: StageQuality,
          bounds: PixelRegion,
      ) -> Option<Box<dyn SyncHandle>> {
@@ -1041,7 +1076,7 @@ index 0e6995e..dc53939 100644
          let texture = as_texture(&handle);
  
          let extent = wgpu::Extent3d {
-@@ -804,41 +1138,132 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -804,41 +1142,130 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              height: texture.texture.height(),
              depth_or_array_layers: 1,
          };
@@ -1070,7 +1105,8 @@ index 0e6995e..dc53939 100644
 +        } else {
 +            quality
 +        };
-+
+ 
+-        let mut target = TextureTarget {
 +        // The production budget above currently selects single-sample rendering.
 +        // Explicit GPU tests override it to compare the paths under true MSAA too.
 +        #[cfg(test)]
@@ -1078,8 +1114,7 @@ index 0e6995e..dc53939 100644
 +            let _ = offscreen_quality;
 +            quality
 +        };
- 
--        let mut target = TextureTarget {
++
 +        let target = TextureTarget {
              size: extent,
              texture: texture.texture.clone(),
@@ -1142,7 +1177,6 @@ index 0e6995e..dc53939 100644
 +            let _target = surface.draw_commands(
 +                mode,
 +                &self.descriptors,
-+                &self.meshes,
 +                commands,
 +                &mut self.active_frame.staging_belt,
 +                &mut self.chunk_buffers,
@@ -1158,7 +1192,6 @@ index 0e6995e..dc53939 100644
 +                &mut self.active_frame.staging_belt,
 +                &mut self.chunk_buffers,
 +                &mut encoder,
-+                &self.meshes,
 +                commands,
 +                LayerRef::Current,
 +                &mut self.offscreen_texture_pool,
@@ -1196,7 +1229,7 @@ index 0e6995e..dc53939 100644
          Some(self.make_queue_sync_handle(target, None, handle, bounds))
      }
  
-@@ -1179,8 +1604,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -1179,8 +1606,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          handle: Box<dyn SyncHandle>,
          with_rgba: RgbaBufRead,
      ) -> Result<(), ruffle_render::error::Error> {
@@ -1211,7 +1244,7 @@ index 0e6995e..dc53939 100644
          Ok(())
      }
  }
-@@ -1264,6 +1695,8 @@ pub enum RenderTargetMode {
+@@ -1264,6 +1697,8 @@ pub enum RenderTargetMode {
      FreshWithTexture(wgpu::Texture),
      // Use the provided texture as our frame buffer, and clear it with the given color.
      ExistingWithColor(wgpu::Texture, wgpu::Color),
@@ -1220,7 +1253,7 @@ index 0e6995e..dc53939 100644
  }
  
  impl RenderTargetMode {
-@@ -1272,6 +1705,7 @@ impl RenderTargetMode {
+@@ -1272,6 +1707,7 @@ impl RenderTargetMode {
              RenderTargetMode::FreshWithColor(color) => Some(*color),
              RenderTargetMode::FreshWithTexture(_) => None,
              RenderTargetMode::ExistingWithColor(_, color) => Some(*color),
@@ -1228,7 +1261,7 @@ index 0e6995e..dc53939 100644
          }
      }
  }
-@@ -1280,6 +1714,9 @@ pub struct ActiveFrame {
+@@ -1280,6 +1716,9 @@ pub struct ActiveFrame {
      pub staging_belt: wgpu::util::StagingBelt,
      pub command_encoder: wgpu::CommandEncoder,
      draws_since_flush: u32,
@@ -1236,9 +1269,9 @@ index 0e6995e..dc53939 100644
 +    last_submit_stats: BlendSnapshot,
 +    submissions: u64,
  }
-
+ 
  impl ActiveFrame {
-@@ -1292,6 +1729,9 @@ impl ActiveFrame {
+@@ -1292,6 +1731,9 @@ impl ActiveFrame {
                  .create_command_encoder(&Default::default()),
              staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
              draws_since_flush: 0,
@@ -1247,8 +1280,8 @@ index 0e6995e..dc53939 100644
 +            submissions: 0,
          }
      }
-
-@@ -1316,32 +1756,1353 @@ impl ActiveFrame {
+ 
+@@ -1316,32 +1758,1386 @@ impl ActiveFrame {
              frame,
          );
          self.staging_belt.recall();
@@ -1256,7 +1289,7 @@ index 0e6995e..dc53939 100644
 +        self.submissions = self.submissions.saturating_add(1);
          index
      }
-
+ 
      pub fn submit_direct(&mut self, descriptors: &Descriptors) -> SubmissionIndex {
 +        let total_started = std::time::Instant::now();
          self.draws_since_flush = 0;
@@ -1423,6 +1456,39 @@ index 0e6995e..dc53939 100644
 +            )
 +            .unwrap();
 +        output
++    }
++
++    #[test]
++    #[ignore = "requires a DX12 device"]
++    fn gpu_bmpframe_scaled_negative_child_matches_full_surface() {
++        let mut backend = WgpuRenderBackend::for_offscreen(
++            (WIDTH, HEIGHT),
++            wgpu::Backends::DX12,
++            wgpu::PowerPreference::HighPerformance,
++        )
++        .expect("A DX12 device is required for this offline GPU fixture");
++        // BmpFrame supplies a 2x matrix and offset; a child starts at negative coordinates.
++        let capture = Matrix::create_box(
++            2.0, 2.0, Twips::from_pixels_i32(18), Twips::from_pixels_i32(12),
++        );
++        let mut layer = CommandList::new();
++        layer.draw_rect(color(180, 70, 40, 175), capture * rect(-7, -4, 10.0, 7.0));
++        let mut commands = CommandList::new();
++        commands.draw_rect(color(90, 150, 200, 255), rect(0, 0, WIDTH as f32, HEIGHT as f32));
++        commands.blend(layer, RenderBlendMode::Builtin(BlendMode::Multiply));
++        for quality in [StageQuality::Low, StageQuality::Medium, StageQuality::High] {
++            crate::surface::FORCE_FULL_BLENDS.with(|flag| flag.set(true));
++            let full = render(&mut backend, commands.clone(), true, quality);
++            crate::surface::FORCE_FULL_BLENDS.with(|flag| flag.set(false));
++            let before = backend.offscreen_texture_pool.telemetry.snapshot();
++            let bounded = render(&mut backend, commands.clone(), true, quality);
++            let stats = backend.offscreen_texture_pool.telemetry.snapshot().since(before);
++            assert!(stats.bounded_blends > 0, "fixture must exercise bounded blending");
++            let direct = render(&mut backend, commands.clone(), false, quality);
++            assert_eq!(bounded, full, "bounded layer differs for {quality:?}");
++            assert_eq!(direct, full, "direct draw differs for {quality:?}");
++            assert_ne!(full, initial_pixels(), "fixture must draw pixels");
++        }
 +    }
 +
 +    #[test]
@@ -2605,10 +2671,10 @@ index 0e6995e..dc53939 100644
 +    }
 +}
 diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
-index 4239845..d34437a 100644
+index 4239845..579a41e 100644
 --- a/render/wgpu/src/buffer_pool.rs
 +++ b/render/wgpu/src/buffer_pool.rs
-@@ -1,17 +1,187 @@
+@@ -1,17 +1,189 @@
  use crate::descriptors::Descriptors;
 -use crate::globals::Globals;
 -use fnv::FnvHashMap;
@@ -2625,9 +2691,10 @@ index 4239845..d34437a 100644
  
 +// Bounds idle logical bytes plus reserved idle-cache slots for borrowed textures.
 +// This is not a limit on live textures, GPU references, or driver allocation overhead.
-+pub(crate) const MAX_CACHED_TEXTURE_BYTES: u64 = 192 * 1024 * 1024;
++pub(crate) const MAX_CACHED_TEXTURE_BYTES: u64 = 64 * 1024 * 1024;
 +const MAX_TEXTURE_KEYS: usize = 512;
 +const MAX_GLOBALS_KEYS: usize = 128;
++const MAX_IDLE_FRAMES: u64 = 180;
 +
 +#[derive(Debug)]
 +struct TextureCacheBudget {
@@ -2695,7 +2762,8 @@ index 4239845..d34437a 100644
 +        .expect("Texture pool must have a budget");
 +    let mut available = pool.available.available.lock().expect("Pool lock poisoned");
 +    while shared.cached_bytes > target_cached {
-+        let Some(item) = available.pop() else { break };
++        let Some(idle) = available.pop() else { break };
++        let item = idle.item;
 +        let bytes = charge
 +            .bytes_for(&item)
 +            .expect("Cached texture must have a known size");
@@ -2801,7 +2869,7 @@ index 4239845..d34437a 100644
  }
  
  impl TexturePool {
-@@ -19,6 +189,67 @@ impl TexturePool {
+@@ -19,6 +191,78 @@ impl TexturePool {
          Default::default()
      }
  
@@ -2857,6 +2925,17 @@ index 4239845..d34437a 100644
 +        )
 +    }
 +
++    /// Advance all shared texture buckets once per presented frame.
++    pub(crate) fn advance_frame(&mut self) {
++        let expired = {
++            let pools = self.pools.lock().expect("Texture pools lock poisoned");
++            pools.iter().flat_map(|(_, pool)| pool.available.advance_frame()).collect::<Vec<_>>()
++        };
++        self.evicted_textures = self.evicted_textures.saturating_add(expired.len() as u64);
++        // Drop GPU handles after the pools, budget and entry locks have been released.
++        drop(expired);
++    }
++
 +    pub(crate) fn note_streamed_surface(&mut self, segments: usize) {
 +        self.streamed_surfaces += 1;
 +        self.streamed_segments += segments as u64;
@@ -2869,7 +2948,7 @@ index 4239845..d34437a 100644
      pub fn get_texture(
          &mut self,
          descriptors: &Descriptors,
-@@ -33,53 +264,134 @@ impl TexturePool {
+@@ -33,53 +277,135 @@ impl TexturePool {
              format,
              sample_count,
          };
@@ -2925,7 +3004,8 @@ index 4239845..d34437a 100644
 +                    .available
 +                    .lock()
 +                    .expect("Pool lock poisoned")
-+                    .pop();
++                    .pop()
++                    .map(|idle| idle.item);
 +                let reserved = if reused.is_some() {
 +                    shared.cached_bytes = shared
 +                        .cached_bytes
@@ -3046,17 +3126,17 @@ index 4239845..d34437a 100644
      }
  }
  
-@@ -93,8 +405,7 @@ struct TextureKey {
-
+@@ -93,8 +419,7 @@ struct TextureKey {
+ 
  #[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
  struct GlobalsKey {
 -    viewport_width: u32,
 -    viewport_height: u32,
 +    view: ViewRegion,
  }
-
+ 
  pub trait BufferDescription: Clone + Debug {
-@@ -120,6 +431,119 @@ impl BufferDescription for AlwaysCompatible {
+@@ -120,6 +445,147 @@ impl BufferDescription for AlwaysCompatible {
      }
  }
  
@@ -3076,8 +3156,14 @@ index 4239845..d34437a 100644
 +    }
 +}
 +
++struct Idle<T> {
++    item: T,
++    returned_at: u64,
++}
++
 +struct PoolInner<T> {
-+    available: Mutex<Vec<T>>,
++    available: Mutex<Vec<Idle<T>>>,
++    frame: AtomicU64,
 +    budget: Option<PoolBudget<T>>,
 +}
 +
@@ -3086,7 +3172,7 @@ index 4239845..d34437a 100644
 +    // Unbudgeted buffer pools use only the pool lock.
 +    fn with_available<R>(
 +        &self,
-+        f: impl FnOnce(&mut Vec<T>, Option<(&mut TextureCacheBudget, &PoolBudget<T>)>) -> R,
++        f: impl FnOnce(&mut Vec<Idle<T>>, Option<(&mut TextureCacheBudget, &PoolBudget<T>)>) -> R,
 +    ) -> R {
 +        if let Some(budget) = &self.budget {
 +            let mut shared = budget.shared.lock().expect("Texture budget lock poisoned");
@@ -3098,10 +3184,32 @@ index 4239845..d34437a 100644
 +        }
 +    }
 +
++    fn advance_frame(&self) -> Vec<T> {
++        let frame = self.frame.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
++        self.with_available(|available, mut budget| {
++            let mut expired = Vec::new();
++            let mut index = 0;
++            while index < available.len() {
++                if frame.wrapping_sub(available[index].returned_at) >= MAX_IDLE_FRAMES {
++                    let item = available.swap_remove(index).item;
++                    if let Some((shared, charge)) = budget.as_mut()
++                        && let Some(bytes) = charge.bytes_for(&item)
++                    {
++                        shared.cached_bytes = shared.cached_bytes.checked_sub(bytes).expect("Pool charge underflow");
++                    }
++                    expired.push(item);
++                } else {
++                    index += 1;
++                }
++            }
++            expired
++        })
++    }
++
 +    #[cfg(test)]
 +    fn evict_one_idle(&self) -> Option<T> {
 +        self.with_available(|available, budget| {
-+            let item = available.pop()?;
++            let item = available.pop()?.item;
 +            if let Some((shared, charge)) = budget
 +                && let Some(bytes) = charge.bytes_for(&item)
 +            {
@@ -3162,7 +3270,7 @@ index 4239845..d34437a 100644
 +                .expect("Pool reservation underflow");
 +            let bytes = available
 +                .iter()
-+                .filter_map(|item| budget.bytes_for(item))
++                .filter_map(|idle| budget.bytes_for(&idle.item))
 +                .try_fold(0u64, u64::checked_add)
 +                .expect("Pool charge overflow");
 +            shared.cached_bytes = shared
@@ -3176,13 +3284,14 @@ index 4239845..d34437a 100644
  pub struct BufferPool<Type, Description: BufferDescription> {
      available: Arc<PoolInner<(Type, Description)>>,
      constructor: Constructor<Type, Description>,
-@@ -134,7 +558,53 @@ impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Descriptio
+@@ -134,43 +600,118 @@ impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Descriptio
  impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
      pub fn new(constructor: Constructor<Type, Description>) -> Self {
          Self {
 -            available: Arc::new(Mutex::new(vec![])),
 +            available: Arc::new(PoolInner {
 +                available: Mutex::new(vec![]),
++                frame: AtomicU64::new(0),
 +                budget: None,
 +            }),
 +            constructor,
@@ -3197,6 +3306,7 @@ index 4239845..d34437a 100644
 +        Self {
 +            available: Arc::new(PoolInner {
 +                available: Mutex::new(vec![]),
++                frame: AtomicU64::new(0),
 +                budget: Some(PoolBudget {
 +                    shared,
 +                    reserved_bytes: AtomicU64::new(0),
@@ -3204,10 +3314,10 @@ index 4239845..d34437a 100644
 +                    item_bytes: None,
 +                }),
 +            }),
-+            constructor,
-+        }
-+    }
-+
+             constructor,
+         }
+     }
+ 
 +    /// Limit logical bytes of idle entries; checked-out entries are unaffected.
 +    pub fn new_bounded(
 +        constructor: Constructor<Type, Description>,
@@ -3217,6 +3327,7 @@ index 4239845..d34437a 100644
 +        Self {
 +            available: Arc::new(PoolInner {
 +                available: Mutex::new(vec![]),
++                frame: AtomicU64::new(0),
 +                budget: Some(PoolBudget {
 +                    shared: Arc::new(Mutex::new(TextureCacheBudget {
 +                        cached_bytes: 0,
@@ -3228,10 +3339,22 @@ index 4239845..d34437a 100644
 +                    item_bytes: Some(item_bytes),
 +                }),
 +            }),
-             constructor,
-         }
-     }
-@@ -144,33 +614,48 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
++            constructor,
++        }
++    }
++
++    pub(crate) fn advance_frame(&self) {
++        drop(self.available.advance_frame());
++    }
++
++    pub(crate) fn cached_bytes(&self) -> u64 {
++        self.available.budget.as_ref().map_or(0, |budget| {
++            budget.shared.lock().expect("Buffer budget lock poisoned").cached_bytes
++        })
++    }
++
+     pub fn take(
+         &self,
          descriptors: &Descriptors,
          description: Description,
      ) -> PoolEntry<Type, Description> {
@@ -3257,7 +3380,8 @@ index 4239845..d34437a 100644
 +    ) -> PoolEntry<Type, Description> {
 +        let reused = self.available.with_available(|available, budget| {
 +            let mut best: Option<(Description::Cost, usize)> = None;
-+            for (i, (_, candidate)) in available.iter().enumerate() {
++            for (i, idle) in available.iter().enumerate() {
++                let (_, candidate) = &idle.item;
 +                if let Some(cost) = description.cost_to_use(candidate) {
 +                    if best.as_ref().is_none_or(|(best_cost, _)| &cost < best_cost) {
 +                        best = Some((cost, i));
@@ -3273,7 +3397,7 @@ index 4239845..d34437a 100644
 -        } else {
 -            let item = (self.constructor)(descriptors, &description);
 +            best.map(|(_, index)| {
-+                let item = available.swap_remove(index);
++                let item = available.swap_remove(index).item;
 +                if let Some((budget, charge)) = budget
 +                    && let Some(bytes) = charge.bytes_for(&item)
 +                {
@@ -3299,7 +3423,7 @@ index 4239845..d34437a 100644
          }
      }
  }
-@@ -179,6 +664,7 @@ pub struct PoolEntry<Type, Description: BufferDescription> {
+@@ -179,6 +720,7 @@ pub struct PoolEntry<Type, Description: BufferDescription> {
      item: Option<Type>,
      description: Description,
      pool: Weak<PoolInner<(Type, Description)>>,
@@ -3307,7 +3431,7 @@ index 4239845..d34437a 100644
  }
  
  impl<Type: PartialEq, Description: BufferDescription> PartialEq for PoolEntry<Type, Description> {
-@@ -198,12 +684,47 @@ where
+@@ -198,12 +740,50 @@ where
  
  impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description> {
      fn drop(&mut self) {
@@ -3350,7 +3474,10 @@ index 4239845..d34437a 100644
 +                    None => true,
 +                };
 +                if cache {
-+                    available.push(returned.take().expect("Returned item exists"));
++                    available.push(Idle {
++                        item: returned.take().expect("Returned item exists"),
++                        returned_at: pool.frame.load(Ordering::Relaxed),
++                    });
 +                }
 +            });
 +            // A rejected resource is dropped only after both locks are released.
@@ -3358,7 +3485,7 @@ index 4239845..d34437a 100644
          }
      }
  }
-@@ -215,3 +736,581 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
+@@ -215,3 +795,604 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
          self.item.as_ref().expect("Item should exist until dropped")
      }
  }
@@ -3438,6 +3565,29 @@ index 4239845..d34437a 100644
 +        assert_eq!(budget.lock().unwrap().reserved_bytes, 0);
 +        drop(reservation);
 +        assert_eq!(budget.lock().unwrap().reserved_bytes, 0);
++    }
++
++    #[test]
++    fn idle_expiry_tracks_each_return_and_preserves_borrowed_entries() {
++        let budget = budget(32);
++        let pool = pool(&budget, Some(8));
++        let first = pool.take_with(AlwaysCompatible, |_| 1);
++        let borrowed = pool.take_with(AlwaysCompatible, |_| 2);
++        drop(first);
++        for _ in 0..179 { pool.advance_frame(); }
++        assert_eq!(cached(&budget), 8);
++        let reused = pool.take_with(AlwaysCompatible, |_| 3);
++        assert_eq!(*reused, 1);
++        drop(reused);
++        for _ in 0..179 { pool.advance_frame(); }
++        assert_eq!(cached(&budget), 8);
++        pool.advance_frame();
++        assert_eq!(cached(&budget), 0);
++        assert_eq!(*borrowed, 2);
++        drop(borrowed);
++        assert_eq!(cached(&budget), 8);
++        for _ in 0..180 { pool.advance_frame(); }
++        assert_eq!(cached(&budget), 0);
 +    }
 +
 +    #[test]
@@ -3768,7 +3918,7 @@ index 4239845..d34437a 100644
 +        assert!(Arc::ptr_eq(&first.pools, &second.pools));
 +        assert!(!Arc::ptr_eq(&first.budget, &other_renderer.budget));
 +        assert!(!Arc::ptr_eq(&first.pools, &other_renderer.pools));
-+        assert_eq!(first.budget.lock().unwrap().max_bytes, 192 * 1024 * 1024);
++        assert_eq!(first.budget.lock().unwrap().max_bytes, 64 * 1024 * 1024);
 +    }
 +
 +    #[test]
@@ -3947,7 +4097,7 @@ index b2732a3..aa49249 100644
 @@ -3,6 +3,42 @@ use bytemuck::{Pod, Zeroable};
  use ruffle_render::{matrix3d::Matrix3D, perspective_projection::PerspectiveProjection};
  use wgpu::util::DeviceExt;
-
+ 
 +/// A physical surface within its original logical viewport, in pixels.
 +#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
 +pub struct ViewRegion {
@@ -3990,7 +4140,7 @@ index b2732a3..aa49249 100644
 @@ -15,13 +51,37 @@ pub struct GlobalsUniform {
      global_matrix: [[f32; 4]; 4],
  }
-
+ 
 +fn crop_matrix(view: ViewRegion) -> Matrix3D {
 +    let width = view.width as f32;
 +    let height = view.height as f32;
@@ -4033,16 +4183,16 @@ index b2732a3..aa49249 100644
          // The global_matrix should be renamed/devided when supporting them.
 @@ -64,6 +124,11 @@ impl Globals {
          };
-
+ 
          let global_matrix = projection_matrix.multiply(&view_matrix);
 +        let global_matrix = if view == ViewRegion::full(view.full_width, view.full_height) {
 +            global_matrix
 +        } else {
 +            crop_matrix(view).multiply(&global_matrix)
 +        };
-
+ 
          let global_matrix: [[f32; 4]; 4] = bytemuck::cast(global_matrix.raw_data);
-
+ 
 @@ -94,3 +159,39 @@ impl Globals {
          &self.bind_group
      }
@@ -4133,7 +4283,7 @@ index bb2058f..8882842 100644
 --- a/render/wgpu/src/mesh.rs
 +++ b/render/wgpu/src/mesh.rs
 @@ -16,6 +16,8 @@ const GRADIENT_SIZE: usize = 256;
-
+ 
  #[derive(Debug)]
  pub struct Mesh {
 +    /// Local-space bounds of all tessellated fill and stroke vertices.
@@ -4183,10 +4333,10 @@ index bb2058f..8882842 100644
  
  #[derive(Debug)]
 diff --git a/render/wgpu/src/surface.rs b/render/wgpu/src/surface.rs
-index 7d40e07..1b185ba 100644
+index 7d40e07..277d433 100644
 --- a/render/wgpu/src/surface.rs
 +++ b/render/wgpu/src/surface.rs
-@@ -1,14 +1,18 @@
+@@ -1,14 +1,17 @@
 +mod bounds;
  pub mod buffers;
  mod chunk;
@@ -4199,13 +4349,13 @@ index 7d40e07..1b185ba 100644
  use crate::blend::ComplexBlend;
  use crate::buffer_pool::TexturePool;
  use crate::filters::FilterSource;
+-use crate::mesh::Mesh;
 +use crate::globals::ViewRegion;
- use crate::mesh::Mesh;
 +use crate::mesh::{DrawType, as_mesh};
  use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
  use crate::surface::buffers::ChunkBuffers;
  pub use crate::surface::commands::LayerRef;
-@@ -17,20 +21,209 @@ use crate::utils::run_copy_pipeline;
+@@ -17,20 +20,209 @@ use crate::utils::run_copy_pipeline;
  use crate::utils::supported_sample_count;
  use crate::{Descriptors, Pipelines};
  use chunk::{Chunk, CommandRenderer};
@@ -4218,7 +4368,7 @@ index 7d40e07..1b185ba 100644
  use tracing::instrument;
 +use wgpu::util::DeviceExt;
  use wgpu_profiler::Scope;
-
+ 
  use crate::surface::mask::MaskState;
  use chunk::ChunkBlendMode;
  
@@ -4416,7 +4566,7 @@ index 7d40e07..1b185ba 100644
      quality: StageQuality,
      sample_count: u32,
      pipelines: Arc<Pipelines>,
-@@ -59,6 +252,7 @@ impl Surface {
+@@ -59,6 +251,7 @@ impl Surface {
          let pipelines = descriptors.pipelines(sample_count, frame_buffer_format);
          Self {
              size,
@@ -4424,10 +4574,10 @@ index 7d40e07..1b185ba 100644
              quality,
              sample_count,
              pipelines,
-@@ -66,6 +260,17 @@ impl Surface {
+@@ -66,6 +259,17 @@ impl Surface {
          }
      }
-
+ 
 +    pub(crate) fn with_view(
 +        descriptors: &Descriptors,
 +        quality: StageQuality,
@@ -4442,7 +4592,31 @@ index 7d40e07..1b185ba 100644
      #[expect(clippy::too_many_arguments)]
      #[instrument(level = "debug", skip_all)]
      pub fn draw_commands_and_copy_to<'encoder, 'global: 'encoder>(
-@@ -117,10 +322,14 @@ impl Surface {
+@@ -76,7 +280,6 @@ impl Surface {
+         staging_belt: &'global mut wgpu::util::StagingBelt,
+         chunk_buffers: &'global mut ChunkBuffers,
+         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
+-        meshes: &'global Vec<Mesh>,
+         commands: CommandList,
+         layer: LayerRef<'encoder>,
+         texture_pool: &'global mut TexturePool,
+@@ -84,7 +287,6 @@ impl Surface {
+         let target = self.draw_commands(
+             render_target_mode,
+             descriptors,
+-            meshes,
+             commands,
+             staging_belt,
+             chunk_buffers,
+@@ -109,7 +311,6 @@ impl Surface {
+         &self,
+         render_target_mode: RenderTargetMode,
+         descriptors: &'encoder Descriptors,
+-        meshes: &'encoder Vec<Mesh>,
+         commands: CommandList,
+         staging_belt: &'encoder mut wgpu::util::StagingBelt,
+         chunk_buffers: &'encoder mut ChunkBuffers,
+@@ -117,10 +318,14 @@ impl Surface {
          nearest_layer: LayerRef<'encoder>,
          texture_pool: &'encoder mut TexturePool,
      ) -> CommandTarget {
@@ -4458,7 +4632,7 @@ index 7d40e07..1b185ba 100644
              self.format,
              self.sample_count,
              render_target_mode,
-@@ -128,132 +337,205 @@ impl Surface {
+@@ -128,132 +333,204 @@ impl Surface {
          );
  
          let mut mask_state = MaskState::empty();
@@ -4499,7 +4673,6 @@ index 7d40e07..1b185ba 100644
 +                staging_belt,
 +                chunk_buffers,
 +                draw_encoder,
-+                meshes,
 +                self.quality,
 +                target.width(),
 +                target.height(),
@@ -4781,7 +4954,7 @@ index 7d40e07..1b185ba 100644
                                      blend_mode,
                                      if needs_stencil {
                                          "(with stencil)"
-@@ -262,77 +544,44 @@ impl Surface {
+@@ -262,77 +539,44 @@ impl Surface {
                                      }
                                  )
                                  .as_deref(),
@@ -5321,6 +5494,122 @@ index 0000000..a1d3463
 +        );
 +    }
 +}
+diff --git a/render/wgpu/src/surface/buffers.rs b/render/wgpu/src/surface/buffers.rs
+index fb6dd27..100e0cd 100644
+--- a/render/wgpu/src/surface/buffers.rs
++++ b/render/wgpu/src/surface/buffers.rs
+@@ -8,11 +8,45 @@ use wgpu::util::StagingBelt;
+ // [NA] The higher this value is, the more memory we'll reserve - ideally we can dynamically allocate this
+ // but for now this feels reasonable
+ const MAX_TRANSFORMS_PER_CHUNK: u64 = 512;
++const MIN_VERTEX_BUFFER_SIZE: u64 = 1024;
++const VERTEX_LOW_USAGE_FRAMES: u16 = 180;
++
++#[derive(Default)]
++struct VertexUsage {
++    frame_peak: u64,
++    low_period_peak: u64,
++    low_frames: u16,
++}
++
++impl VertexUsage {
++    fn note(&mut self, size: u64) {
++        self.frame_peak = self.frame_peak.max(size);
++    }
++
++    fn finish_frame(&mut self, capacity: u64) -> Option<u64> {
++        let peak = std::mem::take(&mut self.frame_peak);
++        if capacity > MIN_VERTEX_BUFFER_SIZE && peak <= capacity / 4 {
++            self.low_frames += 1;
++            self.low_period_peak = self.low_period_peak.max(peak);
++            if self.low_frames == VERTEX_LOW_USAGE_FRAMES {
++                let size = self.low_period_peak.saturating_mul(2).max(MIN_VERTEX_BUFFER_SIZE);
++                self.low_frames = 0;
++                self.low_period_peak = 0;
++                return (size < capacity).then_some(size);
++            }
++        } else {
++            self.low_frames = 0;
++            self.low_period_peak = 0;
++        }
++        None
++    }
++}
+ 
+ pub struct ChunkBuffers {
+     pub transforms: wgpu::Buffer,
+     pub vertex_buffer: wgpu::Buffer,
+     pub bind_group: wgpu::BindGroup,
++    vertex_usage: VertexUsage,
+ }
+ 
+ pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
+@@ -33,7 +67,7 @@ impl ChunkBuffers {
+         });
+         let vertex_buffer = descriptors.device.create_buffer(&wgpu::BufferDescriptor {
+             label: create_debug_label!("Chunk vertex buffer").as_deref(),
+-            size: 1024,
++            size: MIN_VERTEX_BUFFER_SIZE,
+             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+             mapped_at_creation: false,
+         });
+@@ -51,10 +85,12 @@ impl ChunkBuffers {
+             transforms,
+             bind_group,
+             vertex_buffer,
++            vertex_usage: VertexUsage::default(),
+         }
+     }
+ 
+     pub fn ensure_vertex_buffer_fit(&mut self, device: &wgpu::Device, required_size: u64) {
++        self.vertex_usage.note(required_size);
+         if self.vertex_buffer.size() < required_size {
+             self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                 label: create_debug_label!("Chunk vertex buffer").as_deref(),
+@@ -64,6 +100,43 @@ impl ChunkBuffers {
+             });
+         }
+     }
++
++    pub(crate) fn finish_frame(&mut self, device: &wgpu::Device) {
++        if let Some(size) = self.vertex_usage.finish_frame(self.vertex_buffer.size()) {
++            self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
++                label: create_debug_label!("Chunk vertex buffer").as_deref(),
++                size,
++                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
++                mapped_at_creation: false,
++            });
++        }
++    }
++}
++
++#[cfg(test)]
++mod vertex_usage_tests {
++    use super::*;
++
++    #[test]
++    fn shrinking_uses_the_peak_of_the_full_low_usage_period() {
++        let mut usage = VertexUsage::default();
++        for i in 0..179 {
++            usage.note(if i == 50 { 1500 } else { 100 });
++            assert_eq!(usage.finish_frame(16384), None);
++        }
++        usage.note(100);
++        assert_eq!(usage.finish_frame(16384), Some(3000));
++    }
++
++    #[test]
++    fn busy_frame_resets_the_low_usage_period() {
++        let mut usage = VertexUsage::default();
++        for _ in 0..179 { assert_eq!(usage.finish_frame(8192), None); }
++        usage.note(4096);
++        assert_eq!(usage.finish_frame(8192), None);
++        for _ in 0..179 { assert_eq!(usage.finish_frame(8192), None); }
++        assert_eq!(usage.finish_frame(8192), Some(MIN_VERTEX_BUFFER_SIZE));
++    }
+ }
+ 
+ #[derive(Clone, Debug)]
 diff --git a/render/wgpu/src/surface/chunk.rs b/render/wgpu/src/surface/chunk.rs
 index 09d45c6..1eb7062 100644
 --- a/render/wgpu/src/surface/chunk.rs
@@ -5334,21 +5623,26 @@ index 09d45c6..1eb7062 100644
          needs_stencil: bool,
      },
 diff --git a/render/wgpu/src/surface/commands.rs b/render/wgpu/src/surface/commands.rs
-index 334384e..ddb32b2 100644
+index 334384e..618bee8 100644
 --- a/render/wgpu/src/surface/commands.rs
 +++ b/render/wgpu/src/surface/commands.rs
 @@ -2,8 +2,10 @@ use crate::backend::RenderTargetMode;
  use crate::blend::BlendType;
  use crate::blend::TrivialBlend;
  use crate::buffer_pool::TexturePool;
+-use crate::mesh::{DrawType, Mesh, as_mesh};
 +use crate::globals::ViewRegion;
- use crate::mesh::{DrawType, Mesh, as_mesh};
++use crate::mesh::{DrawType, as_mesh};
  use crate::surface::Surface;
 +use crate::surface::bounds::{BlendAllocation, blend_allocation};
  use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
  use crate::surface::chunk::{Chunk, ChunkBlendMode, DrawCommand};
  use crate::surface::mask::{MaskMode, MaskState};
-@@ -41,8 +43,10 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
+@@ -37,24 +39,26 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
+     staging_belt: &'encoder mut wgpu::util::StagingBelt,
+     chunk_buffers: &'encoder mut ChunkBuffers,
+     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
+-    meshes: &'encoder Vec<Mesh>,
      quality: StageQuality,
      width: u32,
      height: u32,
@@ -5359,7 +5653,10 @@ index 334384e..ddb32b2 100644
  ) -> Vec<Chunk> {
      WgpuCommandHandler::new(
          descriptors,
-@@ -53,8 +57,10 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
+         staging_belt,
+         chunk_buffers,
+         draw_encoder,
+-        meshes,
          quality,
          width,
          height,
@@ -5370,15 +5667,21 @@ index 334384e..ddb32b2 100644
      )
      .chunk_blends(commands)
  }
-@@ -64,6 +70,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
+@@ -64,8 +68,8 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
      quality: StageQuality,
      width: u32,
      height: u32,
 +    view: ViewRegion,
      nearest_layer: LayerRef<'encoder>,
-     meshes: &'encoder Vec<Mesh>,
+-    meshes: &'encoder Vec<Mesh>,
      staging_belt: &'encoder mut wgpu::util::StagingBelt,
-@@ -90,8 +97,10 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+     chunk_buffers: &'encoder mut ChunkBuffers,
+     draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
+@@ -86,12 +90,13 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+         staging_belt: &'encoder mut wgpu::util::StagingBelt,
+         chunk_buffers: &'encoder mut ChunkBuffers,
+         draw_encoder: &'encoder mut Scope<'global, wgpu::CommandEncoder>,
+-        meshes: &'encoder Vec<Mesh>,
          quality: StageQuality,
          width: u32,
          height: u32,
@@ -5389,15 +5692,17 @@ index 334384e..ddb32b2 100644
      ) -> Self {
          let chunk_buffer_builder = ChunkBufferBuilder::new(chunk_buffers, &descriptors.limits);
  
-@@ -105,6 +114,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+@@ -105,8 +110,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
              quality,
              width,
              height,
 +            view,
              nearest_layer,
-             meshes,
+-            meshes,
              staging_belt,
-@@ -116,8 +126,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+             chunk_buffers,
+             draw_encoder,
+@@ -116,8 +121,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
              result: vec![],
              current: vec![],
              chunk_buffer_builder,
@@ -5409,8 +5714,8 @@ index 334384e..ddb32b2 100644
          }
      }
  
-@@ -206,11 +217,25 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
-
+@@ -206,11 +212,25 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
+ 
  impl CommandHandler for WgpuCommandHandler<'_, '_> {
      fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
 -        let surface = Surface::new(
@@ -5438,7 +5743,15 @@ index 334384e..ddb32b2 100644
              wgpu::TextureFormat::Rgba8Unorm,
          );
          let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
-@@ -248,7 +273,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+@@ -223,7 +243,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+         let target = surface.draw_commands(
+             RenderTargetMode::FreshWithColor(clear_color),
+             self.descriptors,
+-            self.meshes,
+             commands,
+             self.staging_belt,
+             self.chunk_buffers,
+@@ -248,7 +267,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
          match blend_type {
              BlendType::Trivial(blend_mode) => {
                  let transform = Transform {
@@ -5452,7 +5765,7 @@ index 334384e..ddb32b2 100644
                      tz: 0.0,
                      color_transform: Default::default(),
                      perspective_projection: None,
-@@ -304,6 +334,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+@@ -304,6 +328,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                  };
                  self.result.push(Chunk::Blend {
                      texture: target.take_color_texture(),
@@ -5460,7 +5773,7 @@ index 334384e..ddb32b2 100644
                      blend_mode: chunk_blend_mode,
                      needs_stencil: self.mask_state.count > 0,
                  });
-@@ -453,7 +484,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+@@ -453,7 +478,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                          }
                      });
                  }
@@ -5469,9 +5782,9 @@ index 334384e..ddb32b2 100644
                      self.add_to_current(&transform, &mut instance, vertices, |draw_offsets| {
                          DrawCommand::RenderTexture {
                              _texture: None,
-@@ -551,11 +582,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+@@ -551,18 +576,16 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
      }
-
+ 
      fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
 -        let surface = Surface::new(
 +        let surface = Surface::with_view(
@@ -5482,8 +5795,15 @@ index 334384e..ddb32b2 100644
 +            self.view,
              wgpu::TextureFormat::Rgba8Unorm,
          );
-
-@@ -571,7 +601,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
+ 
+         let maskee = surface.draw_commands(
+             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+             self.descriptors,
+-            self.meshes,
+             maskee_commands,
+             self.staging_belt,
+             self.chunk_buffers,
+@@ -571,13 +594,17 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
              self.texture_pool,
          );
          maskee.ensure_cleared(self.draw_encoder);
@@ -5495,8 +5815,14 @@ index 334384e..ddb32b2 100644
 +            Twips::from_pixels_i32(self.view.y as i32),
 +        );
          let maskee = maskee.take_color_texture();
-
+ 
          let mask = surface.draw_commands(
+             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+             self.descriptors,
+-            self.meshes,
+             mask_commands,
+             self.staging_belt,
+             self.chunk_buffers,
 diff --git a/render/wgpu/src/surface/target.rs b/render/wgpu/src/surface/target.rs
 index 5082d73..66ab8a2 100644
 --- a/render/wgpu/src/surface/target.rs
@@ -5538,7 +5864,7 @@ index 5082d73..66ab8a2 100644
 +        encoder: &mut wgpu::CommandEncoder,
 +    ) -> Self {
 +        let globals = pool.get_globals(descriptors, view);
-
+ 
          let mut make_pooled_frame_buffer = || {
              FrameBuffer::new(
 @@ -233,7 +255,9 @@ impl CommandTarget {
@@ -5577,7 +5903,7 @@ index 5082d73..66ab8a2 100644
 @@ -426,6 +465,46 @@ impl CommandTarget {
          blend_buffer
      }
-
+ 
 +    pub fn copy_blend_region(
 +        &self,
 +        descriptors: &Descriptors,
