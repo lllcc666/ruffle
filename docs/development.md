@@ -45,7 +45,7 @@ git fetch origin molehero --depth=1
 
    **协作与编译预算**：遵循 [多代理高效协作与编译预算铁律](../AGENTS.md#5-多代理高效协作与编译预算铁律)。多补丁或跨目录修改先并行只改源码，再由专职构建代理执行 1 次合并编译测试、1 次导出和 1 次校验；全轮最多 1 次合并 `cargo test`，仅修复编译或断言报错后复跑报错项，基线哈希只在补丁导出后核算一次。
 
-   **中断止损与先停后换**：替代或接管运行中子代理前，必须先调用 `interrupt_agent`，并经 `delegate_status` 确认其 `ended` 且租约释放，严禁凭推断启动重叠写代理；巡检无实质进展时第 1 次直接纠偏收口，第 2 次直接中断并切换 0 历史轻量代理接管。
+   并行写入任务被接管前，先停止并确认原任务已结束。
 
    **本地快速 `cargo check` / 单元测试（固定缓存原地复用）**：
 
@@ -89,37 +89,18 @@ Remove-Item -LiteralPath "$env:TEMP\ruffle-native.zip"
 
 ---
 
-## 4. 本机编译 WebView2 桌面单 EXE 与离线校验
+## 4. 本机编译与交付桌面单 EXE
 
-前置工具：本机 MSVC 2022（x64）、Windows SDK、CMake ≥ 3.24、WebView2 SDK（位于 `tools/dependencies/webview2-1.0.3595.46/`）。复用现有 `build/desktop-f2c86bd1-01`；目录名称为历史遗留，其内容已更新为最新配方，避免创建平行构建。
+需要 MSVC 2022（x64）、Windows SDK、CMake ≥ 3.24 和 `tools/dependencies/webview2-1.0.3595.46/`。脚本原地复用 `build/desktop-de2bf33f`，通过 CMake 校验运行时、来源记录与宿主补丁，再核对 5 项内嵌 PE 资源。
 
 ```powershell
-$commit = '<40位配方提交SHA>'
-$exe = "runtime/native/$commit/ruffle-molehero-native-v0.8.0-win64.exe"
-$sha = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-
-cmake -S launcher/client -B build/desktop-f2c86bd1-01 -G "Visual Studio 17 2022" -A x64 `
-  -DMOLEHERO_RUFFLE_EXE="$PWD/$exe" `
-  -DMOLEHERO_RUFFLE_SHA="$sha" `
-  -DMOLEHERO_WEBVIEW2_SDK="$PWD/tools/dependencies/webview2-1.0.3595.46"
-
-cmake --build build/desktop-f2c86bd1-01 --config Release --parallel
-
-# 逐项核对 PE 内嵌 RCDATA 资源 1001-1005 的 SHA-256
-pwsh -NoProfile -File ./tools/verify-embedded-resources.ps1 `
-  -Exe build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe `
-  -RuntimeExe $exe `
-  -RuntimeLicense launcher/client/RUFFLE-LICENSE.md `
-  -UiHtml launcher/client/ui/index.html `
-  -WebLicense tools/dependencies/webview2-1.0.3595.46/LICENSE.txt `
-  -WebNotice tools/dependencies/webview2-1.0.3595.46/NOTICE.txt
+pwsh -NoProfile -File ./tools/deliver-desktop.ps1 -Commit '<40位配方提交SHA>' -DeliverName '<独立文件名>'
 ```
 
-如果编辑工具保留了源码原修改时间，增量构建可能跳过已修改的文件；此时使用 `cmake --build build/desktop-f2c86bd1-01 --config Release --clean-first --parallel` 强制重建，再核对输出确实编译了宿主源码。
+已安装且唯一的运行时可省略 `-Commit`；也可用 `-RunId` 下载并安装 Actions 工件。默认跳过游戏输入基线和离线夹具：需要核对 12 项原版输入时显式加 `-VerifyGameInputs`；修改 `launcher/client/ui/`、`shell_navigation.h` 或 `shell_paths.h` 时，在交付前加 `-RunTests` 运行 [两个离线夹具](../launcher/client/tests/README.md)。旧参数 `-SkipTests` 仍可用，不能与 `-RunTests` 同时使用。
 
-CMake 配置期会自动校验运行时 SHA-256、`native-build-provenance.txt` 与本地 [ruffle-native-host-child.patch](ruffle-native-host-child.patch) 三方一致。核验通过后：
+脚本把已计算的运行时哈希传给 [PE 资源校验脚本](../tools/verify-embedded-resources.ps1) 的 `-RuntimeSha256`，避免再次读取运行时；单独调用时省略该参数会自行计算。CMake 仍独立校验运行时和来源记录。交付时执行一次干净构建，避免编辑工具保留源码时间戳时误用旧对象。
 
-1. 将 `build/desktop-f2c86bd1-01/Release/MoleHeroDesktop.exe` 复制覆盖到 [artifacts/MoleHeroDesktop.exe](../artifacts/MoleHeroDesktop.exe)；
-2. 以独立新文件名复制到 `D:\new-molehero\Client\`（不覆盖已有文件），并核对 12 项原版输入与 [输入基线](audit-data/desktop-client-input-baseline.tsv) 一致；
-3. 若改动了 `launcher/client/ui/index.html` 或 `launcher/client/shell_navigation.h`，按 [launcher/client/tests/README.md](../launcher/client/tests/README.md) 编译运行离线 WebView2 导航夹具。
-4. **任务结束前清理纪律**：`build/desktop*` 仅保留当前最新交付对应的 1 份构建目录（新版核验通过后立即删除旧版）；删去 `build/ruffle-patch-check`、`$env:TEMP\molehero-webview2-fixture-*` 及所有一次性探针（`*-probe.*`、临时 `.ps1`、日志、ZIP）。
+游戏目录 `D:\new-molehero\Client\` 的原文件只读；脚本以独立文件名复制 EXE，禁止覆盖，保留最新工作区工件并清理旧桌面构建目录。**EXE 落地即完工**：不在交付后重算未改动的 12 项基线、重跑未改动的夹具、反复润色文档，或为更新进度再次 commit / push；常规交付不逐版更新 [运行时兼容跟踪](runtime-compatibility.md)，架构或基线配方变更时在交付前一次同步提交。
+
+验证结束后清理 `build/ruffle-patch-check`、`build/fixture-*`、`$env:TEMP\molehero-webview2-fixture-*` 和一次性探针、临时脚本、ZIP 与日志。不得启动游戏、Ruffle 或连接游戏服务器代替用户验证。

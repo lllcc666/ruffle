@@ -104,16 +104,20 @@ bool HashFile(const fs::path& path, std::wstring_view expected, DWORD expectedSi
     }
 }
 
+struct EmbeddedResource {
+    const HRSRC info; const DWORD size;
+    explicit EmbeddedResource(WORD id) : info(FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA)), size(info ? SizeofResource(nullptr, info) : 0) {}
+    const void* data() const { const HGLOBAL h = info ? LoadResource(nullptr, info) : nullptr; return h ? LockResource(h) : nullptr; }
+};
+
 bool ExtractResource(WORD id, const fs::path& dst, std::wstring_view expected, std::wstring& err) {
-    const HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
-    const DWORD len = res ? SizeofResource(nullptr, res) : 0;
+    const EmbeddedResource res(id); const DWORD len = res.size;
     if (!len) { err = L"程序内置组件校验失败，请重新获取完整文件。"; return false; }
     if (!EnsureDirectory(dst.parent_path(), err)) return false;
     // Fast warm-start: verify existing file first so we never page in the 28 MB embedded RCDATA.
     if (HashFile(dst, expected, len)) return true;
 
-    const HGLOBAL loaded = LoadResource(nullptr, res);
-    const void* bytes = loaded ? LockResource(loaded) : nullptr;
+    const void* bytes = res.data();
     Sha256 srcHash;
     if (!bytes || !srcHash.add(bytes, len) || !srcHash.finish(expected)) {
         err = L"程序内置组件校验失败，请重新获取完整文件。"; return false;
@@ -230,10 +234,8 @@ bool PrepareRuntime(const fs::path& state, const fs::path& saves, std::wstring& 
 }
 
 std::wstring ResourceText(WORD id) {
-    const HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
-    const DWORD len = res ? SizeofResource(nullptr, res) : 0;
-    const HGLOBAL ld = res ? LoadResource(nullptr, res) : nullptr;
-    const char* p = ld ? static_cast<const char*>(LockResource(ld)) : nullptr;
+    const EmbeddedResource res(id); const DWORD len = res.size;
+    const char* p = static_cast<const char*>(res.data());
     if (!p || !len || len > 2 * 1024 * 1024 || len > INT_MAX) return {};
     const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, static_cast<int>(len), nullptr, 0);
     if (!n) return {};
@@ -351,6 +353,7 @@ private:
     void SendWindowState() { SendJson(IsZoomed(window_) ? LR"({"type":"windowState","maximized":true})" : LR"({"type":"windowState","maximized":false})"); }
     void RequestViewport() { SendJson(LR"({"type":"requestViewport"})"); }
     void PostStatus(std::wstring st, std::wstring msg) { statusState_ = std::move(st); statusMsg_ = std::move(msg); SendStatus(); }
+    void ReportError(std::wstring msg) { PostStatus(L"error", std::move(msg)); }
 
     void OnEnvironment(HRESULT hr, ICoreWebView2Environment* env) {
         if (closing_ || !IsWindow(window_)) return;
@@ -482,7 +485,7 @@ private:
 
     void OpenDir(const fs::path& dir, const wchar_t* label) {
         std::wstring err;
-        if (!EnsureDirectory(dir, err)) { PostStatus(L"error", err); return; }
+        if (!EnsureDirectory(dir, err)) { ReportError(err); return; }
         if (reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
             MessageBoxW(window_, (std::wstring(label) + L"：\n" + dir.wstring()).c_str(), kTitle, MB_OK | MB_ICONINFORMATION);
     }
@@ -492,9 +495,7 @@ private:
         const fs::path d = state_ / L"licenses";
         if (!ExtractResource(1002, d / L"runtime-license.md", kRuntimeLicenseSha, err) ||
             !ExtractResource(1004, d / L"webview2-license.txt", kWebLicenseSha, err) ||
-            !ExtractResource(1005, d / L"webview2-notice.txt", kWebNoticeSha, err)) {
-            PostStatus(L"error", err); return;
-        }
+            !ExtractResource(1005, d / L"webview2-notice.txt", kWebNoticeSha, err)) return ReportError(err);
         OpenDir(d, L"许可证目录");
     }
 
@@ -534,16 +535,13 @@ private:
     void StartMovie() {
         if (process_ || closing_) return;
         std::wstring err;
-        if (!ValidateMovie(movie_, err) || !SeparateGameAndState(movie_, state_, err) || !SeparateGameAndState(movie_, saves_, err)) {
-            PostStatus(L"error", err); return;
-        }
+        if (!ValidateMovie(movie_, err) || !SeparateGameAndState(movie_, state_, err) ||
+            !SeparateGameAndState(movie_, saves_, err)) return ReportError(err);
         PostStatus(L"loading", L"正在准备游戏组件");
         const fs::path rt = state_ / L"runtime" / kRuntimeSha / L"runtime.exe";
         const fs::path cfg = state_ / L"config", cache = state_ / L"cache";
         JoinPrewarm();
-        if (!prewarmOk_ && !PrepareRuntime(state_, saves_, err)) {
-            PostStatus(L"error", err); return;
-        }
+        if (!prewarmOk_ && !PrepareRuntime(state_, saves_, err)) return ReportError(err);
         prewarmOk_ = false; // Re-verify on any future manual restart.
         WriteSessionBanner(cache / L"log");
 
@@ -551,27 +549,27 @@ private:
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
         lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (!job || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &lim, sizeof(lim))) {
-            PostStatus(L"error", L"无法创建游戏运行环境：" + SystemMessage(GetLastError())); return;
+            ReportError(L"无法创建游戏运行环境：" + SystemMessage(GetLastError())); return;
         }
         std::wstring cmd = QuoteArg(rt.wstring()) + L" --no-gui --graphics dx12 --frame-rate 30 --storage disk --config " + QuoteArg(cfg.wstring()) +
             L" --cache-directory " + QuoteArg(cache.wstring()) + L" --save-directory " + QuoteArg(saves_.wstring()) +
             L" --tcp-connections allow --filesystem-access-mode deny " + QuoteArg(movie_.wstring());
         auto env = ChildEnv(viewport_, cache / L"log" / L"runtime-panic.log");
-        if (env.empty()) { PostStatus(L"error", L"无法准备游戏运行环境。"); return; }
+        if (env.empty()) { ReportError(L"无法准备游戏运行环境。"); return; }
         STARTUPINFOW si{sizeof(si)};
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(rt.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
                             env.data(), movie_.parent_path().c_str(), &si, &pi)) {
-            PostStatus(L"error", L"无法启动游戏组件：" + SystemMessage(GetLastError())); return;
+            ReportError(L"无法启动游戏组件：" + SystemMessage(GetLastError())); return;
         }
         Handle proc(pi.hProcess), th(pi.hThread);
         if (!AssignProcessToJobObject(job.h, proc.h)) {
             const DWORD f = GetLastError(); TerminateProcess(proc.h, 1);
-            PostStatus(L"error", L"无法管理游戏组件：" + SystemMessage(f)); return;
+            ReportError(L"无法管理游戏组件：" + SystemMessage(f)); return;
         }
         if (ResumeThread(th.h) == static_cast<DWORD>(-1)) {
             const DWORD f = GetLastError(); TerminateJobObject(job.h, 1);
-            PostStatus(L"error", L"无法启动游戏组件：" + SystemMessage(f)); return;
+            ReportError(L"无法启动游戏组件：" + SystemMessage(f)); return;
         }
         process_.reset(proc.release()); job_.reset(job.release());
         processId_ = pi.dwProcessId; child_ = nullptr; reqSize_ = {}; stopping_ = false;
@@ -579,7 +577,7 @@ private:
         // Fast 16ms timer only until child HWND attaches (then stopped: 0 idle wakeups/sec).
         if (!SetTimer(window_, kTimer, kernelWait ? 16 : 100, nullptr)) {
             UnregisterWait(); TerminateJobObject(job_.h, 1); process_.reset(); job_.reset();
-            PostStatus(L"error", L"无法监测游戏组件，请重新加载。"); return;
+            ReportError(L"无法监测游戏组件，请重新加载。"); return;
         }
         LayoutViewport();
         PostStatus(L"loading", L"正在载入游戏画面　运行时 " + std::wstring(kRuntimeSha, 8));
@@ -606,8 +604,8 @@ private:
         const bool wantRestart = restart_; restart_ = false;
         if (wantRestart) { stopping_ = false; launched_ = false; MaybeStart(); return; }
         if (stopping_ || code == 0) PostStatus(L"stopped", L"游戏画面已关闭");
-        else if (code == 101) PostStatus(L"error", L"游戏组件发生异常，可重新加载或查看日志。");
-        else PostStatus(L"error", L"游戏组件已退出（代码 " + std::to_wstring(code) + L"），可查看日志。");
+        else if (code == 101) ReportError(L"游戏组件发生异常，可重新加载或查看日志。");
+        else ReportError(L"游戏组件已退出（代码 " + std::to_wstring(code) + L"），可查看日志。");
         stopping_ = false;
     }
 

@@ -12,7 +12,7 @@
 |---|---|---|
 | 用户反馈实机崩溃 / 卡顿 / 字体 / 日志 | 先查 `%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\host.log` 的 `runtime-sha256` 确认实际运行版本，再看 `runtime-panic.log` 与 `ruffle.log` | [运行时兼容跟踪](docs/runtime-compatibility.md) |
 | 需要修改或新增 Ruffle Rust 补丁 | 用 `github_repo` 读上游 `v0.8.0` 源码，对照冲突矩阵编写 LF 补丁，**双处同步**配方后用 `validate-ruffle-patches.ps1` / `check-ruffle-local.ps1` 在固定缓存原地预演 `git apply` 与本地 `cargo check` 再推送 CI | [开发与 GitHub 协同指南](docs/development.md) |
-| 需要修改桌面 UI / C++ 宿主 / 编译交付 | 修改 `launcher/client/`；改到 `ui/` 或 `shell_navigation.h` 时先跑离线夹具，再用 MSVC 编译、`verify-embedded-resources.ps1` 核验并交付独立命名 EXE | [WebView2 桌面客户端说明](docs/desktop-webview2-client.md) |
+| 需要修改桌面 UI / C++ 宿主 / 编译交付 | 修改 `launcher/client/`；改到 `ui/`、`shell_navigation.h` 或 `shell_paths.h` 时在交付前跑离线夹具，再用 MSVC 编译、`verify-embedded-resources.ps1` 核验并交付独立命名 EXE | [WebView2 桌面客户端说明](docs/desktop-webview2-client.md) |
 | 需要核查原版 SWF / AS3 调用依据 | 查阅已定点反编译的 28 个 AS3 类与字节码报告（只读证据，不改游戏） | [AS3 证据库](docs/as3-reference/README.md) |
 
 ## 3. Git Sparse-Checkout、GitHub 插件与补丁铁律
@@ -23,26 +23,20 @@
 
 ## 4. 交付边界、只读保护与日志/磁盘速查
 
-- **游戏只读 & 验证分工**：`D:\new-molehero\Client\` 内原游戏文件只读；向该目录交付时只新增独立命名的单 EXE，并对照 [输入基线](docs/audit-data/desktop-client-input-baseline.tsv) 核验 12 项核心输入。本机仅执行源码审查、MSVC 编译、PE 资源核验（[verify-embedded-resources.ps1](tools/verify-embedded-resources.ps1)）及离线夹具（[tests/README.md](launcher/client/tests/README.md)）；**不启动游戏、Ruffle 或连接游戏服代替用户测试**。结论严格区分四级状态：`源码差异已定位`、`托管编译通过`、`离线校验通过`、`用户实机已验证`。
-- **兼容性归因原则**：原版 Flash Player 可正常运行同一套 AS3，所有卡顿、渲染、字体或网络差异按 Ruffle 兼容性回归处理（不改游戏文件、协议或画质；本次以宿主参数覆盖并锁定 30 FPS，计时影响待实机验证）；已知宿主 CPU/GPU 总体占用正常，战斗掉帧从帧推进、离屏渲染与 AVM2 热路径排查；跳过 FSR 集成。
-- **用户实机路径速查**：
-  - 日志目录：`%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\`（`host.log` 为 UTF-16LE 版本横幅、`ruffle.log` 为追加运行日志、`runtime-panic.log` 为 panic/wgpu 致命错误捕获）
-  - 存档复用：`%LOCALAPPDATA%\ruffle\SharedObjects`（不查看或输出账号密码）
-- **磁盘卫生与缓存复用纪律（先复用、后清理）**：
-  - `build/`、`runtime/`、`artifacts/`、`tools/ffdec/`、`tools/dependencies/`、`docs/audit-data/`、`docs/as3-reference/` 已加入 `.gitignore`；`runtime/native/` 仅保留当前活跃版本（1 份），`artifacts/` 仅保留唯一最新 `MoleHeroDesktop.exe`。
-  - **固定路径原地复用（严禁平行副本）**：保留本地 `cargo check` / 单元测试能力时，`RUSTUP_HOME` 固定 `$env:TEMP\ruffle-pool-UJ6wZSZ6\rustup`（配合 `D:\Rust\.cargo\bin`）、`CARGO_HOME` 固定 `build/ruffle-cargo-home`、`CARGO_TARGET_DIR` 固定 `build/ruffle-final-fresh-check`；**严禁**为单次检查新建 `build/ruffle-*-check`、`*-baseline`、`*-target` 或带 UUID/后缀的 `ruffle-patch-check-*`。
-  - **构建上限 = 1 & 探针转正**：`build/desktop*` 仅保留当前最新交付配方对应的 1 份构建目录，新版验证通过后立即删除旧版；有长期复用价值的验证脚本/夹具必须转正移入 `tools/audit/` 或 `launcher/client/tests/`，不得以散落探针堆在 `build/`。
-  - **任务结束前必清**：一次性产物（`build/ruffle-patch-check`、WebView2 夹具运行目录 `build/fixture-*` / `$env:TEMP\molehero-webview2-fixture-*`、`*-probe.*`、临时 `.ps1`/ZIP/日志）验证结束后必须立即删除；非共享缓存的可再生历史副本一旦被替代即可安全清理。
+- **EXE 落地即完工**：将独立命名的单 EXE 复制到 `D:\new-molehero\Client\`，禁止覆盖已有 EXE；打印路径、字节和 SHA-256，并清理旧 `build/desktop-*` 后结束交付。客户端内所有原游戏文件只读。
+- **交付前验证**：默认编译并核验 5 项 PE 资源；确有需要时用 [deliver-desktop.ps1](tools/deliver-desktop.ps1) 的 `-VerifyGameInputs` 对照 [输入基线](docs/audit-data/desktop-client-input-baseline.tsv) 校验 12 项原游戏输入。改动 `launcher/client/ui/`、`shell_navigation.h` 或 `shell_paths.h` 时，交付前使用 `-RunTests` 运行 [离线夹具](launcher/client/tests/README.md)；未改动时不要重跑。
+- **只读与实机边界**：本机只做源码审查、编译、资源校验和离线夹具，严禁启动游戏、Ruffle 或连接游戏服。结论区分 `源码差异已定位`、`托管编译通过`、`离线校验通过`、`用户实机已验证`。
+- **兼容性归因**：原版 Flash Player 正常运行的 AS3 差异按 Ruffle 兼容性回归处理，不改游戏文件、协议或画质；宿主锁定 30 FPS 的计时影响待实机验证。战斗掉帧排查帧推进、离屏渲染和 AVM2 热路径，跳过 FSR 集成。
+- **实机数据路径**：日志在 `%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\`（UTF-16LE 的 `host.log` 记录运行时版本，另有 `ruffle.log`、`runtime-panic.log`）；存档复用 `%LOCALAPPDATA%\ruffle\SharedObjects`，不查看或输出账号密码。
+- **固定缓存**：`RUSTUP_HOME=$env:TEMP\ruffle-pool-UJ6wZSZ6\rustup`（配合 `D:\Rust\.cargo\bin`）、`CARGO_HOME=build/ruffle-cargo-home`、`CARGO_TARGET_DIR=build/ruffle-final-fresh-check`；禁止新建平行 `ruffle-*-check`、`*-baseline`、`*-target` 或带后缀的检查目录。
+- **磁盘卫生**：复用 `build/desktop-de2bf33f`，`build/desktop*` 和 `runtime/native/` 分别只保留当前最新一份，`artifacts/` 只保留最新 `MoleHeroDesktop.exe`。`build/`、`runtime/`、`artifacts/`、`tools/ffdec/`、`tools/dependencies/`、`docs/audit-data/` 和 `docs/as3-reference/` 已忽略；官方基线输入和共享缓存须保留。
+- **临时文件**：一次性 `build/ruffle-patch-check`、`build/fixture-*`、`$env:TEMP\molehero-webview2-fixture-*`、探针、临时脚本、ZIP 和日志用后立即清理；长期复用的脚本或夹具转入 `tools/audit/` 或 `launcher/client/tests/`。
 
 ## 5. 多代理高效协作与编译预算铁律
 
-- **调研一次到底、步数止损**：沿调用链一次读全关联类和上游源码，禁止只查半程回传；单次调研 ≤ 15 次工具调用。时序或行为争议最多做 1 轮源码分析，第 2 轮直接编写最小离线复现单测取得红灯实证，禁止多轮纸上辩论。
-- **调研与编码硬隔离**：超过约 60 步或背负重调研历史的子代理不得复用做重编码；调研只产出 ≤ 30 行施工蓝图，编码一律启用全新 0 历史轻量代理。
-- **Edit / Build 解耦**：多份正交补丁或跨目录修改按目录分给多个轻量代理并行，只改源码、禁跑 `cargo` / `cmake`；全部改完后由 1 个专职构建代理统一执行 1 次合并编译测试、1 次导出、1 次校验。
-- **编译与哈希预算**：编码阶段禁止改一块编一块；全轮编码最多 1 次合并 `cargo test`，仅编译或断言报错修复后复跑报错项。禁止中途反复计算基线哈希，仅在补丁导出后一次性核算。
-- **零跨代理通信**：并行正交任务首行明文禁止查询其他子代理状态、发消息协调或等待他人；完工即交卷。
-- **小改动 3 步极速通道**：少于 20 行的独立改动固定由 0 历史轻量代理在 3 步内完成：改代码 → 编测 → 汇报；严禁拖延。
-- **核心交付与重构分层**：先以最短路径完成核心缺陷修复及高 ROI 性能、内存改动，跑绿后交付；不要把大面积非必要美化重构绑入关键路径。
-- **中断止损与先停后换**：替代或接管运行中子代理前，必须先调用 `interrupt_agent`，并经 `delegate_status` 确认其 `ended` 且租约释放，严禁凭推断启动重叠写代理；巡检无实质进展时第 1 次直接纠偏收口，第 2 次直接中断并切换 0 历史轻量代理接管。
+- **交付后停止**：严禁重新计算未改动的 12 项游戏基线、重跑未改动的宿主 UI/路径夹具、反复润色文档，或为更新进度再次 commit / push。
+- **文档与提交**：常规交付无需逐版修改 [运行时兼容跟踪](docs/runtime-compatibility.md)；仅架构或基线配方发生变化时，在交付前同步文档并合并到一次提交，不为交付后的进度做第二次提交或推送。
+- **编译预算**：合并修改后统一验证；全轮最多一次合并 `cargo test`，仅修复编译或断言报错后重跑失败项，基线哈希不重复计算。
+- **协作与范围**：并行任务按独立目录划分修改范围，统一构建；不要把非必要重构绑入核心交付。运行中的写入任务被接管前先停止并确认其已结束。
 
 补丁及本地验证流程见 [开发与 GitHub 协同指南](docs/development.md)。

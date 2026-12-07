@@ -153,8 +153,8 @@
         const t = typeof m.message === "string" && m.message ? m.message : {error:"客户端加载失败",ready:"客户端已启动",stopped:"客户端已停止",loading:"正在准备客户端"}[v];
         document.body.dataset.state = v;
         topS.textContent = topS.title = panelS.textContent = panelS.title = t;
-        phT.textContent = v === "error" ? "游戏画面中断" : v === "stopped" ? "游戏画面已关闭" : "正在准备游戏画面";
-        phC.textContent = v === "error" ? t : v === "stopped" ? "点击“重新加载”可再次打开客户端。" : "请稍候，客户端将自动载入。";
+        [phT.textContent, phC.textContent] = v === "error" ? ["游戏画面中断", t] :
+          v === "stopped" ? ["游戏画面已关闭", "点击“重新加载”可再次打开客户端。"] : ["正在准备游戏画面", "请稍候，客户端将自动载入。"];
       };
       const pickTab = tab => {
         tabs.forEach(x => { const on = x === tab; x.setAttribute("aria-selected", String(on)); x.tabIndex = on ? 0 : -1; $(x.getAttribute("aria-controls")).hidden = !on; });

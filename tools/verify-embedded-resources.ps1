@@ -1,6 +1,6 @@
 #Requires -Version 7.0
 [CmdletBinding(PositionalBinding = $false)]
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$RuntimeExe, [Parameter(Mandatory)][string]$RuntimeLicense, [Parameter(Mandatory)][string]$UiHtml, [Parameter(Mandatory)][string]$WebLicense, [Parameter(Mandatory)][string]$WebNotice)
+param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$RuntimeExe, [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$RuntimeSha256, [Parameter(Mandatory)][string]$RuntimeLicense, [Parameter(Mandatory)][string]$UiHtml, [Parameter(Mandatory)][string]$WebLicense, [Parameter(Mandatory)][string]$WebNotice)
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 if (-not ('MoleHeroRes.Native' -as [type])) {
     Add-Type -Namespace MoleHeroRes -Name Native -MemberDefinition @'
@@ -27,7 +27,7 @@ try {
         if ($size -le 0 -or $ptr -eq [IntPtr]::Zero) { throw "RCDATA resource $($c.Id) could not be read." }
         $bytes = [byte[]]::new($size); [Runtime.InteropServices.Marshal]::Copy($ptr, $bytes, 0, $size)
         $embedded = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
-        $source = (Get-FileHash -LiteralPath $c.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $source = if ($c.Id -eq 1001 -and $RuntimeSha256) { $RuntimeSha256.ToLowerInvariant() } else { (Get-FileHash -LiteralPath $c.Path -Algorithm SHA256).Hash.ToLowerInvariant() }
         if ($embedded -ceq $source) { Write-Output "resource $($c.Id) ($($c.Name)) ok sha256=$embedded" }
         else { $failed++; Write-Output "resource $($c.Id) ($($c.Name)) MISMATCH embedded=$embedded source=$source" }
     }
