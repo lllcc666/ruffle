@@ -13,29 +13,53 @@ index 4e114f5..9bdaae6 100644
 +    pub(crate) frame_work: crate::frame_lifecycle::FrameWork,
  }
 diff --git a/core/src/display_object/stage.rs b/core/src/display_object/stage.rs
-index 3c73b54..28c4a6e 100644
+index 3c73b54..05f4e60 100644
 --- a/core/src/display_object/stage.rs
 +++ b/core/src/display_object/stage.rs
-@@ -862,2 +862,3 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
+@@ -10,2 +10,3 @@ use crate::backend::ui::MouseCursor;
+ use crate::config::Letterbox;
++use super::DisplayObjectFlags;
+ use crate::context::{RenderContext, UpdateContext};
+@@ -759,5 +760,7 @@ impl<'gc> Stage<'gc> {
+     pub fn broadcast_render(self, context: &mut UpdateContext<'gc>) {
+-        let render_evt = Avm2EventObject::bare_default_event(context, "render");
+         let dobject_constr = context.avm2.classes().display_object;
+-        Avm2::broadcast_event(context, render_evt, dobject_constr);
++        if Avm2::has_broadcast_listener(context, "render", dobject_constr) {
++            let render_evt = Avm2EventObject::bare_default_event(context, "render");
++            Avm2::broadcast_event(context, render_evt, dobject_constr);
++        }
+ 
+@@ -862,2 +865,3 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
      fn enter_frame(self, context: &mut UpdateContext<'gc>) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          for child in self.iter_render_list() {
+@@ -870,2 +874,4 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
+     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
++        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { return; }
++        let generation = context.frame_work.construct_dirty_gen;
+         for child in self.iter_render_list() {
+@@ -873,2 +879,3 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
+         }
++        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
+     }
 diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
-index 91bdb52..08f5405 100644
+index 91bdb52..d24c6cf 100644
 --- a/core/src/frame_lifecycle.rs
 +++ b/core/src/frame_lifecycle.rs
-@@ -20,2 +20,52 @@ use tracing::instrument;
+@@ -20,2 +20,53 @@ use tracing::instrument;
  
 +/// Conservative generations for work reachable from the stage or orphan list.
 +/// A traversal only marks its starting generation clean if no callback dirtied
 +/// it, including callbacks that recursively enter another goto frame.
 +pub(crate) struct FrameWork {
-+    construct_dirty_gen: u64,
++    pub(crate) construct_dirty_gen: u64,
 +    construct_clean_gen: u64,
-+    scripts_dirty_gen: u64,
++    pub(crate) scripts_dirty_gen: u64,
 +    scripts_clean_gen: u64,
 +    construct_depth: u32,
 +    scripts_depth: u32,
++    pub(crate) swf9_goto_construct_depth: u16,
 +    #[cfg(test)]
 +    construct_runs: usize,
 +    #[cfg(test)]
@@ -46,7 +70,7 @@ index 91bdb52..08f5405 100644
 +    fn default() -> Self {
 +        Self {
 +            construct_dirty_gen: 1, construct_clean_gen: 0, scripts_dirty_gen: 1, scripts_clean_gen: 0,
-+            construct_depth: 0, scripts_depth: 0,
++            construct_depth: 0, scripts_depth: 0, swf9_goto_construct_depth: 0,
 +            #[cfg(test)]
 +            construct_runs: 0,
 +            #[cfg(test)]
@@ -77,15 +101,15 @@ index 91bdb52..08f5405 100644
 +}
 +
  /// Which phase of the frame we're currently in.
-@@ -79,2 +129,3 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
+@@ -79,2 +130,3 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
  
 +    context.frame_work.mark_all_dirty();
      *context.frame_phase = FramePhase::Enter;
-@@ -132,3 +183,2 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -132,3 +184,2 @@ pub fn run_inner_goto_frame<'gc>(
          initial_clip.base().set_skip_next_enter_frame(true);
 -
          return;
-@@ -139,5 +189,13 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -139,5 +190,10 @@ pub fn run_inner_goto_frame<'gc>(
  
 -    // When performing goto, frame scripts behave the same as when entering a new frame
 -    // so no separate cleanup is performed on ones registered during frame script phase
@@ -94,22 +118,19 @@ index 91bdb52..08f5405 100644
 +    // it already ran on this frame. Reset the per-clip guard before discarding
 +    // the separate cleanup queue, as in upstream frame lifecycle handling.
 +    let cleanup = std::mem::take(&mut context.frame_script_cleanup_queue);
-+    if !cleanup.is_empty() {
-+        // Construct traversal marks newly registered current-frame scripts pending.
-+        context.frame_work.mark_all_dirty();
-+    }
 +    for clip in cleanup {
 +        clip.set_last_queued_script_frame(None);
++        clip.mark_subtree_all_dirty(context);
 +    }
  
-@@ -146,6 +204,16 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -146,6 +202,16 @@ pub fn run_inner_goto_frame<'gc>(
      *context.frame_phase = FramePhase::Construct;
 -    OrphanManager::each_orphan_obj(context, |orphan, context| {
 -        orphan.construct_frame(context);
 -    });
 -    stage.construct_frame(context);
 +    let construct_gen = context.frame_work.construct_dirty_gen;
-+    if construct_gen != context.frame_work.construct_clean_gen || context.frame_work.construct_depth != 0 {
++    if construct_gen != context.frame_work.construct_clean_gen {
 +        #[cfg(test)]
 +        { context.frame_work.construct_runs += 1; }
 +        context.frame_work.construct_depth += 1;
@@ -123,14 +144,14 @@ index 91bdb52..08f5405 100644
 +        }
 +    }
      broadcast_frame_constructed(context);
-@@ -153,6 +221,16 @@ pub fn run_inner_goto_frame<'gc>(
+@@ -153,6 +219,16 @@ pub fn run_inner_goto_frame<'gc>(
      *context.frame_phase = FramePhase::FrameScripts;
 -    stage.run_frame_scripts(context);
 -    OrphanManager::each_orphan_obj(context, |orphan, context| {
 -        orphan.run_frame_scripts(context);
 -    });
 +    let scripts_gen = context.frame_work.scripts_dirty_gen;
-+    if scripts_gen != context.frame_work.scripts_clean_gen || context.frame_work.scripts_depth != 0 {
++    if scripts_gen != context.frame_work.scripts_clean_gen {
 +        #[cfg(test)]
 +        { context.frame_work.scripts_runs += 1; }
 +        context.frame_work.scripts_depth += 1;
@@ -144,11 +165,41 @@ index 91bdb52..08f5405 100644
 +        }
 +    }
  
-@@ -202,2 +280,3 @@ fn run_frame_script_cleanup<'gc>(context: &mut UpdateContext<'gc>) {
+@@ -177,5 +253,7 @@ pub fn run_inner_goto_frame<'gc>(
+ pub fn broadcast_frame_entered<'gc>(context: &mut UpdateContext<'gc>) {
+-    let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
+     let dobject_constr = context.avm2.classes().display_object;
+-    Avm2::broadcast_event(context, enter_frame_evt, dobject_constr);
++    if Avm2::has_broadcast_listener(context, "enterFrame", dobject_constr) {
++        let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
++        Avm2::broadcast_event(context, enter_frame_evt, dobject_constr);
++    }
+ }
+@@ -184,5 +262,7 @@ pub fn broadcast_frame_entered<'gc>(context: &mut UpdateContext<'gc>) {
+ pub fn broadcast_frame_constructed<'gc>(context: &mut UpdateContext<'gc>) {
+-    let frame_constructed_evt = EventObject::bare_default_event(context, "frameConstructed");
+     let dobject_constr = context.avm2.classes().display_object;
+-    Avm2::broadcast_event(context, frame_constructed_evt, dobject_constr);
++    if Avm2::has_broadcast_listener(context, "frameConstructed", dobject_constr) {
++        let frame_constructed_evt = EventObject::bare_default_event(context, "frameConstructed");
++        Avm2::broadcast_event(context, frame_constructed_evt, dobject_constr);
++    }
+ }
+@@ -191,5 +271,7 @@ pub fn broadcast_frame_constructed<'gc>(context: &mut UpdateContext<'gc>) {
+ pub fn broadcast_frame_exited<'gc>(context: &mut UpdateContext<'gc>) {
+-    let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
+     let dobject_constr = context.avm2.classes().display_object;
+-    Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
++    if Avm2::has_broadcast_listener(context, "exitFrame", dobject_constr) {
++        let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
++        Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
++    }
+ 
+@@ -202,2 +284,3 @@ fn run_frame_script_cleanup<'gc>(context: &mut UpdateContext<'gc>) {
      while let Some(clip) = context.frame_script_cleanup_queue.pop_front() {
-+        context.frame_work.mark_scripts_dirty();
++        clip.mark_subtree_scripts_dirty(context);
          clip.set_has_pending_script(true);
-@@ -230 +309,105 @@ pub fn catchup_display_object_to_frame<'gc>(
+@@ -230 +313,113 @@ pub fn catchup_display_object_to_frame<'gc>(
  }
 +#[cfg(test)]
 +mod goto_work_tests {
@@ -237,9 +288,17 @@ index 91bdb52..08f5405 100644
 +            suit.post_instantiation(context, None, Instantiator::Movie, false);
 +            suit.enter_frame(context);
 +            suit.construct_frame(context);
++            // Simulate a deeply nested constructor-triggered goto at the guard boundary.
++            context.frame_work.swf9_goto_construct_depth = 15;
 +            suit.goto_frame(context, GotoInfo { frame: 2, stop_or_play: StopOrPlay::Stop });
++            assert_eq!(context.frame_work.swf9_goto_construct_depth, 15);
++            context.frame_work.swf9_goto_construct_depth = 0;
 +            let child = suit.child_by_index(0).expect("target frame must place the child");
 +            assert!(child.object2().is_some(), "getChildAt must see a constructed AVM2 object");
++            for _ in 0..250 {
++                suit.goto_frame(context, GotoInfo { frame: 2, stop_or_play: StopOrPlay::Stop });
++            }
++            assert_eq!(context.frame_work.swf9_goto_construct_depth, 0);
 +            assert_eq!((child.x(), child.y()), (Twips::from_pixels(275.1), Twips::from_pixels(200.1)));
 +            // Equivalent to the frameHandle callback once getChildAt(0) succeeds.
 +            child.set_x(Twips::ZERO);
@@ -255,34 +314,37 @@ index 91bdb52..08f5405 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 5566a44..90011b8 100644
+index 5566a44..cbf3188 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -368,2 +368,3 @@ pub struct Player {
+@@ -368,2 +368,5 @@ pub struct Player {
      recent_run_frame_timings: VecDeque<f64>,
 +    frame_update_elapsed: Duration,
++    frame_update_count: u32,
++    weak_dictionary_cleanup_counter: u8,
  
-@@ -557,2 +558,3 @@ impl Player {
+@@ -557,2 +560,3 @@ impl Player {
          }
 +        let frame_timer = Instant::now();
  
-@@ -567,3 +569,4 @@ impl Player {
+@@ -567,3 +571,4 @@ impl Player {
              self.run_frame();
 -            let elapsed = timer.elapsed().as_millis() as f64;
 +            // Keep fractional milliseconds when estimating the catch-up budget.
 +            let elapsed = FloatDuration::from_std(timer.elapsed()).as_millis();
  
-@@ -620,2 +623,3 @@ impl Player {
+@@ -620,2 +625,4 @@ impl Player {
          self.audio.tick();
 +        self.frame_update_elapsed = frame_timer.elapsed();
++        self.frame_update_count = frame;
      }
-@@ -1519,2 +1523,5 @@ impl Player {
+@@ -1519,2 +1526,5 @@ impl Player {
                  Default::default();
 +            let mut suppress_avm2: smallvec::SmallVec<[usize; 2]> = Default::default();
 +            let mut queued_rollover: Option<InteractiveObject<'_>> = None;
 +            let avm2_stage = context.stage.movie().is_action_script_3();
  
-@@ -1614,2 +1621,8 @@ impl Player {
+@@ -1614,2 +1624,8 @@ impl Player {
                              // Dragged from inside the clicked object to the outside.
 +                            if should_suppress_drag_avm2(
 +                                avm2_stage,
@@ -291,7 +353,7 @@ index 5566a44..90011b8 100644
 +                                suppress_avm2.push(events.len());
 +                            }
                              events.push((
-@@ -1625,2 +1638,8 @@ impl Player {
+@@ -1625,2 +1641,8 @@ impl Player {
                              // Dragged from outside the clicked object to the inside.
 +                            if should_suppress_drag_avm2(
 +                                avm2_stage,
@@ -300,11 +362,11 @@ index 5566a44..90011b8 100644
 +                                suppress_avm2.push(events.len());
 +                            }
                              events.push((
-@@ -1707,2 +1726,3 @@ impl Player {
+@@ -1707,2 +1729,3 @@ impl Player {
                      if let Some(new_over_object) = new_over_object {
 +                        queued_rollover = Some(new_over_object);
                          events.push((
-@@ -1813,2 +1833,12 @@ impl Player {
+@@ -1813,2 +1836,12 @@ impl Player {
                                  new_cursor = over_object.mouse_cursor(context);
 +                                if should_suppress_release_outside_rollover_avm2(
 +                                    over_object.as_displayobject().movie().is_action_script_3(),
@@ -317,51 +379,81 @@ index 5566a44..90011b8 100644
 +                                    suppress_avm2.push(events.len());
 +                                }
                                  events.push((
-@@ -1833,3 +1863,3 @@ impl Player {
+@@ -1833,3 +1866,3 @@ impl Player {
                  let mut refresh = false;
 -                for (object, event) in events {
 +                for (index, (object, event)) in events.into_iter().enumerate() {
                      let display_object = object.as_displayobject();
-@@ -1842,3 +1872,5 @@ impl Player {
+@@ -1842,3 +1875,5 @@ impl Player {
                          }
 -                        if object.event_dispatch_to_avm2(context, event) == ClipEventResult::Handled
 +                        if !suppress_avm2.contains(&index)
 +                            && object.event_dispatch_to_avm2(context, event)
 +                                == ClipEventResult::Handled
                          {
-@@ -2027,3 +2059,2 @@ impl Player {
+@@ -2027,3 +2062,2 @@ impl Player {
          });
 -
          self.needs_render = true;
-@@ -2033,2 +2064,3 @@ impl Player {
+@@ -2033,2 +2067,11 @@ impl Player {
      pub fn render(&mut self) {
++        self.render_internal::<true>();
++    }
++
++    pub fn render_no_draw(&mut self) {
++        self.render_internal::<false>();
++    }
++
++    fn render_internal<const DRAW_FRAME: bool>(&mut self) {
 +        let render_timer = Instant::now();
          let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
-@@ -2088,2 +2120,10 @@ impl Player {
+@@ -2084,6 +2127,18 @@ impl Player {
+ 
+-        self.renderer
+-            .submit_frame(background_color, commands, cache_draws);
++        if DRAW_FRAME {
++            self.renderer.submit_frame(background_color, commands, cache_draws);
++        } else if !cache_draws.is_empty() {
++            self.renderer.submit_frame(background_color, CommandList::new(), cache_draws);
++        }
+ 
          self.needs_render = false;
 +        let update = std::mem::take(&mut self.frame_update_elapsed);
++        let frames = std::mem::take(&mut self.frame_update_count);
 +        let render = render_timer.elapsed();
 +        let total = update + render;
 +        if total > Duration::from_millis(100) {
-+            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms",
++            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms frames={}",
 +                total.as_secs_f64() * 1000.0, update.as_secs_f64() * 1000.0,
-+                render.as_secs_f64() * 1000.0);
++                render.as_secs_f64() * 1000.0, frames);
 +        }
      }
-@@ -2321,2 +2361,3 @@ impl Player {
+@@ -2321,2 +2376,3 @@ impl Player {
                  frame_script_cleanup_queue: VecDeque::new(),
 +                frame_work: Default::default(),
              };
-@@ -2432,3 +2473,3 @@ impl Player {
+@@ -2388,2 +2444,9 @@ impl Player {
+         self.gc_arena.borrow_mut().collect_debt();
++        self.weak_dictionary_cleanup_counter += 1;
++        if self.weak_dictionary_cleanup_counter == 120 {
++            self.weak_dictionary_cleanup_counter = 0;
++            self.mutate_with_update_context(|context| {
++                context.avm2.sweep_weak_dictionaries(context.gc_context);
++            });
++        }
+ 
+@@ -2432,3 +2495,3 @@ impl Player {
              Sockets::update_sockets(context);
 -        })
 +        });
      }
-@@ -3053,2 +3094,3 @@ impl PlayerBuilder {
+@@ -3053,2 +3116,5 @@ impl PlayerBuilder {
                  recent_run_frame_timings: VecDeque::with_capacity(10),
 +                frame_update_elapsed: Duration::ZERO,
++                frame_update_count: 0,
++                weak_dictionary_cleanup_counter: 0,
                  start_time: Instant::now(),
-@@ -3220,2 +3262,41 @@ pub struct DragObject<'gc> {
+@@ -3220,2 +3286,41 @@ pub struct DragObject<'gc> {
  
 +fn should_suppress_drag_avm2(avm2_stage: bool, avm2_target: bool) -> bool {
 +    avm2_stage && avm2_target

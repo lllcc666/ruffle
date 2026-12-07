@@ -1,3 +1,69 @@
+diff --git a/core/src/avm2.rs b/core/src/avm2.rs
+index 7b6ae06..7b0a6e0 100644
+--- a/core/src/avm2.rs
++++ b/core/src/avm2.rs
+@@ -176,2 +176,5 @@ pub struct Avm2<'gc> {
+ 
++    /// Weak-key dictionaries which need periodic removal of dead-key values.
++    weak_dictionaries: Vec<WeakObject<'gc>>,
++
+     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
+@@ -232,2 +235,3 @@ impl<'gc> Avm2<'gc> {
+             broadcast_list: Default::default(),
++            weak_dictionaries: Vec::new(),
+ 
+@@ -379,2 +383,19 @@ impl<'gc> Avm2<'gc> {
+ 
++    pub(crate) fn register_weak_dictionary(&mut self, object: Object<'gc>) {
++        self.weak_dictionaries.push(object.downgrade());
++    }
++
++    pub(crate) fn sweep_weak_dictionaries(&mut self, mc: &Mutation<'gc>) {
++        self.weak_dictionaries.retain(|weak| {
++            if let Some(object) = weak.upgrade(mc) {
++                if let Some(dictionary) = object.as_dictionary_object() {
++                    dictionary.sweep_dead_weak_keys(mc);
++                }
++                true
++            } else {
++                false
++            }
++        });
++    }
++
+     /// Add an object to the broadcast list.
+@@ -419,2 +440,18 @@ impl<'gc> Avm2<'gc> {
+ 
++    /// Avoid allocating an event when no live eligible listener exists.
++    pub(crate) fn has_broadcast_listener(
++        context: &mut UpdateContext<'gc>,
++        event_name: &str,
++        on_type: ClassObject<'gc>,
++    ) -> bool {
++        let name = WStr::from_units(event_name.as_bytes());
++        let gc = context.gc_context;
++        let Some((_, listeners)) = context.avm2.broadcast_list.iter_mut()
++            .find(|(key, _)| key.as_wstr() == name) else { return false; };
++        listeners.retain(|listener| listener.upgrade(gc).is_some());
++        listeners.iter().any(|listener| {
++            listener.upgrade(gc).is_some_and(|object| object.is_of_type(on_type.inner_class_definition()))
++        })
++    }
++
+     /// Dispatch an event on all objects in the current execution list.
+@@ -441,8 +478,6 @@ impl<'gc> Avm2<'gc> {
+ 
+-        let el_length = context
+-            .avm2
+-            .broadcast_list
+-            .entry(event_name)
+-            .or_default()
+-            .len();
++        let Some(el_length) = context.avm2.broadcast_list.get(&event_name).map(Vec::len) else {
++            return;
++        };
++        if el_length == 0 { return; }
+ 
 diff --git a/core/src/avm2/amf.rs b/core/src/avm2/amf.rs
 index cdce466..70cf2a1 100644
 --- a/core/src/avm2/amf.rs
@@ -383,10 +449,10 @@ index 62437ce..d7d813d 100644
 +        };
          let (decoded_str, _, _) = encoder.decode(bytes);
 diff --git a/core/src/avm2/globals/flash/utils/dictionary.rs b/core/src/avm2/globals/flash/utils/dictionary.rs
-index 644bc35..4a01e60 100644
+index 644bc35..b035037 100644
 --- a/core/src/avm2/globals/flash/utils/dictionary.rs
 +++ b/core/src/avm2/globals/flash/utils/dictionary.rs
-@@ -1 +1,19 @@
+@@ -1 +1,20 @@
 +use crate::avm2::Error;
 +use crate::avm2::activation::Activation;
 +use crate::avm2::function::FunctionArgs;
@@ -399,11 +465,12 @@ index 644bc35..4a01e60 100644
 +    this: Value<'gc>,
 +    _args: FunctionArgs<'_, 'gc>,
 +) -> Result<Value<'gc>, Error<'gc>> {
-+    this.as_object()
-+        .unwrap()
-+        .as_dictionary_object()
-+        .unwrap()
-+        .init_weak_keys(activation.gc());
++    let object = this.as_object().unwrap();
++    let dictionary = object.as_dictionary_object().unwrap();
++    if !dictionary.has_weak_keys() {
++        activation.context.avm2.register_weak_dictionary(object);
++    }
++    dictionary.init_weak_keys(activation.gc());
 +    Ok(Value::Undefined)
 +}
 diff --git a/core/src/avm2/globals/json.rs b/core/src/avm2/globals/json.rs
@@ -441,7 +508,7 @@ index ff146c5..7ae94e6 100644
 +
      /// Unwrap this object as a mutable list of event handlers.
 diff --git a/core/src/avm2/object/dictionary_object.rs b/core/src/avm2/object/dictionary_object.rs
-index 095b4c0..5a85679 100644
+index 095b4c0..609ba7e 100644
 --- a/core/src/avm2/object/dictionary_object.rs
 +++ b/core/src/avm2/object/dictionary_object.rs
 @@ -4,3 +4,3 @@ use crate::avm2::Error;
@@ -474,7 +541,7 @@ index 095b4c0..5a85679 100644
 +    #[collect(require_static)]
 +    weak_writes: Cell<u8>,
  }
-@@ -53,2 +65,22 @@ pub struct DictionaryObjectData<'gc> {
+@@ -53,2 +65,30 @@ pub struct DictionaryObjectData<'gc> {
  impl<'gc> DictionaryObject<'gc> {
 +    pub fn init_weak_keys(self, mc: &Mutation<'gc>) {
 +        self.0.weak_keys.set(true);
@@ -488,6 +555,14 @@ index 095b4c0..5a85679 100644
 +        self.0.weak_keys.get()
 +    }
 +
++    /// Release values of collected keys without changing enumeration indices.
++    pub(crate) fn sweep_dead_weak_keys(self, mc: &Mutation<'gc>) {
++        self.base().values_mut(mc).clear_values_where(
++            |key| matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none()),
++            Value::Undefined,
++        );
++    }
++
 +    fn object_key(self, name: Object<'gc>) -> DynamicKey<'gc> {
 +        if self.0.weak_keys.get() {
 +            DynamicKey::WeakObject(WeakObjectKey(name.downgrade()))
@@ -497,12 +572,12 @@ index 095b4c0..5a85679 100644
 +    }
 +
      /// Retrieve a value in the dictionary's object space.
-@@ -57,3 +89,3 @@ impl<'gc> DictionaryObject<'gc> {
+@@ -57,3 +97,3 @@ impl<'gc> DictionaryObject<'gc> {
              .values()
 -            .get(&DynamicKey::Object(name))
 +            .get(&self.object_key(name))
              .map(|v| v.value)
-@@ -64,5 +96,24 @@ impl<'gc> DictionaryObject<'gc> {
+@@ -64,5 +104,24 @@ impl<'gc> DictionaryObject<'gc> {
      pub fn set_property_by_object(self, name: Object<'gc>, value: Value<'gc>, mc: &Mutation<'gc>) {
 -        self.base()
 -            .values_mut(mc)
@@ -530,17 +605,17 @@ index 095b4c0..5a85679 100644
 +            values.insert(key, value);
 +        }
      }
-@@ -71,3 +122,3 @@ impl<'gc> DictionaryObject<'gc> {
+@@ -71,3 +130,3 @@ impl<'gc> DictionaryObject<'gc> {
      pub fn delete_property_by_object(self, name: Object<'gc>, mc: &Mutation<'gc>) {
 -        self.base().values_mut(mc).remove(&DynamicKey::Object(name));
 +        self.base().values_mut(mc).remove(&self.object_key(name));
      }
-@@ -75,3 +126,3 @@ impl<'gc> DictionaryObject<'gc> {
+@@ -75,3 +134,3 @@ impl<'gc> DictionaryObject<'gc> {
      pub fn has_property_by_object(self, name: Object<'gc>) -> bool {
 -        self.base().values().contains_key(&DynamicKey::Object(name))
 +        self.base().values().contains_key(&self.object_key(name))
      }
-@@ -94,2 +145,48 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
+@@ -94,2 +153,48 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
  
 +    fn get_next_enumerant(
 +        self,
@@ -589,7 +664,7 @@ index 095b4c0..5a85679 100644
 +    }
 +
      fn get_enumerant_value(
-@@ -97,9 +194,13 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
+@@ -97,9 +202,13 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
          index: u32,
 -        _activation: &mut Activation<'_, 'gc>,
 +        activation: &mut Activation<'_, 'gc>,
@@ -634,95 +709,232 @@ index a4485ef..4069ed8 100644
 +            // DictionaryObject resolves weak names using the current mutation context.
 +            DynamicKey::WeakObject(_) => Value::Undefined,
              DynamicKey::Uint(val) => Value::Number(*val as f64),
+diff --git a/core/src/character.rs b/core/src/character.rs
+index f184330..72191b2 100644
+--- a/core/src/character.rs
++++ b/core/src/character.rs
+@@ -8,2 +8,3 @@ use crate::display_object::{
+ use crate::font::Font;
++use crate::tag_utils::SwfSlice;
+ use gc_arena::barrier::unlock;
+@@ -90,4 +91,5 @@ pub enum CompressedBitmap {
+     Jpeg {
+-        data: Vec<u8>,
+-        alpha: Option<Vec<u8>>,
++        data: SwfSlice,
++        alpha: Option<SwfSlice>,
++        jpeg_tables: Option<SwfSlice>,
+         width: u32,
+@@ -116,5 +118,15 @@ impl CompressedBitmap {
+                 alpha,
++                jpeg_tables,
+                 width: _,
+                 height: _,
+-            } => ruffle_render::utils::decode_define_bits_jpeg(data, alpha.as_deref()),
++            } => {
++                let tables = jpeg_tables
++                    .as_ref()
++                    .map(|tables| ruffle_render::utils::remove_invalid_jpeg_data(tables.as_ref()));
++                let data = ruffle_render::utils::glue_tables_to_jpeg(data.as_ref(), tables.as_deref());
++                ruffle_render::utils::decode_define_bits_jpeg(
++                    &data,
++                    alpha.as_ref().map(|alpha| alpha.as_ref()),
++                )
++            }
+             CompressedBitmap::Lossless(define_bits_lossless) => {
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index 2425006..c02f8aa 100644
+index 2425006..3aef23c 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
-@@ -1955,2 +1955,3 @@ pub trait TDisplayObject<'gc>:
+@@ -361,3 +361,3 @@ impl Default for DisplayObjectBase<'_> {
+             opaque_background: Default::default(),
+-            flags: Cell::new(DisplayObjectFlags::VISIBLE),
++            flags: Cell::new(DisplayObjectFlags::VISIBLE | DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT | DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS),
+             scroll_rect: Cell::new(None),
+@@ -383,3 +383,3 @@ impl<'gc> DisplayObjectBase<'gc> {
+         let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
+-        self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
++        self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE | DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT | DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS);
+     }
+@@ -1328,2 +1328,32 @@ pub trait TDisplayObject<'gc>:
+ 
++    #[no_dynamic]
++    fn mark_subtree_construct_dirty(self, context: &mut UpdateContext<'gc>) {
++        context.frame_work.mark_construct_dirty();
++        let mut current: Option<DisplayObject<'gc>> = Some(self.into());
++        while let Some(object) = current {
++            let base = object.base();
++            if base.contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { break; }
++            base.set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, true);
++            current = object.parent();
++        }
++    }
++
++    #[no_dynamic]
++    fn mark_subtree_scripts_dirty(self, context: &mut UpdateContext<'gc>) {
++        context.frame_work.mark_scripts_dirty();
++        let mut current: Option<DisplayObject<'gc>> = Some(self.into());
++        while let Some(object) = current {
++            let base = object.base();
++            if base.contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) { break; }
++            base.set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, true);
++            current = object.parent();
++        }
++    }
++
++    #[no_dynamic]
++    fn mark_subtree_all_dirty(self, context: &mut UpdateContext<'gc>) {
++        self.mark_subtree_construct_dirty(context);
++        self.mark_subtree_scripts_dirty(context);
++    }
++
+     #[no_dynamic]
+@@ -1955,2 +1985,3 @@ pub trait TDisplayObject<'gc>:
      fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
-+        context.frame_work.mark_all_dirty();
++        if let Some(old_parent) = self.parent() { old_parent.mark_subtree_all_dirty(context); }
          let had_parent = self.parent().is_some();
+@@ -1958,2 +1989,4 @@ pub trait TDisplayObject<'gc>:
+         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
++        if let Some(parent) = parent { parent.mark_subtree_all_dirty(context); }
++        self.mark_subtree_all_dirty(context);
+         let parent_removed = had_parent && parent.is_none();
+@@ -2491,2 +2524,4 @@ pub trait TDisplayObject<'gc>:
+     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
++        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) { return; }
++        let generation = context.frame_work.scripts_dirty_gen;
+         if let Some(container) = self.as_container() {
+@@ -2496,2 +2531,3 @@ pub trait TDisplayObject<'gc>:
+         }
++        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, generation != context.frame_work.scripts_dirty_gen);
+     }
+@@ -3061,2 +3097,4 @@ bitflags! {
+         const BEING_REMOVED_BY_AVM2   = 1 << 17;
++        const SUBTREE_NEEDS_CONSTRUCT = 1 << 18;
++        const SUBTREE_NEEDS_SCRIPTS   = 1 << 19;
+     }
 diff --git a/core/src/display_object/avm2_button.rs b/core/src/display_object/avm2_button.rs
-index b7cfc01..4a52754 100644
+index b7cfc01..f8a82f8 100644
 --- a/core/src/display_object/avm2_button.rs
 +++ b/core/src/display_object/avm2_button.rs
-@@ -283,2 +283,3 @@ impl<'gc> Avm2Button<'gc> {
+@@ -10,2 +10,3 @@ use crate::backend::audio::AudioManager;
+ use crate::backend::ui::MouseCursor;
++use super::DisplayObjectFlags;
+ use crate::context::{RenderContext, UpdateContext};
+@@ -283,2 +284,3 @@ impl<'gc> Avm2Button<'gc> {
      pub fn set_state(self, context: &mut UpdateContext<'gc>, state: ButtonState) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          self.invalidate_cached_bitmap();
-@@ -335,2 +336,3 @@ impl<'gc> Avm2Button<'gc> {
+@@ -335,2 +337,3 @@ impl<'gc> Avm2Button<'gc> {
      ) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          let child_was_on_stage = child.map(|c| c.is_on_stage(context)).unwrap_or(false);
-@@ -436,2 +438,3 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+@@ -436,2 +439,3 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
      ) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          self.set_default_instance_name(context);
-@@ -440,2 +443,3 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+@@ -440,2 +444,3 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
      fn enter_frame(self, context: &mut UpdateContext<'gc>) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          for state in self.all_state_children(false) {
-@@ -527,2 +531,3 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+@@ -446,2 +451,4 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
++        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { return; }
++        let generation = context.frame_work.construct_dirty_gen;
+         for state in self.all_state_children(false) {
+@@ -527,2 +534,3 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
                  if has_movie_clip_state && self.movie().version() > 9 {
-+                    context.frame_work.mark_scripts_dirty();
++                    self.mark_subtree_scripts_dirty(context);
                      self.0.weird_framescript_order.set(true);
+@@ -560,2 +568,3 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+         }
++        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
+     }
+@@ -563,2 +572,4 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
++        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) { return; }
++        let generation = context.frame_work.scripts_dirty_gen;
+         for state in self.all_state_children(self.0.weird_framescript_order.take()) {
+@@ -566,2 +577,3 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
+         }
++        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, generation != context.frame_work.scripts_dirty_gen);
+     }
 diff --git a/core/src/display_object/container.rs b/core/src/display_object/container.rs
-index 6e53763..11e07f4 100644
+index 6e53763..822937e 100644
 --- a/core/src/display_object/container.rs
 +++ b/core/src/display_object/container.rs
-@@ -212,2 +212,3 @@ pub trait TDisplayObjectContainer<'gc>:
+@@ -212,2 +212,4 @@ pub trait TDisplayObjectContainer<'gc>:
      ) -> Option<DisplayObject<'gc>> {
-+        context.frame_work.mark_all_dirty();
++        let object: DisplayObject<'gc> = self.into();
++        object.mark_subtree_all_dirty(context);
          let removed_child = self
-@@ -251,2 +252,3 @@ pub trait TDisplayObjectContainer<'gc>:
-     ) {
-+        context.frame_work.mark_all_dirty();
+@@ -252,2 +254,3 @@ pub trait TDisplayObjectContainer<'gc>:
          let this: DisplayObject<'_> = (*self).into();
-@@ -276,2 +278,3 @@ pub trait TDisplayObjectContainer<'gc>:
-     ) {
-+        context.frame_work.mark_all_dirty();
++        this.mark_subtree_all_dirty(context);
+         // Verify this is actually our child.
+@@ -277,2 +280,3 @@ pub trait TDisplayObjectContainer<'gc>:
          let this: DisplayObject<'_> = (*self).into();
-@@ -314,2 +317,3 @@ pub trait TDisplayObjectContainer<'gc>:
++        this.mark_subtree_all_dirty(context);
+         let parent_changed = if let Some(old_parent) = child.parent() {
+@@ -314,2 +318,4 @@ pub trait TDisplayObjectContainer<'gc>:
      fn swap_at_index(&mut self, context: &mut UpdateContext<'gc>, index1: usize, index2: usize) {
-+        context.frame_work.mark_all_dirty();
++        let object: DisplayObject<'gc> = (*self).into();
++        object.mark_subtree_all_dirty(context);
          self.raw_container_mut(context.gc())
-@@ -427,2 +431,3 @@ pub trait TDisplayObjectContainer<'gc>:
+@@ -427,2 +433,4 @@ pub trait TDisplayObjectContainer<'gc>:
      ) {
-+        context.frame_work.mark_all_dirty();
++        let object: DisplayObject<'gc> = (*self).into();
++        object.mark_subtree_all_dirty(context);
          debug_assert!(DisplayObject::ptr_eq(
 diff --git a/core/src/display_object/loader_display.rs b/core/src/display_object/loader_display.rs
-index 94b7ee8..f17054c 100644
+index 94b7ee8..cf67dda 100644
 --- a/core/src/display_object/loader_display.rs
 +++ b/core/src/display_object/loader_display.rs
-@@ -59,2 +59,3 @@ impl<'gc> LoaderDisplay<'gc> {
+@@ -4,2 +4,3 @@ use crate::avm2::StageObject as Avm2StageObject;
+ use crate::backend::ui::MouseCursor;
++use super::DisplayObjectFlags;
+ use crate::context::RenderContext;
+@@ -59,2 +60,3 @@ impl<'gc> LoaderDisplay<'gc> {
          obj.set_placed_by_avm2_script(true);
-+        activation.context.frame_work.mark_all_dirty();
++        obj.mark_subtree_all_dirty(activation.context);
          activation.context.orphan_manager.add_orphan_obj(obj.into());
-@@ -99,2 +100,3 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
+@@ -99,2 +101,3 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
      fn enter_frame(self, context: &mut UpdateContext<'gc>) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          let skip_frame = self.base().should_skip_next_enter_frame();
-@@ -123,2 +125,3 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
+@@ -111,2 +114,4 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
+     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
++        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { return; }
++        let generation = context.frame_work.construct_dirty_gen;
+         for child in self.iter_render_list() {
+@@ -114,2 +119,3 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
+         }
++        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
+     }
+@@ -123,2 +129,3 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
      ) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          self.set_default_instance_name(context);
 diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
-index efde9c2..071e9a2 100644
+index efde9c2..9d7b2f3 100644
 --- a/core/src/display_object/movie_clip.rs
 +++ b/core/src/display_object/movie_clip.rs
-@@ -55,2 +55,3 @@ use std::cmp::max;
+@@ -20,2 +20,3 @@ use crate::character::{BitmapCharacter, Character, CompressedBitmap};
+ use crate::config::NetworkingAccessMode;
++use super::DisplayObjectFlags;
+ use crate::context::{ActionType, RenderContext, UpdateContext};
+@@ -55,2 +56,3 @@ use std::cmp::max;
  use std::collections::HashMap;
 +use std::rc::Rc;
  use swf::extensions::ReadSwfExt;
-@@ -376,2 +377,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -376,2 +378,3 @@ impl<'gc> MovieClip<'gc> {
      ) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          let write = Gc::write(context.gc(), self.0);
-@@ -925,2 +927,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -925,2 +928,3 @@ impl<'gc> MovieClip<'gc> {
  
-+                context.frame_work.mark_all_dirty();
++                self.mark_subtree_all_dirty(context);
                  self.0.queued_goto.set(Some(goto_info));
-@@ -1114,5 +1117,23 @@ impl<'gc> MovieClip<'gc> {
+@@ -1114,5 +1118,23 @@ impl<'gc> MovieClip<'gc> {
      ) -> Vec<(WString, FrameNumber)> {
 -        let mut values: Vec<(WString, FrameNumber)> = self
 -            .0
@@ -749,7 +961,7 @@ index efde9c2..071e9a2 100644
 +
 +        let mut values: Vec<_> = shared
              .frame_labels
-@@ -1122,6 +1143,11 @@ impl<'gc> MovieClip<'gc> {
+@@ -1122,6 +1144,11 @@ impl<'gc> MovieClip<'gc> {
              .collect();
 -
          values.sort_unstable_by_key(|(_, frame)| *frame);
@@ -763,69 +975,81 @@ index efde9c2..071e9a2 100644
 +        });
 +        labels
      }
-@@ -1517,2 +1543,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -1517,2 +1544,3 @@ impl<'gc> MovieClip<'gc> {
      ) -> Option<DisplayObject<'gc>> {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          if self.has_child_at_depth(depth) {
-@@ -1651,2 +1678,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -1651,2 +1679,3 @@ impl<'gc> MovieClip<'gc> {
      fn run_goto(mut self, context: &mut UpdateContext<'gc>, frame: FrameNumber, is_implicit: bool) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          if cfg!(feature = "timeline_debug") {
-@@ -1681,2 +1709,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -1681,2 +1710,3 @@ impl<'gc> MovieClip<'gc> {
          let mut goto_commands: Vec<GotoPlaceObject<'_>> = vec![];
 +        let mut goto_depth_index = GotoDepthIndex::default();
  
-@@ -1749,2 +1778,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -1749,2 +1779,3 @@ impl<'gc> MovieClip<'gc> {
                              &mut goto_commands,
 +                            &mut goto_depth_index,
                              is_rewind,
-@@ -1758,2 +1788,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -1758,2 +1789,3 @@ impl<'gc> MovieClip<'gc> {
                          &mut goto_commands,
 +                        &mut goto_depth_index,
                          is_rewind,
-@@ -1867,2 +1898,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -1867,2 +1899,3 @@ impl<'gc> MovieClip<'gc> {
          // Currently `swap_remove` calls futz with the order; but we could use `remove`).
 +        drop(goto_depth_index);
          goto_commands.sort_by_key(|params| params.index);
-@@ -1910,2 +1942,7 @@ impl<'gc> MovieClip<'gc> {
+@@ -1910,2 +1943,19 @@ impl<'gc> MovieClip<'gc> {
              run_inner_goto_frame(context, &removed_frame_scripts, self);
-+            if self.swf_version() <= 9 && self.movie().is_action_script_3() {
-+                // SWF 9 skips the nested frame, but new timeline children must
-+                // be constructed before this clip can run its frame script.
-+                self.construct_frame(context);
++            if self.current_frame() != frame_before_rewind
++                && self.swf_version() <= 9
++                && self.movie().is_action_script_3()
++                && context.frame_work.swf9_goto_construct_depth < 16
++            {
++                // SWF 9 skips the nested frame. Construct only new direct
++                // children; the current clip may itself be in a constructor.
++                context.frame_work.swf9_goto_construct_depth += 1;
++                for child in self.iter_render_list() {
++                    // Allocation precedes the constructor, so this also skips
++                    // a child whose constructor reenters this goto.
++                    if child.object2().is_none() {
++                        child.construct_frame(context);
++                    }
++                }
++                context.frame_work.swf9_goto_construct_depth -= 1;
 +            }
          }
-@@ -2153,2 +2190,3 @@ impl<'gc> MovieClip<'gc> {
-     ) {
-+        context.frame_work.mark_all_dirty();
+@@ -2154,2 +2204,5 @@ impl<'gc> MovieClip<'gc> {
          let current_frame = self.current_frame();
-@@ -2188,2 +2226,3 @@ impl<'gc> MovieClip<'gc> {
++        if frame_id == current_frame {
++            self.mark_subtree_scripts_dirty(context);
++        }
+ 
+@@ -2188,2 +2241,3 @@ impl<'gc> MovieClip<'gc> {
          goto_commands: &mut Vec<GotoPlaceObject<'a>>,
 +        goto_depth_index: &mut GotoDepthIndex,
          is_rewind: bool,
-@@ -2198,5 +2237,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -2198,5 +2252,3 @@ impl<'gc> MovieClip<'gc> {
          let depth: Depth = remove_object.depth.into();
 -        if let Some(i) = goto_commands.iter().position(|o| o.depth() == depth) {
 -            goto_commands.swap_remove(i);
 -        }
 +        goto_depth_index.remove(goto_commands, depth, |command| command.depth());
          if !is_rewind {
-@@ -2484,3 +2521,3 @@ impl<'gc> MovieClip<'gc> {
+@@ -2484,3 +2536,3 @@ impl<'gc> MovieClip<'gc> {
  
 -                    if let Err(e) = callable.call(
 +                    let result = callable.call(
                          &mut activation,
-@@ -2488,3 +2525,4 @@ impl<'gc> MovieClip<'gc> {
+@@ -2488,3 +2540,4 @@ impl<'gc> MovieClip<'gc> {
                          Avm2FunctionArgs::empty(),
 -                    ) {
 +                    );
 +                    if let Err(e) = result {
                          Avm2::uncaught_error(
-@@ -2505,11 +2543,8 @@ impl<'gc> MovieClip<'gc> {
-         if let Some(goto_info) = goto_info {
-+            let no_op = goto_info.frame == self.current_frame();
+@@ -2506,12 +2559,2 @@ impl<'gc> MovieClip<'gc> {
              self.goto_frame_now(context, goto_info);
- 
+-
 -            // In SWFv10+, the `goto_frame_now` above will trigger an inner goto
 -            // frame, which will call `construct_frame`. However, this is not
 -            // the case in SWFv9, where inner goto frames are no-ops, so we need
@@ -833,58 +1057,110 @@ index efde9c2..071e9a2 100644
 -            // constructed. This prevents situations such as a frame script
 -            // queued to run on this frame seeing not-yet-constructed children.
 -            if self.swf_version() <= 9 {
-+            // Cross-frame SWF 9 gotos construct in `run_goto`; preserve the
-+            // existing catch-up for a queued goto to the current frame.
-+            if self.swf_version() <= 9 && no_op {
-                 self.construct_frame(context);
-@@ -2519,4 +2554,7 @@ impl<'gc> MovieClip<'gc> {
+-                self.construct_frame(context);
+-            }
+         }
+@@ -2519,4 +2562,7 @@ impl<'gc> MovieClip<'gc> {
  
 -    fn check_has_pending_script(self) {
 +    fn check_has_pending_script(self, context: &mut UpdateContext<'gc>) {
          let has_pending_script = self.has_frame_script(self.0.current_frame.get());
-+        if has_pending_script {
-+            context.frame_work.mark_scripts_dirty();
++        if has_pending_script && !self.has_pending_script() {
++            self.mark_subtree_scripts_dirty(context);
 +        }
          self.set_has_pending_script(has_pending_script);
-@@ -2539,2 +2577,3 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+@@ -2539,2 +2585,3 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
      fn enter_frame(self, context: &mut UpdateContext<'gc>) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          let skip_frame = self.base().should_skip_next_enter_frame();
-@@ -2651,3 +2690,3 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+@@ -2592,2 +2639,4 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
++        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) { return; }
++        let generation = context.frame_work.construct_dirty_gen;
+         // AVM1 code expects to execute in line with timeline instructions, so
+@@ -2651,4 +2700,5 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
              // to differentiate the pre-existing scripts from those introduced during frame-script phase.
 -            self.check_has_pending_script();
 +            self.check_has_pending_script(context);
          }
-@@ -2753,2 +2792,3 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
++        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, generation != context.frame_work.construct_dirty_gen);
+     }
+@@ -2656,2 +2706,4 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
++        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) { return; }
++        let generation = context.frame_work.scripts_dirty_gen;
+         self.run_local_frame_scripts(context);
+@@ -2661,2 +2713,3 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
          }
-+        context.frame_work.mark_all_dirty();
++        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, generation != context.frame_work.scripts_dirty_gen);
+     }
+@@ -2753,2 +2806,3 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+         }
++        self.mark_subtree_all_dirty(context);
          self.0.set_flag(MovieClipFlags::POST_INSTANTIATED, true);
-@@ -2773,2 +2813,3 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+@@ -2773,2 +2827,3 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
      fn set_object2(self, context: &mut UpdateContext<'gc>, to: Avm2StageObject<'gc>) {
-+        context.frame_work.mark_all_dirty();
++        self.mark_subtree_all_dirty(context);
          let write = Gc::write(context.gc(), self.0);
-@@ -3422,2 +3463,3 @@ impl<'gc> MovieClipData<'gc> {
+@@ -3422,2 +3477,3 @@ impl<'gc> MovieClipData<'gc> {
          goto_commands: &mut Vec<GotoPlaceObject<'a>>,
 +        goto_depth_index: &mut GotoDepthIndex,
          is_rewind: bool,
-@@ -3440,3 +3482,3 @@ impl<'gc> MovieClipData<'gc> {
+@@ -3440,3 +3496,3 @@ impl<'gc> MovieClipData<'gc> {
          );
 -        if let Some(i) = goto_commands.iter().position(|o| o.depth() == depth) {
 +        if let Some(i) = goto_depth_index.find(goto_commands, depth, |command| command.depth()) {
              goto_commands[i].merge(&mut goto_place);
-@@ -3444,2 +3486,3 @@ impl<'gc> MovieClipData<'gc> {
+@@ -3444,2 +3500,3 @@ impl<'gc> MovieClipData<'gc> {
              goto_commands.push(goto_place);
 +            goto_depth_index.record_push(goto_commands, |command| command.depth());
          }
-@@ -4147,2 +4190,3 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+@@ -3622,5 +3679,9 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+         let jpeg_tables = library.jpeg_tables();
+-        let jpeg_data =
+-            ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, jpeg_tables).into_owned();
+-        let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(&jpeg_data)?;
++        let tables = jpeg_tables
++            .as_ref()
++            .map(|tables| ruffle_render::utils::remove_invalid_jpeg_data(tables.as_ref()));
++        let complete_data =
++            ruffle_render::utils::glue_tables_to_jpeg(jpeg_data, tables.as_deref());
++        let (width, height) = ruffle_render::utils::decode_define_bits_jpeg_dimensions(&complete_data)?;
++        let jpeg_data = self.swf_data.to_subslice(jpeg_data);
+         let bitmap = Character::Bitmap(Gc::new(
+@@ -3630,2 +3691,3 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+                 alpha: None,
++                jpeg_tables,
+                 width,
+@@ -3649,4 +3711,5 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+             BitmapCharacter::new(CompressedBitmap::Jpeg {
+-                data: jpeg_data.to_owned(),
++                data: self.swf_data.to_subslice(jpeg_data),
+                 alpha: None,
++                jpeg_tables: None,
+                 width,
+@@ -3672,4 +3735,5 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+             BitmapCharacter::new(CompressedBitmap::Jpeg {
+-                data: jpeg.data.to_owned(),
+-                alpha: Some(jpeg.alpha_data.to_owned()),
++                data: self.swf_data.to_subslice(jpeg.data),
++                alpha: Some(self.swf_data.to_subslice(jpeg.alpha_data)),
++                jpeg_tables: None,
+                 width,
+@@ -4147,2 +4211,3 @@ impl<'gc, 'a> MovieClipShared<'gc> {
          shared.frame_labels.push((cur_frame, label.clone()));
 +        *shared.last_frame_label_range.get_mut() = None;
          if let std::collections::hash_map::Entry::Vacant(v) = shared.frame_labels_map.entry(label) {
-@@ -4184,2 +4228,3 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+@@ -4184,2 +4249,3 @@ impl<'gc, 'a> MovieClipShared<'gc> {
  
 +        *shared.last_frame_label_range.get_mut() = None;
          for FrameLabelData { frame_num, label } in sfl_data.frame_labels {
-@@ -4721,2 +4766,8 @@ struct MovieClipShared<'gc> {
+@@ -4207,3 +4273,3 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+     ) -> Result<(), Error> {
+-        let jpeg_data = reader.read_slice_to_end();
++        let jpeg_data = self.swf_data.to_subslice(reader.read_slice_to_end());
+         self.library_mut(context).set_jpeg_tables(jpeg_data);
+@@ -4721,2 +4787,8 @@ struct MovieClipShared<'gc> {
  
 +struct CachedFrameLabelRange {
 +    from: FrameNumber,
@@ -893,11 +1169,11 @@ index efde9c2..071e9a2 100644
 +}
 +
  #[derive(Default)]
-@@ -4724,2 +4775,3 @@ struct MovieClipSharedMut {
+@@ -4724,2 +4796,3 @@ struct MovieClipSharedMut {
      frame_labels: Vec<(FrameNumber, WString)>,
 +    last_frame_label_range: RefCell<Option<CachedFrameLabelRange>>,
      frame_labels_map: HashMap<WString, FrameNumber>,
-@@ -4816,2 +4868,103 @@ impl<'gc> MovieClipShared<'gc> {
+@@ -4816,2 +4889,103 @@ impl<'gc> MovieClipShared<'gc> {
  
 +/// Depth lookup for a goto's pending placement commands. Small gotos stay
 +/// allocation-free; after the threshold the table remains valid across removals.
@@ -1001,8 +1277,47 @@ index efde9c2..071e9a2 100644
 +}
 +
  /// Stores the placement settings for display objects during a
+diff --git a/core/src/library.rs b/core/src/library.rs
+index b89702e..8403083 100644
+--- a/core/src/library.rs
++++ b/core/src/library.rs
+@@ -9,3 +9,3 @@ use crate::prelude::*;
+ use crate::string::AvmString;
+-use crate::tag_utils::SwfMovie;
++use crate::tag_utils::{SwfMovie, SwfSlice};
+ use gc_arena::{Collect, Mutation};
+@@ -13,3 +13,2 @@ use ruffle_render::backend::RenderBackend;
+ use ruffle_render::bitmap::BitmapHandle;
+-use ruffle_render::utils::remove_invalid_jpeg_data;
+ use ruffle_wstr::{WStr, WString};
+@@ -99,3 +98,4 @@ pub struct MovieLibrary<'gc> {
+     imported_assets: HashMap<AvmString<'gc>, CharacterId>,
+-    jpeg_tables: Option<Vec<u8>>,
++    #[collect(require_static)]
++    jpeg_tables: Option<SwfSlice>,
+     fonts: FontMap<'gc>,
+@@ -308,3 +308,3 @@ impl<'gc> MovieLibrary<'gc> {
+ 
+-    pub fn set_jpeg_tables(&mut self, data: &[u8]) {
++    pub fn set_jpeg_tables(&mut self, data: SwfSlice) {
+         if self.jpeg_tables.is_some() {
+@@ -317,11 +317,7 @@ impl<'gc> MovieLibrary<'gc> {
+         // (Does this happen when there is only a single DefineBits tag?)
+-        self.jpeg_tables = if data.is_empty() {
+-            None
+-        } else {
+-            Some(remove_invalid_jpeg_data(data).to_vec())
+-        }
++        self.jpeg_tables = if data.as_ref().is_empty() { None } else { Some(data) };
+     }
+ 
+-    pub fn jpeg_tables(&self) -> Option<&[u8]> {
+-        self.jpeg_tables.as_ref().map(|data| &data[..])
++    pub fn jpeg_tables(&self) -> Option<SwfSlice> {
++        self.jpeg_tables.clone()
+     }
 diff --git a/core/src/loader.rs b/core/src/loader.rs
-index 4abb839..762d50d 100644
+index 4abb839..29c820c 100644
 --- a/core/src/loader.rs
 +++ b/core/src/loader.rs
 @@ -8,2 +8,3 @@ use crate::avm2::bytearray::ByteArrayStorage;
@@ -1067,7 +1382,7 @@ index 4abb839..762d50d 100644
 +    object.set_slot_no_coerce(url_loader_slots::BYTES_TOTAL, 0u32.into(), uc.gc());
 +
      let player = uc.player_handle();
-@@ -1222,133 +1255,150 @@ pub fn load_data_into_url_loader<'gc>(
+@@ -1222,133 +1255,157 @@ pub fn load_data_into_url_loader<'gc>(
      Box::pin(async move {
 -        let fetch = player
 -            .lock()
@@ -1181,6 +1496,13 @@ index 4abb839..762d50d 100644
 +                            .set_slot(
 +                                url_loader_slots::BYTES_LOADED,
 +                                Avm2Value::from_usize_lossy(body.len()),
++                                &mut activation,
++                            )
++                            .unwrap();
++                        target
++                            .set_slot(
++                                url_loader_slots::BYTES_TOTAL,
++                                Avm2Value::from_usize_lossy(expected),
 +                                &mut activation,
 +                            )
 +                            .unwrap();
@@ -1339,7 +1661,7 @@ index 4abb839..762d50d 100644
 +                } else {
 +                    Avm2EventObject::io_error_event(
                          &mut activation,
-@@ -1356,10 +1406,18 @@ pub fn load_data_into_url_loader<'gc>(
+@@ -1356,10 +1413,18 @@ pub fn load_data_into_url_loader<'gc>(
                          2032,
 -                    );
 -
@@ -1364,7 +1686,7 @@ index 4abb839..762d50d 100644
          })
 +        .await
      })
-@@ -1367,2 +1425,60 @@ pub fn load_data_into_url_loader<'gc>(
+@@ -1367,2 +1432,62 @@ pub fn load_data_into_url_loader<'gc>(
  
 +fn set_url_loader_data<'a, 'gc: 'a>(
 +    body: Vec<u8>,
@@ -1379,7 +1701,7 @@ index 4abb839..762d50d 100644
 +        .coerce_to_string(activation)
 +        .expect("The dataFormat field is typed String");
 +
-+    let data_object = if &data_format == b"binary" {
++    let data_object: Option<Avm2Value<'gc>> = if &data_format == b"binary" {
 +        let storage = ByteArrayStorage::from_vec(activation.context, body);
 +        let bytearray = ByteArrayObject::from_storage(activation.context, storage);
 +
@@ -1416,11 +1738,13 @@ index 4abb839..762d50d 100644
 +        .set_slot(url_loader_slots::BYTES_TOTAL, body_len, activation)
 +        .unwrap();
 +
-+    if let Some(data_object) = data_object {
-+        target
-+            .set_slot(url_loader_slots::DATA, data_object, activation)
-+            .unwrap();
-+    }
++    target
++        .set_slot(
++            url_loader_slots::DATA,
++            data_object.unwrap_or(Avm2Value::Null),
++            activation,
++        )
++        .unwrap();
 +    true
 +}
 +

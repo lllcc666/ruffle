@@ -196,14 +196,14 @@ fs::path SelfPath() {
     return n && n < buf.size() ? fs::path(std::wstring(buf.data(), n)) : fs::path{};
 }
 
-void WriteSessionBanner(const fs::path& logDir) {
+void WriteSessionBanner(const fs::path& logDir, const std::wstring& suffix = L"") {
     SYSTEMTIME t{};
     GetLocalTime(&t);
     wchar_t ts[32];
     swprintf_s(ts, L"[%04u-%02u-%02u %02u:%02u:%02u]", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     const fs::path self = SelfPath();
     const std::wstring line = std::wstring(ts) + L" runtime-sha256=" + kRuntimeSha + L" host=" +
-        (self.empty() ? L"?" : self.wstring()) + L"\n";
+        (self.empty() ? L"?" : self.wstring()) + suffix + L"\n";
     Handle f(CreateFileW((logDir / L"host.log").c_str(), FILE_APPEND_DATA,
                          FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
     DWORD w = 0;
@@ -596,7 +596,12 @@ private:
 
     void HandleProcessExit() {
         if (!process_ || WaitForSingleObject(process_.h, 0) != WAIT_OBJECT_0) return;
-        DWORD code = 0; GetExitCodeProcess(process_.h, &code);
+        DWORD code = 0;
+        if (GetExitCodeProcess(process_.h, &code)) {
+            wchar_t exitCode[64];
+            swprintf_s(exitCode, L" exit-code-dec=%lu exit-code=0x%08lX", code, code);
+            WriteSessionBanner(state_ / L"cache" / L"log", exitCode);
+        }
         UnregisterWait(); KillTimer(window_, kTimer);
         process_.reset(); job_.reset(); child_ = nullptr;
         LayoutViewport();

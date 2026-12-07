@@ -2,18 +2,12 @@ diff --git a/core/src/display_object/edit_text.rs b/core/src/display_object/edit
 index 2d279f2..70e21ba 100644
 --- a/core/src/display_object/edit_text.rs
 +++ b/core/src/display_object/edit_text.rs
-@@ -1289,6 +1289,8 @@ impl<'gc> EditText<'gc> {
-             let descent = metrics.descent(params.height());
-             let caret_height = ascent + descent;
+@@ -1291,2 +1291,4 @@ impl<'gc> EditText<'gc> {
              let mut caret_x = Twips::ZERO;
 +            #[cfg(target_os = "windows")]
 +            let allow_simsun_strike = self.is_device_font() && !self.is_fte();
              font.evaluate(
-                 text,
-                 params,
-@@ -1306,7 +1308,13 @@ impl<'gc> EditText<'gc> {
-                         } else {
-                             context.transform_stack.push(transform);
+@@ -1308,3 +1310,9 @@ impl<'gc> EditText<'gc> {
                          }
 -                        glyph.render(context);
 +                        #[cfg(target_os = "windows")]
@@ -24,24 +18,16 @@ index 2d279f2..70e21ba 100644
 +                            glyph.render(context);
 +                        }
                          context.transform_stack.pop();
-                     }
- 
 diff --git a/core/src/font.rs b/core/src/font.rs
 index d497109..82368db 100644
 --- a/core/src/font.rs
 +++ b/core/src/font.rs
-@@ -5,6 +5,8 @@ mod font_like;
- mod font_renderer;
- mod font_set;
+@@ -7,2 +7,4 @@ mod font_set;
  mod glyph;
 +#[cfg(target_os = "windows")]
 +mod simsun_strike;
  mod text_render_settings;
- 
- pub use atlas::{FontAtlas, FontAtlasGlyph, FontAtlases};
-@@ -329,6 +331,14 @@ impl<'gc> Font<'gc> {
-         font_type: FontType,
-     ) -> Result<Font<'gc>, ttf_parser::FaceParsingError> {
+@@ -331,2 +333,10 @@ impl<'gc> Font<'gc> {
          let face = FontFace::new(data, font_index)?;
 +        #[cfg(target_os = "windows")]
 +        let face = if font_type == FontType::Device
@@ -52,68 +38,43 @@ index d497109..82368db 100644
 +            face
 +        };
          let metrics = face.metrics();
- 
-         Ok(Font(Gc::new(
 diff --git a/core/src/font/font_face.rs b/core/src/font/font_face.rs
-index 831cb23..465ae64 100644
+index 831cb23..1330016 100644
 --- a/core/src/font/font_face.rs
 +++ b/core/src/font/font_face.rs
-@@ -1,9 +1,13 @@
+@@ -1 +1,3 @@
 +#[cfg(target_os = "windows")]
 +use super::simsun_strike::SimSunStrikes;
  use crate::drawing::Drawing;
- use crate::font::{FontMetrics, Glyph};
- use crate::prelude::*;
- use ruffle_render::shape_utils::{DrawCommand, FillRule};
- 
+@@ -6,2 +8,4 @@ use ruffle_render::shape_utils::{DrawCommand, FillRule};
  use std::cell::OnceCell;
 +#[cfg(target_os = "windows")]
 +use std::rc::Rc;
  use std::sync::Arc;
- use swf::FillStyle;
- 
-@@ -74,6 +78,8 @@ impl std::fmt::Debug for FontFileData {
-     }
- }
+@@ -76,2 +80,4 @@ impl std::fmt::Debug for FontFileData {
  
 +const GLYPHS_PER_PAGE: usize = 256;
 +
  /// Represents a raw font file (ie .ttf).
- ///
- /// This should be shared and reused where possible, and it's reparsed every
-@@ -88,7 +94,9 @@ impl std::fmt::Debug for FontFileData {
- #[derive(Debug)]
- pub struct FontFace {
+@@ -90,3 +96,5 @@ pub struct FontFace {
      data: FontFileData,
 -    glyphs: Vec<OnceCell<Option<Glyph>>>,
-+    glyphs: Vec<OnceCell<Box<[OnceCell<Option<Glyph>>; GLYPHS_PER_PAGE]>>>,
++    glyphs: Vec<OnceCell<Box<[OnceCell<Option<Glyph>>]>>>,
 +    #[cfg(target_os = "windows")]
 +    simsun_strikes: Option<Rc<SimSunStrikes>>,
      font_index: u32,
- 
-     ascender: i32,
-@@ -109,7 +117,8 @@ impl FontFace {
-         let descender = -face.descender() as i32;
-         let leading = face.line_gap();
+@@ -111,3 +119,4 @@ impl FontFace {
          let scale = face.units_per_em() as f32;
 -        let glyphs = vec![OnceCell::new(); face.number_of_glyphs() as usize];
 +        let page_count = (face.number_of_glyphs() as usize).div_ceil(GLYPHS_PER_PAGE);
 +        let glyphs = (0..page_count).map(|_| OnceCell::new()).collect();
  
-         // [NA] TODO: This is technically correct for just Kerning, but in practice kerning comes in many forms.
-         // We need to support GPOS to do better at this, but that's a bigger change to font rendering as a whole.
-@@ -127,6 +136,8 @@ impl FontFace {
-             data,
-             font_index,
+@@ -129,2 +138,4 @@ impl FontFace {
              glyphs,
 +            #[cfg(target_os = "windows")]
 +            simsun_strikes: None,
              ascender,
-             descender,
-             leading,
-@@ -135,6 +146,13 @@ impl FontFace {
-         })
-     }
+@@ -137,2 +148,9 @@ impl FontFace {
  
 +    #[cfg(target_os = "windows")]
 +    pub(super) fn with_simsun_strikes(mut self) -> Self {
@@ -123,23 +84,18 @@ index 831cb23..465ae64 100644
 +    }
 +
      pub fn font_index(&self) -> u32 {
-         self.font_index
-     }
-@@ -156,7 +174,10 @@ impl FontFace {
-         let face = ttf_parser::Face::parse(&self.data, self.font_index)
-             .expect("Font was already checked to be valid");
+@@ -158,3 +176,9 @@ impl FontFace {
          if let Some(glyph_id) = face.glyph_index(character) {
 -            return self.glyphs[glyph_id.0 as usize]
 +            let index = glyph_id.0 as usize;
-+            let page = self.glyphs[index / GLYPHS_PER_PAGE]
-+                .get_or_init(|| Box::new(std::array::from_fn(|_| OnceCell::new())));
-+            return page[index % GLYPHS_PER_PAGE]
++            if index >= face.number_of_glyphs() as usize {
++                return None;
++            }
++            let page = self.glyphs.get(index / GLYPHS_PER_PAGE)?
++                .get_or_init(|| vec![OnceCell::new(); GLYPHS_PER_PAGE].into_boxed_slice());
++            return page.get(index % GLYPHS_PER_PAGE)?
                  .get_or_init(|| {
-                     let mut drawing = Drawing::new();
-                     // TTF uses NonZero
-@@ -172,7 +193,10 @@ impl FontFace {
-                             || drawing.self_bounds(true).width(),
-                             |a| Twips::new(a as i32),
+@@ -174,3 +198,6 @@ impl FontFace {
                          );
 -                        Some(Glyph::from_drawing(character, advance, drawing))
 +                        let glyph = Glyph::from_drawing(character, advance, drawing);
@@ -147,11 +103,7 @@ index 831cb23..465ae64 100644
 +                        let glyph = glyph.with_simsun_strikes(self.simsun_strikes.as_ref(), glyph_id.0);
 +                        Some(glyph)
                      } else {
-                         let advance = Twips::new(face.glyph_hor_advance(glyph_id)? as i32);
-                         // If we have advance, then this is either an image, SVG or simply missing (ie whitespace)
-@@ -208,3 +232,26 @@ impl FontFace {
-         Twips::ZERO
-     }
+@@ -210 +237,24 @@ impl FontFace {
  }
 +
 +#[cfg(test)]
@@ -180,76 +132,46 @@ diff --git a/core/src/font/glyph.rs b/core/src/font/glyph.rs
 index 26d9d14..6d21dc4 100644
 --- a/core/src/font/glyph.rs
 +++ b/core/src/font/glyph.rs
-@@ -1,3 +1,5 @@
+@@ -1 +1,3 @@
 +#[cfg(target_os = "windows")]
 +use super::simsun_strike::SimSunStrikes;
  use crate::context::RenderContext;
- use crate::drawing::Drawing;
- use crate::font::FontAtlasGlyph;
-@@ -6,6 +8,8 @@ use ruffle_render::backend::null::NullBitmapSource;
- use ruffle_render::backend::{RenderBackend, ShapeHandle};
- use ruffle_render::transform::Transform;
+@@ -8,2 +10,4 @@ use ruffle_render::transform::Transform;
  use std::cell::{Ref, RefCell};
 +#[cfg(target_os = "windows")]
 +use std::rc::Rc;
  
- #[derive(Debug, Clone)]
- enum SwfGlyphOrShape {
-@@ -103,6 +107,8 @@ impl GlyphShape {
- #[derive(Debug, Clone)]
- pub struct Glyph {
+@@ -105,2 +109,4 @@ pub struct Glyph {
      shape: GlyphShape,
 +    #[cfg(target_os = "windows")]
 +    simsun_strike: Option<(Rc<SimSunStrikes>, u16)>,
      advance: Twips,
- 
-     // The character this glyph represents.
-@@ -114,6 +120,8 @@ impl Glyph {
-     pub fn empty(character: char) -> Self {
-         Self {
+@@ -116,2 +122,4 @@ impl Glyph {
              shape: GlyphShape::None,
 +            #[cfg(target_os = "windows")]
 +            simsun_strike: None,
              advance: Twips::ZERO,
-             character,
-         }
-@@ -122,6 +130,8 @@ impl Glyph {
-     pub fn whitespace(character: char, advance: Twips) -> Self {
-         Self {
+@@ -124,2 +132,4 @@ impl Glyph {
              shape: GlyphShape::None,
 +            #[cfg(target_os = "windows")]
 +            simsun_strike: None,
              advance,
-             character,
-         }
-@@ -130,6 +140,8 @@ impl Glyph {
-     pub fn from_drawing(character: char, advance: Twips, drawing: Drawing) -> Self {
-         Self {
+@@ -132,2 +142,4 @@ impl Glyph {
              shape: GlyphShape::Drawing(Box::new(drawing)),
 +            #[cfg(target_os = "windows")]
 +            simsun_strike: None,
              advance,
-             character,
-         }
-@@ -139,6 +151,8 @@ impl Glyph {
-         Self {
-             advance: Twips::new(swf_glyph.advance.into()),
+@@ -141,2 +153,4 @@ impl Glyph {
              shape: GlyphShape::Swf(Box::new(RefCell::new(SwfGlyphOrShape::Glyph(swf_glyph)))),
 +            #[cfg(target_os = "windows")]
 +            simsun_strike: None,
              character,
-         }
-     }
-@@ -146,11 +160,30 @@ impl Glyph {
-     pub fn from_atlas(character: char, atlas_glyph: FontAtlasGlyph, advance: Twips) -> Self {
-         Self {
+@@ -148,2 +162,4 @@ impl Glyph {
              shape: GlyphShape::AtlasGlyph(atlas_glyph),
 +            #[cfg(target_os = "windows")]
 +            simsun_strike: None,
              advance,
-             character,
-         }
-     }
+@@ -153,2 +169,19 @@ impl Glyph {
  
 +    #[cfg(target_os = "windows")]
 +    pub(super) fn with_simsun_strikes(
@@ -269,8 +191,6 @@ index 26d9d14..6d21dc4 100644
 +    }
 +
      pub fn glyph_render_data(&self, renderer: &mut dyn RenderBackend) -> Option<GlyphRenderData> {
-         self.shape.register(renderer)
-     }
 diff --git a/core/src/font/simsun_strike.rs b/core/src/font/simsun_strike.rs
 new file mode 100644
 index 0000000..d3669fb
@@ -459,9 +379,7 @@ diff --git a/core/src/html/layout.rs b/core/src/html/layout.rs
 index 367e4ad..edf1f28 100644
 --- a/core/src/html/layout.rs
 +++ b/core/src/html/layout.rs
-@@ -508,7 +508,51 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
-         }
-     }
+@@ -510,3 +510,47 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
  
 +    /// Records what font a span actually asked for, then defers to the real resolver.
 +    /// The resolver has four different success paths and only one of them used to be
@@ -509,31 +427,17 @@ index 367e4ad..edf1f28 100644
 +
 +    fn resolve_font_inner(&mut self, span: &TextSpan) -> FontSet<'gc> {
          fn new_empty_font<'gc>(
-             context: &mut dyn LayoutContext<'gc>,
-             span: &TextSpan,
-@@ -575,6 +619,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
-                 let fonts =
-                     self.context
+@@ -577,2 +621,3 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
                          .default_font(default_font, span.style.bold, span.style.italic);
 +                let fonts = self.with_cjk_fallback(fonts, span);
                  if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
-                     return font_sort;
-                 } else {
-@@ -591,6 +636,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
-                 span.style.bold,
-                 span.style.italic,
+@@ -593,2 +638,3 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
              );
 +            let fonts = self.with_cjk_fallback(fonts, span);
              if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
-                 return font_sort;
-             }
-@@ -627,6 +673,9 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
-         let fonts = self
-             .context
+@@ -629,2 +675,5 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
              .default_font(default_font, span.style.bold, span.style.italic);
 +        // Every device-font path appends the CJK fallbacks now, so the old
 +        // HarmonyOS-only special case is subsumed.
 +        let fonts = self.with_cjk_fallback(fonts, span);
          if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
-             font_sort
-         } else {
