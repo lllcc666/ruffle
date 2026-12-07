@@ -25,6 +25,7 @@ on:
       - tools/fuzzer/**
       - tools/stub-report/**
       - tools/build-ruffle-native.ps1
+      - tools/mh.psm1
 
 permissions:
   contents: read
@@ -79,8 +80,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: molehero-ruffle-native-v0.8.0-win64-compile-only
-          path: |
-            ${{ runner.temp }}/molehero-ruffle-native-artifact/ruffle-molehero-native-v0.8.0-win64.exe
-            ${{ runner.temp }}/molehero-ruffle-native-artifact/provenance.json
+          path: ${{ runner.temp }}/molehero-ruffle-native-artifact/
           if-no-files-found: error
           retention-days: 7
