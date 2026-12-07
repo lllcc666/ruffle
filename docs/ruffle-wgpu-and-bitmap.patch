@@ -1,5 +1,5 @@
 diff --git a/core/src/bitmap/bitmap_data.rs b/core/src/bitmap/bitmap_data.rs
-index 851671a..e6502ae 100644
+index 851671a..39efb70 100644
 --- a/core/src/bitmap/bitmap_data.rs
 +++ b/core/src/bitmap/bitmap_data.rs
 @@ -47,3 +47,5 @@ impl LehmerRng {
@@ -9,7 +9,25 @@ index 851671a..e6502ae 100644
 +    Debug, Default, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, bytemuck::Pod, bytemuck::Zeroable,
 +)]
  #[repr(C, align(4))]
-@@ -979,2 +981,39 @@ fn copy_pixels_to_bitmapdata(
+@@ -236,3 +238,5 @@ impl<'gc> BitmapData<'gc> {
+         let data = BitmapRawData::new(width, height, transparency, fill_color);
++        let bytes = data.pixels.capacity() * std::mem::size_of::<Color>();
+         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
++        crate::context::charge_external_allocation(mc.metrics(), bytes);
+ 
+@@ -249,3 +253,5 @@ impl<'gc> BitmapData<'gc> {
+         let data = BitmapRawData::new_with_pixels(width, height, transparency, pixels);
++        let bytes = data.pixels.capacity() * std::mem::size_of::<Color>();
+         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
++        crate::context::charge_external_allocation(mc.metrics(), bytes);
+ 
+@@ -264,3 +270,5 @@ impl<'gc> BitmapData<'gc> {
+         let data = self.0.clone_data(renderer);
++        let bytes = data.pixels.capacity() * std::mem::size_of::<Color>();
+         let data = BitmapRawDataWrapper::new(Gc::new(mc, data.into()));
++        crate::context::charge_external_allocation(mc.metrics(), bytes);
+         Self(data)
+@@ -979,2 +987,39 @@ fn copy_pixels_to_bitmapdata(
  
 +    // Color is four RGBA bytes, with no padding. Check the complete region first;
 +    // otherwise retain the original per-pixel indexing and failure behavior.
@@ -49,7 +67,7 @@ index 851671a..e6502ae 100644
 +    }
 +
      for y in area.y_min..area.y_max {
-@@ -1003,2 +1042,144 @@ fn copy_pixels_to_bitmapdata(
+@@ -1003,2 +1048,144 @@ fn copy_pixels_to_bitmapdata(
  
 +#[cfg(test)]
 +mod readback_tests {
@@ -194,6 +212,28 @@ index 851671a..e6502ae 100644
 +}
 +
  #[derive(Copy, Clone, Debug)]
+diff --git a/render/src/backend.rs b/render/src/backend.rs
+index 14581c3..196a95b 100644
+--- a/render/src/backend.rs
++++ b/render/src/backend.rs
+@@ -27,3 +27,17 @@ pub struct BitmapCacheEntry {
+ 
++/// Logical pool charges; these exclude live non-pooled resources and driver overhead.
++#[derive(Clone, Copy, Debug)]
++pub struct RenderMemoryStats {
++    pub texture_cached_bytes: u64,
++    pub texture_reserved_bytes: u64,
++    pub readback_cached_bytes: u64,
++    pub readback_reserved_bytes: u64,
++}
++
+ pub trait RenderBackend: Any {
++    /// Pool charges if supported by this backend.
++    fn memory_stats(&self) -> Option<RenderMemoryStats> {
++        None
++    }
++
+     fn viewport_dimensions(&self) -> ViewportDimensions;
 diff --git a/render/wgpu/shaders/blend/alpha.wgsl b/render/wgpu/shaders/blend/alpha.wgsl
 index 6749ad4..b027f9e 100644
 --- a/render/wgpu/shaders/blend/alpha.wgsl
@@ -383,7 +423,7 @@ index b30fc1a..accd303 100644
 +        clamp((f.r_to_a * rgb.r) + (f.g_to_a * rgb.g) + (f.b_to_a * rgb.b) + (f.a_to_a * src.a) + (f.a_extra / 255.0), 0.0, 1.0),
      );
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 0e6995e..bd60af2 100644
+index 0e6995e..3fa2652 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
 @@ -1,6 +1,6 @@
@@ -395,6 +435,11 @@ index 0e6995e..bd60af2 100644
 -use crate::mesh::{CommonGradient, Mesh, PendingDraw};
 +use crate::mesh::{CommonGradient, DrawType, Mesh, PendingDraw, as_mesh};
  use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
+@@ -19,3 +19,3 @@ use ruffle_render::backend::{
+ };
+-use ruffle_render::backend::{RenderBackend, ShapeHandle, ViewportDimensions};
++use ruffle_render::backend::{RenderBackend, RenderMemoryStats, ShapeHandle, ViewportDimensions};
+ use ruffle_render::bitmap::{
 @@ -23,3 +23,3 @@ use ruffle_render::bitmap::{
  };
 -use ruffle_render::commands::CommandList;
@@ -527,12 +572,26 @@ index 0e6995e..bd60af2 100644
          Mesh {
 +            bounds,
              draws,
-@@ -456,3 +532,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -428,2 +504,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
++    fn memory_stats(&self) -> Option<RenderMemoryStats> {
++        let (texture_cached_bytes, texture_reserved_bytes) = self.texture_pool.memory_stats();
++        let (readback_cached_bytes, readback_reserved_bytes) = self.offscreen_buffer_pool.memory_stats();
++        Some(RenderMemoryStats {
++            texture_cached_bytes,
++            texture_reserved_bytes,
++            readback_cached_bytes,
++            readback_reserved_bytes,
++        })
++    }
++
+     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+@@ -456,3 +543,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          self.viewport_scale_factor = dimensions.scale_factor;
 -        self.texture_pool = TexturePool::new();
 +        self.texture_pool = self.offscreen_texture_pool.with_shared_budget();
      }
-@@ -565,5 +641,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -565,5 +652,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              let texture = as_texture(&entry.handle);
 +            let cache_segments_before = self.offscreen_texture_pool.streamed_segments();
              let surface = Surface::new(
@@ -540,15 +599,15 @@ index 0e6995e..bd60af2 100644
 -                self.surface.quality(),
 +                offscreen_quality(self.surface.quality(), texture.texture.width(), texture.texture.height()),
                  texture.texture.width(),
-@@ -584,3 +661,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -584,3 +672,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                      &self.descriptors,
 -                    &self.meshes,
                      entry.commands,
-@@ -613,3 +689,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -613,3 +700,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                      &self.descriptors,
 -                    &self.meshes,
                      entry.commands,
-@@ -643,3 +718,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -643,3 +729,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              // but its hundreds of children each have their own bitmap caches).
 -            self.active_frame.maybe_flush(&self.descriptors);
 +            let streamed_segments_delta = self
@@ -559,11 +618,11 @@ index 0e6995e..bd60af2 100644
 +            self.active_frame
 +                .maybe_flush_with_weight(&self.descriptors, flush_weight);
          }
-@@ -660,3 +741,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -660,3 +752,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                  .scope("Frame commands", &mut self.active_frame.command_encoder),
 -            &self.meshes,
              commands,
-@@ -671,3 +751,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -671,3 +762,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              .submit_for_target(&self.descriptors, &self.target, frame_output);
 -        self.offscreen_texture_pool = TexturePool::new();
 +        // The offscreen pool used to be replaced here on every frame, which threw away the
@@ -572,19 +631,21 @@ index 0e6995e..bd60af2 100644
 +        self.offscreen_texture_pool.advance_frame();
 +        self.offscreen_buffer_pool.advance_frame();
 +        self.chunk_buffers.finish_frame(&self.descriptors.device);
++        // Make progress on deferred resource destruction without waiting for the GPU.
++        let _ = self.descriptors.device.poll(wgpu::PollType::Poll);
          self.profiler
-@@ -677,2 +762,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -677,2 +775,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          self.profiler.process_finished_frame(timestamp_period);
 +
      }
-@@ -691,2 +777,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -691,2 +790,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
 +        // Bitmap reuse is disabled: dropping the BitmapHandle does not guarantee that
 +        // meshes, wgpu texture/view clones, or bind groups have released the resource.
 +        // Queue writes for reused textures can also precede older unsubmitted commands.
 +        // Observed reuse was only about 1-2.5% in field logs.
          let texture_label = create_debug_label!("Bitmap");
-@@ -709,17 +799,20 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -709,17 +812,21 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
 -        self.descriptors.queue.write_texture(
 -            wgpu::TexelCopyTextureInfo {
@@ -602,7 +663,8 @@ index 0e6995e..bd60af2 100644
 -            extent,
 -        );
 +        // wgpu zero-initializes new textures before use; skip a redundant blank upload.
-+        if bitmap_has_nonzero_bytes(bitmap.data()) {
++        // Above 4 MiB, avoid scanning an entire blank image just to skip the upload.
++        if bitmap.data().len() > 4 * 1024 * 1024 || bitmap_has_nonzero_bytes(bitmap.data()) {
 +            self.descriptors.queue.write_texture(
 +                wgpu::TexelCopyTextureInfo {
 +                    texture: &texture,
@@ -620,18 +682,18 @@ index 0e6995e..bd60af2 100644
 +            );
 +        }
  
-@@ -799,2 +892,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -799,2 +906,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
      ) -> Option<Box<dyn SyncHandle>> {
 +        let streamed_before = self.offscreen_texture_pool.streamed_surfaces();
          let texture = as_texture(&handle);
-@@ -807,3 +901,5 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -807,3 +915,5 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
 -        let mut target = TextureTarget {
 +        let offscreen_quality = offscreen_quality(quality, extent.width, extent.height);
 +
 +        let target = TextureTarget {
              size: extent,
-@@ -814,9 +910,5 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -814,9 +924,5 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
 -        let frame_output = target
 -            .get_next_texture()
@@ -642,7 +704,7 @@ index 0e6995e..bd60af2 100644
 -            quality,
 +            offscreen_quality,
              texture.texture.width(),
-@@ -825,18 +917,57 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -825,18 +931,57 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          );
 -        surface.draw_commands_and_copy_to(
 -            frame_output.view(),
@@ -716,35 +778,40 @@ index 0e6995e..bd60af2 100644
 +        self.active_frame
 +            .maybe_flush_with_weight(&self.descriptors, flush_weight);
          Some(self.make_queue_sync_handle(target, None, handle, bounds))
-@@ -1266,2 +1397,4 @@ pub enum RenderTargetMode {
+@@ -1244,3 +1389,3 @@ async fn request_device(
+             required_limits: limits,
+-            memory_hints: Default::default(),
++            memory_hints: wgpu::MemoryHints::MemoryUsage,
+             trace: wgpu::Trace::Off,
+@@ -1266,2 +1411,4 @@ pub enum RenderTargetMode {
      ExistingWithColor(wgpu::Texture, wgpu::Color),
 +    // Preserve the provided texture and draw directly into it.
 +    ExistingWithTexture(wgpu::Texture),
  }
-@@ -1274,2 +1407,3 @@ impl RenderTargetMode {
+@@ -1274,2 +1421,3 @@ impl RenderTargetMode {
              RenderTargetMode::ExistingWithColor(_, color) => Some(*color),
 +            RenderTargetMode::ExistingWithTexture(_) => None,
          }
-@@ -1326,5 +1460,3 @@ impl ActiveFrame {
+@@ -1326,5 +1474,3 @@ impl ActiveFrame {
              &mut self.command_encoder,
 -            descriptors
 -                .device
 -                .create_command_encoder(&Default::default()),
 +            descriptors.device.create_command_encoder(&Default::default()),
          );
-@@ -1336,2 +1468,6 @@ impl ActiveFrame {
+@@ -1336,2 +1482,6 @@ impl ActiveFrame {
      pub fn maybe_flush(&mut self, descriptors: &Descriptors) {
 +        self.maybe_flush_with_weight(descriptors, 1);
 +    }
 +
 +    pub fn maybe_flush_with_weight(&mut self, descriptors: &Descriptors, weight: u32) {
          // [NA] This is kind of a hack.
-@@ -1340,3 +1476,3 @@ impl ActiveFrame {
+@@ -1340,3 +1490,3 @@ impl ActiveFrame {
          // Hard to track that though... so let's just flush it out if we do more than X draws per frame
 -        self.draws_since_flush += 1;
 +        self.draws_since_flush = self.draws_since_flush.saturating_add(weight.max(1));
  
-@@ -1347 +1483,317 @@ impl ActiveFrame {
+@@ -1347 +1497,317 @@ impl ActiveFrame {
  }
 +
 +#[cfg(all(test, target_os = "windows"))]
@@ -1063,7 +1130,7 @@ index 0e6995e..bd60af2 100644
 +    }
 +}
 diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
-index 4239845..ca0c6e4 100644
+index 4239845..c68a528 100644
 --- a/render/wgpu/src/buffer_pool.rs
 +++ b/render/wgpu/src/buffer_pool.rs
 @@ -1,15 +1,125 @@
@@ -1198,7 +1265,7 @@ index 4239845..ca0c6e4 100644
 +        })))
 +    }
  }
-@@ -21,2 +131,80 @@ impl TexturePool {
+@@ -21,2 +131,85 @@ impl TexturePool {
  
 +    fn with_budget(budget: Arc<Mutex<TextureCacheBudget>>) -> Self {
 +        Self {
@@ -1210,6 +1277,11 @@ index 4239845..ca0c6e4 100644
 +            streamed_surfaces: 0,
 +            streamed_segments: 0,
 +        }
++    }
++
++    pub(crate) fn memory_stats(&self) -> (u64, u64) {
++        let budget = self.budget.lock().expect("Texture budget lock poisoned");
++        (budget.cached_bytes, budget.reserved_bytes)
 +    }
 +
 +    // Main and offscreen pools belonging to one renderer share this budget.
@@ -1279,7 +1351,7 @@ index 4239845..ca0c6e4 100644
 +    }
 +
      pub fn get_texture(
-@@ -35,49 +223,126 @@ impl TexturePool {
+@@ -35,49 +228,126 @@ impl TexturePool {
          };
 -        let pool = self.pools.entry(key).or_insert_with(|| {
 -            let label = if cfg!(feature = "render_debug_labels") {
@@ -1448,13 +1520,13 @@ index 4239845..ca0c6e4 100644
 +        self.globals_cache.put(key, Arc::clone(&globals));
 +        globals
      }
-@@ -95,4 +360,3 @@ struct TextureKey {
+@@ -95,4 +365,3 @@ struct TextureKey {
  struct GlobalsKey {
 -    viewport_width: u32,
 -    viewport_height: u32,
 +    view: ViewRegion,
  }
-@@ -122,2 +386,143 @@ impl BufferDescription for AlwaysCompatible {
+@@ -122,2 +391,143 @@ impl BufferDescription for AlwaysCompatible {
  
 +#[derive(Debug)]
 +struct PoolBudget<T> {
@@ -1598,7 +1670,7 @@ index 4239845..ca0c6e4 100644
 +}
 +
  pub struct BufferPool<Type, Description: BufferDescription> {
-@@ -136,3 +541,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+@@ -136,3 +546,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
          Self {
 -            available: Arc::new(Mutex::new(vec![])),
 +            available: Arc::new(PoolInner {
@@ -1607,7 +1679,7 @@ index 4239845..ca0c6e4 100644
 +                budget: None,
 +            }),
              constructor,
-@@ -141,2 +550,73 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+@@ -141,2 +555,80 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
  
 +    fn new_budgeted(
 +        constructor: Constructor<Type, Description>,
@@ -1673,6 +1745,13 @@ index 4239845..ca0c6e4 100644
 +        drop(expired);
 +    }
 +
++    pub(crate) fn memory_stats(&self) -> (u64, u64) {
++        self.available.budget.as_ref().map_or((0, 0), |budget| {
++            let shared = budget.shared.lock().expect("Buffer budget lock poisoned");
++            (shared.cached_bytes, shared.reserved_bytes)
++        })
++    }
++
 +    #[cfg(test)]
 +    pub(crate) fn cached_bytes(&self) -> u64 {
 +        self.available.budget.as_ref().map_or(0, |budget| {
@@ -1681,7 +1760,7 @@ index 4239845..ca0c6e4 100644
 +    }
 +
      pub fn take(
-@@ -146,24 +626,90 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+@@ -146,24 +638,90 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
      ) -> PoolEntry<Type, Description> {
 -        let mut guard = self
 -            .available
@@ -1790,15 +1869,15 @@ index 4239845..ca0c6e4 100644
 +            drop(evicted);
 +            (item.0, item.1, reservation)
          };
-@@ -173,2 +719,3 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
+@@ -173,2 +731,3 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
              pool: Arc::downgrade(&self.available),
 +            reservation,
          }
-@@ -181,2 +728,3 @@ pub struct PoolEntry<Type, Description: BufferDescription> {
+@@ -181,2 +740,3 @@ pub struct PoolEntry<Type, Description: BufferDescription> {
      pool: Weak<PoolInner<(Type, Description)>>,
 +    reservation: Option<Reservation<(Type, Description)>>,
  }
-@@ -200,2 +748,7 @@ impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description>
+@@ -200,2 +760,7 @@ impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description>
      fn drop(&mut self) {
 +        // A failed mapping may leave a buffer pending; do not recycle during unwind.
 +        if std::thread::panicking() {
@@ -1806,7 +1885,7 @@ index 4239845..ca0c6e4 100644
 +        }
 +
          if let Some(item) = self.item.take()
-@@ -203,5 +756,38 @@ impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description>
+@@ -203,5 +768,38 @@ impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description>
          {
 -            pool.lock()
 -                .expect("Should not be able to lock recursively")
@@ -1848,7 +1927,7 @@ index 4239845..ca0c6e4 100644
 +            // A rejected resource is dropped only after both locks are released.
 +            drop(returned);
          }
-@@ -217 +803,443 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
+@@ -217 +815,443 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
  }
 +
 +#[cfg(test)]

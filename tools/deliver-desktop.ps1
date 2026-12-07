@@ -4,6 +4,7 @@ param(
     [string]$RunId = '',
     [string]$Commit = '',
     [string]$DeliverName = '',
+    [string]$RuntimeDir = '',
     [string]$ClientDir = 'D:\new-molehero\Client',
     [switch]$RunTests,
     [switch]$SkipTests, # Compatibility: tests are skipped by default.
@@ -15,17 +16,24 @@ $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $rtRoot = Join-Path $repo 'runtime/native'
 
+if ($RunId -and $RuntimeDir) { throw 'Use either -RunId or -RuntimeDir.' }
 if ($RunId) {
-    $p = @{ RunId = $RunId }; if ($Commit) { $p.Commit = $Commit }
+    $p = @{ RunId = $RunId }; if ($Commit) { $p.Commit = $Commit }; if ($KeepOldRuntimes) { $p.KeepOld = $true }
     $inst = & (Join-Path $PSScriptRoot 'install-actions-build.ps1') @p
     $Commit = $inst.RecipeCommit
+} elseif ($RuntimeDir) {
+    $runtime = Get-Item -LiteralPath $RuntimeDir
+    if (-not $runtime.PSIsContainer -or $runtime.Name -notmatch '^[0-9a-fA-F]{40}$') { throw 'RuntimeDir must be an installed <40-hex-commit> directory.' }
+    if ($Commit -and $Commit -ine $runtime.Name) { throw 'RuntimeDir does not match Commit.' }
+    $Commit = $runtime.Name; $RuntimeDir = $runtime.FullName
 } elseif (-not $Commit) {
     $dirs = @(Get-ChildItem -LiteralPath $rtRoot -Directory | Where-Object { $_.Name -match '^[0-9a-f]{40}$' })
-    if ($dirs.Count -ne 1) { throw "Specify -Commit or -RunId (found $($dirs.Count) runtimes in $rtRoot)." }
+    if ($dirs.Count -ne 1) { throw "Specify -Commit, -RunId or -RuntimeDir (found $($dirs.Count) runtimes in $rtRoot)." }
     $Commit = $dirs[0].Name
 }
 
 if ($Commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Commit must be a 40-digit hexadecimal SHA.' }
+if (-not $RuntimeDir) { $RuntimeDir = Join-Path $rtRoot $Commit }
 if (-not $DeliverName) { $DeliverName = "摩尔勇士桌面版-字体清晰度与性能工作流优化-$($Commit.Substring(0, 8).ToLowerInvariant()).exe" }
 if ($DeliverName -and ([IO.Path]::GetFileName($DeliverName) -cne $DeliverName -or $DeliverName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0)) {
     throw 'DeliverName must be a standalone file name.'
@@ -49,7 +57,7 @@ if ($RunTests) {
     & (Join-Path $repo 'launcher/client/tests/run-webview2-fixture.ps1'); if ($LASTEXITCODE -ne 0) { throw 'webview2_fixture failed' }
 }
 
-$rtExe = Join-Path $rtRoot "$Commit/ruffle-molehero-native-v0.8.0-win64.exe"
+$rtExe = Join-Path $RuntimeDir 'ruffle-molehero-native-v0.8.0-win64.exe'
 $rtSha = (Get-FileHash -LiteralPath $rtExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $buildName = 'desktop-de2bf33f'; $buildDir = Join-Path $repo "build/$buildName"
 $wv2Sdk = (Resolve-Path (Join-Path $repo 'tools/dependencies/webview2-1.0.3595.46')).Path

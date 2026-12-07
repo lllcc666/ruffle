@@ -7,7 +7,8 @@ param(
     [string]$RunId = '',
     [string]$Repo = 'lllcc666/ruffle',
     [string]$ArtifactName = 'molehero-ruffle-native-v0.8.0-win64-compile-only',
-    [ValidateRange(1, 32)][int]$Chunks = 12
+    [ValidateRange(1, 32)][int]$Chunks = 12,
+    [switch]$KeepOld
 )
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Set-StrictMode -Version Latest
 if (-not $IsWindows -or $PWD.Provider.Name -ne 'FileSystem') { throw 'Use PowerShell 7 on Windows from a file-system location.' }
@@ -71,6 +72,17 @@ try {
         if (-not $f.ContainsKey('run') -or $f['run'] -cnotmatch '\A[1-9][0-9]*/[1-9][0-9]*\z') { throw 'Invalid provenance run field.' }
         if ($f.ContainsKey('executable-bytes') -and ($f['executable-bytes'] -cnotmatch '\A[1-9][0-9]{0,8}\z' -or [long]$f['executable-bytes'] -ne $ExeLength)) { throw 'Provenance executable-bytes mismatch.' }
         if (-not $f.ContainsKey('executable-sha256') -or $f['executable-sha256'] -cnotmatch '\A[0-9a-fA-F]{64}\z') { throw 'Invalid executable-sha256.' }
+        $recipeText = [IO.File]::ReadAllText((Join-Path $project 'tools/build-ruffle-native.ps1'))
+        $m = [regex]::Match($recipeText, '(?s)\$requiredPatches\s*=\s*@\((.*?)\)')
+        if (-not $m.Success) { throw 'Cannot parse patch recipe.' }
+        $patches = @([regex]::Matches($m.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value })
+        if ($patches.Count -ne 6 -or ($patches | Select-Object -Unique).Count -ne 6) { throw 'Expected six unique recipe patches.' }
+        for ($i = 0; $i -lt $patches.Count; $i++) {
+            $key = "patch-$($i + 1)"; $path = Join-Path $project $patches[$i]
+            $expected = "$($patches[$i]) sha256=$(Get-Sha256 $path)"
+            if (-not $f.ContainsKey($key) -or $f[$key] -cne $expected) { throw "Provenance patch mismatch: $key ($($patches[$i]))." }
+        }
+        Write-Host 'PATCHES_VERIFIED=6/6'
         return $f['executable-sha256'].ToLowerInvariant()
     }
     function Assert-Executable([string]$p, [long]$len, [string]$exp) {
@@ -124,6 +136,14 @@ try {
                 throw "Refusing to overwrite an installation with different bytes: $dest"
             }
             $status = 'AlreadyInstalled'
+        }
+        if (-not $KeepOld) {
+            foreach ($old in @(Get-ChildItem -LiteralPath $kindRoot -Directory -Force)) {
+                if ($old.FullName -ieq $dest -or ($stage -and $old.FullName -ieq $stage)) { continue }
+                Assert-NoReparse $old.FullName
+                [IO.Directory]::Delete($old.FullName, $true)
+                Write-Host "REMOVED_OLD_RUNTIME=$($old.FullName)"
+            }
         }
         [pscustomobject]@{ Status=$status; Kind='native'; RecipeCommit=$commit; Executable=[IO.Path]::Combine($dest,$exeName); Provenance=[IO.Path]::Combine($dest,$manifestName); SHA256=$expectedDigest }
     } finally {

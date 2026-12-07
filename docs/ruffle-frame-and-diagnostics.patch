@@ -1,13 +1,67 @@
 diff --git a/core/src/context.rs b/core/src/context.rs
-index 4e114f5..9bdaae6 100644
+index 4e114f5..50db69b 100644
 --- a/core/src/context.rs
 +++ b/core/src/context.rs
-@@ -221,2 +221,4 @@ pub struct UpdateContext<'gc> {
+@@ -57,2 +57,53 @@ use web_time::Instant;
+ 
++/// Convert newly allocated non-GC storage to GC work units. In gc-arena 0.7,
++/// debt is measured in objects, not bytes; 16 MiB of growth contributes enough
++/// work for approximately one cycle of the current heap. This is a pacing hint,
++/// not a live-byte counter, and freed storage must not subtract consumed debt.
++pub(crate) fn charge_external_allocation(metrics: &gc_arena::metrics::Metrics, bytes: usize) {
++    if bytes != 0 {
++        let heap_objects = metrics.total_gc_count().max(256) as f64;
++        metrics.adjust_debt(heap_objects * bytes as f64 / (8.0 * 1024.0 * 1024.0));
++    }
++}
++
++/// An unloaded display tree may become unreachable without further allocation.
++pub(crate) fn request_gc_after_unload(metrics: &gc_arena::metrics::Metrics) {
++    let target = metrics.total_gc_count().max(256) as f64 * 2.0;
++    // Several unloads in the same update should request one collection, not
++    // accumulate a full-heap pass for every unloaded child.
++    metrics.adjust_debt((target - metrics.allocation_debt()).max(0.0));
++}
++
++#[cfg(test)]
++mod external_gc_tests {
++    use super::{charge_external_allocation, request_gc_after_unload};
++    use gc_arena::{Arena, Gc, Rootable, Static};
++    use std::rc::Rc;
++
++    #[test]
++    fn external_allocation_pays_for_unreachable_objects() {
++        let marker = Rc::new(());
++        let mut arena = Arena::<Rootable![()]>::new(|_| ());
++        arena.mutate(|mc, _| {
++            Gc::new(mc, Static(Rc::clone(&marker)));
++            charge_external_allocation(mc.metrics(), 16 * 1024 * 1024);
++        });
++        assert_eq!(Rc::strong_count(&marker), 2);
++        arena.collect_debt();
++        assert_eq!(Rc::strong_count(&marker), 1);
++    }
++
++    #[test]
++    fn unload_requests_collection_without_new_allocations() {
++        let marker = Rc::new(());
++        let mut arena = Arena::<Rootable![()]>::new(|_| ());
++        arena.mutate(|mc, _| {
++            Gc::new(mc, Static(Rc::clone(&marker)));
++            request_gc_after_unload(mc.metrics());
++        });
++        arena.collect_debt();
++        assert_eq!(Rc::strong_count(&marker), 1);
++    }
++}
++
+ /// `UpdateContext` holds shared data that is used by the various subsystems of Ruffle.
+@@ -221,2 +272,4 @@ pub struct UpdateContext<'gc> {
  
 +    /// Per-frame timings, borrowed directly from the player without interior mutability.
 +
      /// Manager of in-progress media streams.
-@@ -245,2 +247,4 @@ pub struct UpdateContext<'gc> {
+@@ -245,2 +298,4 @@ pub struct UpdateContext<'gc> {
      pub frame_script_cleanup_queue: VecDeque<MovieClip<'gc>>,
 +
 +    pub(crate) frame_work: crate::frame_lifecycle::FrameWork,
@@ -308,37 +362,38 @@ index 91bdb52..ab7d6d6 100644
 +    }
 +}
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 5566a44..cbf3188 100644
+index 5566a44..45aca18 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -368,2 +368,5 @@ pub struct Player {
+@@ -368,2 +368,6 @@ pub struct Player {
      recent_run_frame_timings: VecDeque<f64>,
 +    frame_update_elapsed: Duration,
 +    frame_update_count: u32,
 +    weak_dictionary_cleanup_counter: u8,
++    memory_stats_frame_counter: u16,
  
-@@ -557,2 +560,3 @@ impl Player {
+@@ -557,2 +561,3 @@ impl Player {
          }
 +        let frame_timer = Instant::now();
  
-@@ -567,3 +571,4 @@ impl Player {
+@@ -567,3 +572,4 @@ impl Player {
              self.run_frame();
 -            let elapsed = timer.elapsed().as_millis() as f64;
 +            // Keep fractional milliseconds when estimating the catch-up budget.
 +            let elapsed = FloatDuration::from_std(timer.elapsed()).as_millis();
  
-@@ -620,2 +625,4 @@ impl Player {
+@@ -620,2 +626,4 @@ impl Player {
          self.audio.tick();
 +        self.frame_update_elapsed = frame_timer.elapsed();
 +        self.frame_update_count = frame;
      }
-@@ -1519,2 +1526,5 @@ impl Player {
+@@ -1519,2 +1527,5 @@ impl Player {
                  Default::default();
 +            let mut suppress_avm2: smallvec::SmallVec<[usize; 2]> = Default::default();
 +            let mut queued_rollover: Option<InteractiveObject<'_>> = None;
 +            let avm2_stage = context.stage.movie().is_action_script_3();
  
-@@ -1614,2 +1624,8 @@ impl Player {
+@@ -1614,2 +1625,8 @@ impl Player {
                              // Dragged from inside the clicked object to the outside.
 +                            if should_suppress_drag_avm2(
 +                                avm2_stage,
@@ -347,7 +402,7 @@ index 5566a44..cbf3188 100644
 +                                suppress_avm2.push(events.len());
 +                            }
                              events.push((
-@@ -1625,2 +1641,8 @@ impl Player {
+@@ -1625,2 +1642,8 @@ impl Player {
                              // Dragged from outside the clicked object to the inside.
 +                            if should_suppress_drag_avm2(
 +                                avm2_stage,
@@ -356,11 +411,11 @@ index 5566a44..cbf3188 100644
 +                                suppress_avm2.push(events.len());
 +                            }
                              events.push((
-@@ -1707,2 +1729,3 @@ impl Player {
+@@ -1707,2 +1730,3 @@ impl Player {
                      if let Some(new_over_object) = new_over_object {
 +                        queued_rollover = Some(new_over_object);
                          events.push((
-@@ -1813,2 +1836,12 @@ impl Player {
+@@ -1813,2 +1837,12 @@ impl Player {
                                  new_cursor = over_object.mouse_cursor(context);
 +                                if should_suppress_release_outside_rollover_avm2(
 +                                    over_object.as_displayobject().movie().is_action_script_3(),
@@ -373,23 +428,52 @@ index 5566a44..cbf3188 100644
 +                                    suppress_avm2.push(events.len());
 +                                }
                                  events.push((
-@@ -1833,3 +1866,3 @@ impl Player {
+@@ -1833,3 +1867,3 @@ impl Player {
                  let mut refresh = false;
 -                for (object, event) in events {
 +                for (index, (object, event)) in events.into_iter().enumerate() {
                      let display_object = object.as_displayobject();
-@@ -1842,3 +1875,5 @@ impl Player {
+@@ -1842,3 +1876,5 @@ impl Player {
                          }
 -                        if object.event_dispatch_to_avm2(context, event) == ClipEventResult::Handled
 +                        if !suppress_avm2.contains(&index)
 +                            && object.event_dispatch_to_avm2(context, event)
 +                                == ClipEventResult::Handled
                          {
-@@ -2027,3 +2062,2 @@ impl Player {
+@@ -2027,4 +2063,31 @@ impl Player {
          });
 -
          self.needs_render = true;
-@@ -2033,2 +2067,11 @@ impl Player {
++        self.memory_stats_frame_counter += 1;
++        if self.memory_stats_frame_counter == 1800 {
++            self.memory_stats_frame_counter = 0;
++            if tracing::enabled!(tracing::Level::INFO) {
++                let (movies, gc_objects) = {
++                    let arena = self.gc_arena.borrow();
++                    let movies = arena.mutate(|_, root| root.data.borrow().library.known_movies().count());
++                    (movies, arena.metrics().total_gc_count())
++                };
++                let audio_sounds = self.audio.registered_sound_count();
++                if let Some(stats) = self.renderer.memory_stats() {
++                    const MIB: f64 = 1024.0 * 1024.0;
++                    tracing::info!(
++                        "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_total_kib=unavailable pool_cached_mib={:.1} pool_reserved_mib={:.1} pool_active_mib=unavailable readback_cached_mib={:.1} readback_reserved_mib={:.1} readback_mib=unavailable",
++                        movies, audio_sounds, gc_objects,
++                        stats.texture_cached_bytes as f64 / MIB,
++                        stats.texture_reserved_bytes as f64 / MIB,
++                        stats.readback_cached_bytes as f64 / MIB,
++                        stats.readback_reserved_bytes as f64 / MIB,
++                    );
++                } else {
++                    tracing::info!(
++                        "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_total_kib=unavailable pool=unavailable",
++                        movies, audio_sounds, gc_objects,
++                    );
++                }
++            }
++        }
+     }
+@@ -2033,2 +2096,11 @@ impl Player {
      pub fn render(&mut self) {
 +        self.render_internal::<true>();
 +    }
@@ -401,7 +485,7 @@ index 5566a44..cbf3188 100644
 +    fn render_internal<const DRAW_FRAME: bool>(&mut self) {
 +        let render_timer = Instant::now();
          let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
-@@ -2084,6 +2127,18 @@ impl Player {
+@@ -2084,6 +2156,18 @@ impl Player {
  
 -        self.renderer
 -            .submit_frame(background_color, commands, cache_draws);
@@ -422,11 +506,11 @@ index 5566a44..cbf3188 100644
 +                render.as_secs_f64() * 1000.0, frames);
 +        }
      }
-@@ -2321,2 +2376,3 @@ impl Player {
+@@ -2321,2 +2405,3 @@ impl Player {
                  frame_script_cleanup_queue: VecDeque::new(),
 +                frame_work: Default::default(),
              };
-@@ -2388,2 +2444,9 @@ impl Player {
+@@ -2388,2 +2473,9 @@ impl Player {
          self.gc_arena.borrow_mut().collect_debt();
 +        self.weak_dictionary_cleanup_counter += 1;
 +        if self.weak_dictionary_cleanup_counter == 120 {
@@ -436,18 +520,19 @@ index 5566a44..cbf3188 100644
 +            });
 +        }
  
-@@ -2432,3 +2495,3 @@ impl Player {
+@@ -2432,3 +2524,3 @@ impl Player {
              Sockets::update_sockets(context);
 -        })
 +        });
      }
-@@ -3053,2 +3116,5 @@ impl PlayerBuilder {
+@@ -3053,2 +3145,6 @@ impl PlayerBuilder {
                  recent_run_frame_timings: VecDeque::with_capacity(10),
 +                frame_update_elapsed: Duration::ZERO,
 +                frame_update_count: 0,
 +                weak_dictionary_cleanup_counter: 0,
++                memory_stats_frame_counter: 0,
                  start_time: Instant::now(),
-@@ -3220,2 +3286,41 @@ pub struct DragObject<'gc> {
+@@ -3220,2 +3316,41 @@ pub struct DragObject<'gc> {
  
 +fn should_suppress_drag_avm2(avm2_stage: bool, avm2_target: bool) -> bool {
 +    avm2_stage && avm2_target
