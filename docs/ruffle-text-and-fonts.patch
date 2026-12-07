@@ -193,10 +193,10 @@ index 26d9d14..6d21dc4 100644
      pub fn glyph_render_data(&self, renderer: &mut dyn RenderBackend) -> Option<GlyphRenderData> {
 diff --git a/core/src/font/simsun_strike.rs b/core/src/font/simsun_strike.rs
 new file mode 100644
-index 0000000..d3669fb
+index 0000000..d0dc1e7
 --- /dev/null
 +++ b/core/src/font/simsun_strike.rs
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,212 @@
 +//! Render-only use of exact Windows SimSun monochrome EBDT strikes.
 +use super::FontFileData;
 +use crate::context::RenderContext;
@@ -238,6 +238,21 @@ index 0000000..d3669fb
 +        .then(|| usize::from(ppem - MIN_PPEM))
 +}
 +
++fn strike_ppem(m: Matrix, units_per_em: f32, sizes: &[bool; SIZE_COUNT]) -> Option<u16> {
++    if m.b != 0.0 || m.c != 0.0 || m.a <= 0.0 || m.d <= 0.0 {
++        return None;
++    }
++    let factor = units_per_em / Twips::TWIPS_PER_PIXEL as f32;
++    let x = m.a * factor;
++    let y = m.d * factor;
++    let rounded = y.round();
++    if !((x - rounded).abs() <= 0.06 && (y - rounded).abs() <= 0.06) {
++        return None;
++    }
++    let ppem = rounded as u16;
++    size_index(ppem).filter(|&i| sizes[i]).map(|_| ppem)
++}
++
 +impl SimSunStrikes {
 +    pub(super) fn new(data: FontFileData, font_index: u32, units_per_em: f32) -> Option<Self> {
 +        let face = Face::parse(&data, font_index).ok()?;
@@ -270,30 +285,17 @@ index 0000000..d3669fb
 +    pub(super) fn render(&self, glyph: u16, context: &mut RenderContext<'_, '_>) -> bool {
 +        let mut transform = context.transform_stack.transform();
 +        let m = transform.matrix;
-+        if context.is_offscreen
-+            || transform.perspective_projection.is_some()
-+            || transform.tz != 0.0
-+            || m.b != 0.0
-+            || m.c != 0.0
-+        {
++        if transform.perspective_projection.is_some() || transform.tz != 0.0 {
 +            return false;
 +        }
-+        let factor = self.units_per_em / Twips::TWIPS_PER_PIXEL as f32;
-+        let x = m.a * factor;
-+        let y = m.d * factor;
-+        let exact = y.round();
-+        // Accept rounding noise, not resampling at fractional px sizes.
-+        if !((x - exact).abs() <= 0.0001 && (y - exact).abs() <= 0.0001) {
++        let Some(ppem) = strike_ppem(m, self.units_per_em, &self.sizes) else {
 +            return false;
-+        }
-+        let ppem = exact as u16;
-+        if !size_index(ppem).is_some_and(|i| self.sizes[i]) {
-+            return false;
-+        }
++        };
 +        let Some(shape) = self.shape(glyph, ppem, context.renderer) else {
 +            return false;
 +        };
-+        // Geometry is already in screen twips. Snap only the drawn origin.
++        // Geometry is in the current target's pixels, including bitmap caches.
++        // Snap before filtering; the cache and its integer filter offset move together.
 +        transform.matrix = Matrix::translate(
 +            m.tx.round_to_pixel_ties_even(),
 +            m.ty.round_to_pixel_ties_even(),
@@ -373,6 +375,38 @@ index 0000000..d3669fb
 +            }
 +        }
 +        has_ink.then_some(drawing)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn near_integer_axis_aligned_strikes_work_in_offscreen_coordinates() {
++        let sizes = [true; SIZE_COUNT];
++        let matrix = |x, y| Matrix { a: x, d: y, ..Default::default() };
++        // With 20 units per em, matrix scales equal physical pixel sizes.
++        for size in [11.999_f32, 12.001, 15.002, 16.059] {
++            let m = matrix(size, size);
++            assert_eq!(strike_ppem(m, 20.0, &sizes), Some(size.round() as u16));
++        }
++        assert_eq!(strike_ppem(matrix(12.061, 12.061), 20.0, &sizes), None);
++        let mut offscreen = matrix(12.001, 11.999);
++        offscreen.tx = Twips::from_pixels(3.2);
++        offscreen.ty = Twips::from_pixels(8.7);
++        assert_eq!(strike_ppem(offscreen, 20.0, &sizes), Some(12));
++        assert_eq!(offscreen.tx.round_to_pixel_ties_even(), Twips::from_pixels_i32(3));
++        assert_eq!(offscreen.ty.round_to_pixel_ties_even(), Twips::from_pixels_i32(9));
++        let filter_offset = Twips::from_pixels_i32(-2);
++        assert_eq!(
++            (offscreen.ty - filter_offset).round_to_pixel_ties_even() + filter_offset,
++            offscreen.ty.round_to_pixel_ties_even(),
++        );
++        offscreen.b = 0.1;
++        assert_eq!(strike_ppem(offscreen, 20.0, &sizes), None);
++        assert_eq!(strike_ppem(matrix(-12.0, 12.0), 20.0, &sizes), None);
++        assert_eq!(strike_ppem(matrix(12.0, 12.0), 20.0, &[false; SIZE_COUNT]), None);
 +    }
 +}
 diff --git a/core/src/html/layout.rs b/core/src/html/layout.rs

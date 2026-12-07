@@ -785,6 +785,60 @@ index a4485ef..4069ed8 100644
 +            // DictionaryObject resolves weak names using the current mutation context.
 +            DynamicKey::WeakObject(_) => Value::Undefined,
              DynamicKey::Uint(val) => Value::Number(*val as f64),
+diff --git a/core/src/avm2/optimizer.rs b/core/src/avm2/optimizer.rs
+index 76358b0..b7a60df 100644
+--- a/core/src/avm2/optimizer.rs
++++ b/core/src/avm2/optimizer.rs
+@@ -56,2 +56,3 @@ pub fn optimize<'gc>(
+         &jump_targets,
++        sets_local_0,
+     );
+diff --git a/core/src/avm2/optimizer/dse.rs b/core/src/avm2/optimizer/dse.rs
+index 26814dd..d97fb5d 100644
+--- a/core/src/avm2/optimizer/dse.rs
++++ b/core/src/avm2/optimizer/dse.rs
+@@ -10,2 +10,11 @@ use std::collections::{HashMap, HashSet};
+ 
++const MAX_LOCAL_COUNT: usize = 80;
++const MAX_BLOCK_COUNT: usize = 800;
++
++fn skip_dse(num_locals: usize, num_blocks: usize, sets_local_0: bool) -> bool {
++    (num_locals == 1 && !sets_local_0)
++        || num_locals > MAX_LOCAL_COUNT
++        || num_blocks > MAX_BLOCK_COUNT
++}
++
+ #[derive(Clone, Debug, PartialEq)]
+@@ -95,2 +104,3 @@ pub fn eliminate_dead_stores<'gc>(
+     jump_targets: &HashSet<usize>,
++    sets_local_0: bool,
+ ) {
+@@ -116,3 +126,7 @@ pub fn eliminate_dead_stores<'gc>(
+ 
+-    let entry_state = Locals::new(method_body.num_locals as usize);
++    let num_locals = method_body.num_locals as usize;
++    if skip_dse(num_locals, block_list.len(), sets_local_0) {
++        return;
++    }
++    let entry_state = Locals::new(num_locals);
+ 
+@@ -192,2 +206,16 @@ pub fn eliminate_dead_stores<'gc>(
+ 
++#[cfg(test)]
++mod tests {
++    use super::skip_dse;
++
++    #[test]
++    fn skip_only_trivial_or_expensive_methods() {
++        assert!(skip_dse(1, 1, false));
++        assert!(!skip_dse(1, 1, true));
++        assert!(!skip_dse(80, 800, true));
++        assert!(skip_dse(81, 1, true));
++        assert!(skip_dse(2, 801, true));
++    }
++}
++
+ fn process_jump(
 diff --git a/core/src/character.rs b/core/src/character.rs
 index f184330..72191b2 100644
 --- a/core/src/character.rs
@@ -819,7 +873,7 @@ index f184330..72191b2 100644
 +            }
              CompressedBitmap::Lossless(define_bits_lossless) => {
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index 2425006..d5b4336 100644
+index 2425006..42ff9ab 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
 @@ -361,3 +361,3 @@ impl Default for DisplayObjectBase<'_> {
@@ -832,56 +886,69 @@ index 2425006..d5b4336 100644
 -        self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
 +        self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE | DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT | DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS);
      }
-@@ -1328,2 +1328,30 @@ pub trait TDisplayObject<'gc>:
+@@ -1305,2 +1305,20 @@ pub fn apply_standard_mask_and_scroll<'gc, F>(
+ 
++fn mark_subtree_dirty_flags<'gc>(
++    this: DisplayObject<'gc>,
++    context: &mut UpdateContext<'gc>,
++    flags: DisplayObjectFlags,
++) {
++    if flags.contains(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT) {
++        context.frame_work.mark_construct_dirty();
++    }
++    if flags.contains(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) {
++        context.frame_work.mark_scripts_dirty();
++    }
++    let mut current = Some(this);
++    while let Some(object) = current {
++        object.base().set_flag(flags, true);
++        current = object.parent();
++    }
++}
++
+ #[enum_trait_object(
+@@ -1328,2 +1346,17 @@ pub trait TDisplayObject<'gc>:
  
 +    #[no_dynamic]
 +    fn mark_subtree_construct_dirty(self, context: &mut UpdateContext<'gc>) {
-+        context.frame_work.mark_construct_dirty();
-+        let mut current: Option<DisplayObject<'gc>> = Some(self.into());
-+        while let Some(object) = current {
-+            let base = object.base();
-+            base.set_flag(DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT, true);
-+            current = object.parent();
-+        }
++        mark_subtree_dirty_flags(self.into(), context, DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT);
 +    }
 +
 +    #[no_dynamic]
 +    fn mark_subtree_scripts_dirty(self, context: &mut UpdateContext<'gc>) {
-+        context.frame_work.mark_scripts_dirty();
-+        let mut current: Option<DisplayObject<'gc>> = Some(self.into());
-+        while let Some(object) = current {
-+            let base = object.base();
-+            base.set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, true);
-+            current = object.parent();
-+        }
++        mark_subtree_dirty_flags(self.into(), context, DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS);
 +    }
 +
 +    #[no_dynamic]
 +    fn mark_subtree_all_dirty(self, context: &mut UpdateContext<'gc>) {
-+        self.mark_subtree_construct_dirty(context);
-+        self.mark_subtree_scripts_dirty(context);
++        mark_subtree_dirty_flags(self.into(), context, DisplayObjectFlags::SUBTREE_NEEDS_CONSTRUCT | DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS);
 +    }
 +
      #[no_dynamic]
-@@ -1955,2 +1983,3 @@ pub trait TDisplayObject<'gc>:
+@@ -1955,5 +1988,12 @@ pub trait TDisplayObject<'gc>:
      fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
-+        if let Some(old_parent) = self.parent() { old_parent.mark_subtree_all_dirty(context); }
-         let had_parent = self.parent().is_some();
-@@ -1958,2 +1987,4 @@ pub trait TDisplayObject<'gc>:
+-        let had_parent = self.parent().is_some();
++        let old_parent = self.parent();
++        if let Some(old_parent) = old_parent
++            && !parent.is_some_and(|new_parent| DisplayObject::ptr_eq(old_parent, new_parent))
++        {
++            old_parent.mark_subtree_all_dirty(context);
++        }
++        let had_parent = old_parent.is_some();
+         let write = Gc::write(context.gc(), self.base());
          DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
-+        if let Some(parent) = parent { parent.mark_subtree_all_dirty(context); }
 +        self.mark_subtree_all_dirty(context);
          let parent_removed = had_parent && parent.is_none();
-@@ -2491,2 +2522,4 @@ pub trait TDisplayObject<'gc>:
+@@ -2491,2 +2531,4 @@ pub trait TDisplayObject<'gc>:
      fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
 +        if !self.base().contains_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS) { return; }
 +        let generation = context.frame_work.scripts_dirty_gen;
          if let Some(container) = self.as_container() {
-@@ -2496,2 +2529,3 @@ pub trait TDisplayObject<'gc>:
+@@ -2496,2 +2538,3 @@ pub trait TDisplayObject<'gc>:
          }
 +        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, generation != context.frame_work.scripts_dirty_gen);
      }
-@@ -3061,2 +3095,6 @@ bitflags! {
+@@ -3061,2 +3104,6 @@ bitflags! {
          const BEING_REMOVED_BY_AVM2   = 1 << 17;
 +        const SUBTREE_NEEDS_CONSTRUCT = 1 << 18;
 +        const SUBTREE_NEEDS_SCRIPTS   = 1 << 19;
@@ -935,28 +1002,19 @@ index b7cfc01..f8a82f8 100644
 +        self.base().set_flag(DisplayObjectFlags::SUBTREE_NEEDS_SCRIPTS, generation != context.frame_work.scripts_dirty_gen);
      }
 diff --git a/core/src/display_object/container.rs b/core/src/display_object/container.rs
-index 6e53763..822937e 100644
+index 6e53763..5f8c84f 100644
 --- a/core/src/display_object/container.rs
 +++ b/core/src/display_object/container.rs
-@@ -212,2 +212,4 @@ pub trait TDisplayObjectContainer<'gc>:
-     ) -> Option<DisplayObject<'gc>> {
-+        let object: DisplayObject<'gc> = self.into();
-+        object.mark_subtree_all_dirty(context);
-         let removed_child = self
-@@ -252,2 +254,3 @@ pub trait TDisplayObjectContainer<'gc>:
+@@ -252,2 +252,3 @@ pub trait TDisplayObjectContainer<'gc>:
          let this: DisplayObject<'_> = (*self).into();
 +        this.mark_subtree_all_dirty(context);
          // Verify this is actually our child.
-@@ -277,2 +280,3 @@ pub trait TDisplayObjectContainer<'gc>:
-         let this: DisplayObject<'_> = (*self).into();
-+        this.mark_subtree_all_dirty(context);
-         let parent_changed = if let Some(old_parent) = child.parent() {
-@@ -314,2 +318,4 @@ pub trait TDisplayObjectContainer<'gc>:
+@@ -314,2 +315,4 @@ pub trait TDisplayObjectContainer<'gc>:
      fn swap_at_index(&mut self, context: &mut UpdateContext<'gc>, index1: usize, index2: usize) {
 +        let object: DisplayObject<'gc> = (*self).into();
 +        object.mark_subtree_all_dirty(context);
          self.raw_container_mut(context.gc())
-@@ -427,2 +433,4 @@ pub trait TDisplayObjectContainer<'gc>:
+@@ -427,2 +430,4 @@ pub trait TDisplayObjectContainer<'gc>:
      ) {
 +        let object: DisplayObject<'gc> = (*self).into();
 +        object.mark_subtree_all_dirty(context);

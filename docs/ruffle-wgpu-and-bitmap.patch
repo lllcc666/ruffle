@@ -383,7 +383,7 @@ index b30fc1a..accd303 100644
 +        clamp((f.r_to_a * rgb.r) + (f.g_to_a * rgb.g) + (f.b_to_a * rgb.b) + (f.a_to_a * src.a) + (f.a_extra / 255.0), 0.0, 1.0),
      );
 diff --git a/render/wgpu/src/backend.rs b/render/wgpu/src/backend.rs
-index 0e6995e..737340d 100644
+index 0e6995e..bd60af2 100644
 --- a/render/wgpu/src/backend.rs
 +++ b/render/wgpu/src/backend.rs
 @@ -1,6 +1,6 @@
@@ -410,8 +410,20 @@ index 0e6995e..737340d 100644
 +}
 +
  /// Creates a wgpu instance with Ruffle's required configuration.
-@@ -70,2 +77,28 @@ pub fn create_wgpu_instance(
+@@ -70,2 +77,40 @@ pub fn create_wgpu_instance(
  
++// Bound MSAA attachment size for both bitmap caches and BitmapData.draw.
++fn offscreen_quality(quality: StageQuality, width: u32, height: u32) -> StageQuality {
++    const UI_PIXEL_BUDGET: u64 = 524_288;
++    if u64::from(width) * u64::from(height) > UI_PIXEL_BUDGET {
++        StageQuality::Low
++    } else if quality.sample_count() > 4 {
++        StageQuality::High
++    } else {
++        quality
++    }
++}
++
 +fn offscreen_fallback(
 +    commands: &CommandList,
 +    target_handle: &BitmapHandle,
@@ -439,16 +451,16 @@ index 0e6995e..737340d 100644
 +}
 +
  pub struct WgpuRenderBackend<T: RenderTarget> {
-@@ -74,3 +107,2 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
+@@ -74,3 +119,2 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
      surface: Surface,
 -    meshes: Vec<Mesh>,
      shape_tessellator: ShapeTessellator,
-@@ -85,2 +117,4 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
+@@ -85,2 +129,4 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
      profiler: GpuProfiler,
 +    #[cfg(test)]
 +    force_fresh_offscreen: bool,
  }
-@@ -240,4 +274,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -240,4 +286,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
  
 -        let offscreen_buffer_pool = BufferPool::new(Box::new(
 -            |descriptors: &Descriptors, dimensions: &BufferDimensions| {
@@ -457,7 +469,7 @@ index 0e6995e..737340d 100644
 +        let offscreen_buffer_pool = BufferPool::new_bounded(
 +            Box::new(|descriptors: &Descriptors, dimensions: &BufferDimensions| {
                  descriptors.device.create_buffer(&wgpu::BufferDescriptor {
-@@ -248,4 +284,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -248,4 +296,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                  })
 -            },
 -        ));
@@ -466,13 +478,13 @@ index 0e6995e..737340d 100644
 +            |(buffer, _): &(wgpu::Buffer, BufferDimensions)| buffer.size(),
 +        );
  
-@@ -269,2 +307,5 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -269,2 +319,5 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
  
 +        let texture_pool = TexturePool::new();
 +        let offscreen_texture_pool = texture_pool.with_shared_budget();
 +
          Ok(Self {
-@@ -273,7 +314,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -273,7 +326,6 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
              surface,
 -            meshes: Vec::new(),
              shape_tessellator: ShapeTessellator::new(),
@@ -482,12 +494,12 @@ index 0e6995e..737340d 100644
 +            texture_pool,
 +            offscreen_texture_pool,
              offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
-@@ -282,2 +322,4 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -282,2 +334,4 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
              profiler,
 +            #[cfg(test)]
 +            force_fresh_offscreen: false,
          })
-@@ -296,2 +338,23 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -296,2 +350,23 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
  
 +        let mut bounds: Option<[f32; 4]> = None;
 +        let mut finite_vertices = true;
@@ -511,39 +523,32 @@ index 0e6995e..737340d 100644
 +        }
 +
          let mut draws = Vec::with_capacity(lyon_mesh.draws.len());
-@@ -352,2 +415,3 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
+@@ -352,2 +427,3 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
          Mesh {
 +            bounds,
              draws,
-@@ -456,3 +520,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -456,3 +532,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          self.viewport_scale_factor = dimensions.scale_factor;
 -        self.texture_pool = TexturePool::new();
 +        self.texture_pool = self.offscreen_texture_pool.with_shared_budget();
      }
-@@ -565,5 +629,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -565,5 +641,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              let texture = as_texture(&entry.handle);
 +            let cache_segments_before = self.offscreen_texture_pool.streamed_segments();
-+            // Keep the existing single-sample policy for bitmap caches to limit
-+            // large multisampled attachments. Some game resources are supersampled,
-+            // but not all caches necessarily are, so this can change edge quality.
-+            // Restoring multisampling requires visual comparisons and memory tests
-+            // over repeatable map and battle scenarios. The offscreen bitmap path
-+            // uses the same policy through MULTISAMPLED_PIXEL_BUDGET.
-+            //
              let surface = Surface::new(
                  &self.descriptors,
 -                self.surface.quality(),
-+                StageQuality::Low,
++                offscreen_quality(self.surface.quality(), texture.texture.width(), texture.texture.height()),
                  texture.texture.width(),
-@@ -584,3 +656,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -584,3 +661,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                      &self.descriptors,
 -                    &self.meshes,
                      entry.commands,
-@@ -613,3 +684,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -613,3 +689,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                      &self.descriptors,
 -                    &self.meshes,
                      entry.commands,
-@@ -643,3 +713,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -643,3 +718,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              // but its hundreds of children each have their own bitmap caches).
 -            self.active_frame.maybe_flush(&self.descriptors);
 +            let streamed_segments_delta = self
@@ -554,11 +559,11 @@ index 0e6995e..737340d 100644
 +            self.active_frame
 +                .maybe_flush_with_weight(&self.descriptors, flush_weight);
          }
-@@ -660,3 +736,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -660,3 +741,2 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                  .scope("Frame commands", &mut self.active_frame.command_encoder),
 -            &self.meshes,
              commands,
-@@ -671,3 +746,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -671,3 +751,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
              .submit_for_target(&self.descriptors, &self.target, frame_output);
 -        self.offscreen_texture_pool = TexturePool::new();
 +        // The offscreen pool used to be replaced here on every frame, which threw away the
@@ -568,18 +573,18 @@ index 0e6995e..737340d 100644
 +        self.offscreen_buffer_pool.advance_frame();
 +        self.chunk_buffers.finish_frame(&self.descriptors.device);
          self.profiler
-@@ -677,2 +757,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -677,2 +762,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          self.profiler.process_finished_frame(timestamp_period);
 +
      }
-@@ -691,2 +772,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -691,2 +777,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
 +        // Bitmap reuse is disabled: dropping the BitmapHandle does not guarantee that
 +        // meshes, wgpu texture/view clones, or bind groups have released the resource.
 +        // Queue writes for reused textures can also precede older unsubmitted commands.
 +        // Observed reuse was only about 1-2.5% in field logs.
          let texture_label = create_debug_label!("Bitmap");
-@@ -709,17 +794,20 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -709,17 +799,20 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
 -        self.descriptors.queue.write_texture(
 -            wgpu::TexelCopyTextureInfo {
@@ -615,47 +620,18 @@ index 0e6995e..737340d 100644
 +            );
 +        }
  
-@@ -799,2 +887,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -799,2 +892,3 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
      ) -> Option<Box<dyn SyncHandle>> {
 +        let streamed_before = self.offscreen_texture_pool.streamed_surfaces();
          let texture = as_texture(&handle);
-@@ -807,3 +896,34 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -807,3 +901,5 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
 -        let mut target = TextureTarget {
-+        // Offscreen multisampling multiplies the memory needed for GPU attachments.
-+        // Some map layers render at twice their logical size, so large targets can
-+        // require hundreds of MiB and have previously contributed to GPU OOM.
-+        // Keep the existing single-sample policy until actual peak resource use has
-+        // been measured across maps and battles on the user's GPU.
-+        // This is a trade-off: not every offscreen image is supersampled by the game,
-+        // and reducing the sample count can change the quality of some content.
-+        // Restore or adapt multisampling only after comparing visual output and
-+        // memory use under repeatable scenarios.
-+        const MULTISAMPLED_PIXEL_BUDGET: u64 = 0;
-+        let pixels = u64::from(extent.width) * u64::from(extent.height);
-+        let multisampled_pixels = pixels * u64::from(quality.sample_count());
-+        let offscreen_quality = if multisampled_pixels > MULTISAMPLED_PIXEL_BUDGET {
-+            tracing::trace!(
-+                "Drawing a {}x{} offscreen bitmap without multisampling: {quality:?} quality would allocate {multisampled_pixels} multisampled pixels",
-+                extent.width,
-+                extent.height
-+            );
-+            StageQuality::Low
-+        } else {
-+            quality
-+        };
-+
-+        // The production budget above currently selects single-sample rendering.
-+        // Explicit GPU tests override it to compare the paths under true MSAA too.
-+        #[cfg(test)]
-+        let offscreen_quality = {
-+            let _ = offscreen_quality;
-+            quality
-+        };
++        let offscreen_quality = offscreen_quality(quality, extent.width, extent.height);
 +
 +        let target = TextureTarget {
              size: extent,
-@@ -814,9 +934,5 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -814,9 +910,5 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
  
 -        let frame_output = target
 -            .get_next_texture()
@@ -666,7 +642,7 @@ index 0e6995e..737340d 100644
 -            quality,
 +            offscreen_quality,
              texture.texture.width(),
-@@ -825,18 +941,57 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
+@@ -825,18 +917,57 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
          );
 -        surface.draw_commands_and_copy_to(
 -            frame_output.view(),
@@ -740,35 +716,35 @@ index 0e6995e..737340d 100644
 +        self.active_frame
 +            .maybe_flush_with_weight(&self.descriptors, flush_weight);
          Some(self.make_queue_sync_handle(target, None, handle, bounds))
-@@ -1266,2 +1421,4 @@ pub enum RenderTargetMode {
+@@ -1266,2 +1397,4 @@ pub enum RenderTargetMode {
      ExistingWithColor(wgpu::Texture, wgpu::Color),
 +    // Preserve the provided texture and draw directly into it.
 +    ExistingWithTexture(wgpu::Texture),
  }
-@@ -1274,2 +1431,3 @@ impl RenderTargetMode {
+@@ -1274,2 +1407,3 @@ impl RenderTargetMode {
              RenderTargetMode::ExistingWithColor(_, color) => Some(*color),
 +            RenderTargetMode::ExistingWithTexture(_) => None,
          }
-@@ -1326,5 +1484,3 @@ impl ActiveFrame {
+@@ -1326,5 +1460,3 @@ impl ActiveFrame {
              &mut self.command_encoder,
 -            descriptors
 -                .device
 -                .create_command_encoder(&Default::default()),
 +            descriptors.device.create_command_encoder(&Default::default()),
          );
-@@ -1336,2 +1492,6 @@ impl ActiveFrame {
+@@ -1336,2 +1468,6 @@ impl ActiveFrame {
      pub fn maybe_flush(&mut self, descriptors: &Descriptors) {
 +        self.maybe_flush_with_weight(descriptors, 1);
 +    }
 +
 +    pub fn maybe_flush_with_weight(&mut self, descriptors: &Descriptors, weight: u32) {
          // [NA] This is kind of a hack.
-@@ -1340,3 +1500,3 @@ impl ActiveFrame {
+@@ -1340,3 +1476,3 @@ impl ActiveFrame {
          // Hard to track that though... so let's just flush it out if we do more than X draws per frame
 -        self.draws_since_flush += 1;
 +        self.draws_since_flush = self.draws_since_flush.saturating_add(weight.max(1));
  
-@@ -1347 +1507,279 @@ impl ActiveFrame {
+@@ -1347 +1483,317 @@ impl ActiveFrame {
  }
 +
 +#[cfg(all(test, target_os = "windows"))]
@@ -782,6 +758,11 @@ index 0e6995e..737340d 100644
 +
 +    const WIDTH: u32 = 32;
 +    const HEIGHT: u32 = 24;
++
++    fn dx12_backend(size: (u32, u32)) -> WgpuRenderBackend<TextureTarget> {
++        WgpuRenderBackend::for_offscreen(size, wgpu::Backends::DX12, wgpu::PowerPreference::HighPerformance)
++            .expect("A DX12 device is required for this offline GPU fixture")
++    }
 +
 +    fn rect(x: i32, y: i32, width: f32, height: f32) -> Matrix {
 +        Matrix::create_box(
@@ -880,14 +861,49 @@ index 0e6995e..737340d 100644
 +    }
 +
 +    #[test]
++    fn ui_offscreen_quality_respects_pixel_and_sample_budgets() {
++        assert_eq!(offscreen_quality(StageQuality::High, 1024, 512), StageQuality::High);
++        assert_eq!(offscreen_quality(StageQuality::High, 724, 724), StageQuality::High);
++        assert_eq!(offscreen_quality(StageQuality::High, 1025, 512), StageQuality::Low);
++        assert_eq!(offscreen_quality(StageQuality::High, 3200, 2240).sample_count(), 1);
++        assert_eq!(offscreen_quality(StageQuality::Medium, 256, 128), StageQuality::Medium);
++        assert_eq!(offscreen_quality(StageQuality::High16x16, 256, 128).sample_count(), 4);
++    }
++
++    #[cfg(target_os = "windows")]
++    #[test]
++    fn dx12_offscreen_thin_horizontal_stroke_has_coverage() {
++        const W: u32 = 256;
++        const H: u32 = 128;
++        let mut backend = dx12_backend((W, H));
++        let quality = offscreen_quality(StageQuality::High, W, H);
++        let surface = Surface::new(&backend.descriptors, quality, W, H, wgpu::TextureFormat::Rgba8Unorm);
++        assert_eq!(surface.sample_count(), 4, "DX12 fixture requires 4x MSAA support");
++        assert_eq!(offscreen_quality(StageQuality::High, 3200, 2240).sample_count(), 1);
++        let target = backend.register_bitmap(Bitmap::new(
++            W, H, BitmapFormat::Rgba, vec![0; (W * H * 4) as usize],
++        )).unwrap();
++        let mut commands = CommandList::new();
++        commands.draw_rect(Color::WHITE, Matrix::create_box(
++            180.0, 0.5, Twips::from_pixels_i32(24), Twips::from_pixels(10.05),
++        ));
++        let sync = backend.render_offscreen(
++            target, commands, StageQuality::High, PixelRegion::for_whole_size(W, H),
++        ).unwrap();
++        let mut row = Vec::new();
++        backend.resolve_sync_handle(sync, Box::new(|bytes, pitch| {
++            let start = 10 * pitch as usize;
++            row.extend_from_slice(&bytes[start..start + W as usize * 4]);
++        })).unwrap();
++        for x in 24..204 {
++            assert!(row[x * 4 + 3] > 0, "missing coverage at x={x}");
++        }
++    }
++
++    #[test]
 +    #[ignore = "requires a DX12 device"]
 +    fn gpu_bmpframe_scaled_negative_child_matches_full_surface() {
-+        let mut backend = WgpuRenderBackend::for_offscreen(
-+            (WIDTH, HEIGHT),
-+            wgpu::Backends::DX12,
-+            wgpu::PowerPreference::HighPerformance,
-+        )
-+        .expect("A DX12 device is required for this offline GPU fixture");
++        let mut backend = dx12_backend((WIDTH, HEIGHT));
 +        // BmpFrame supplies a 2x matrix and offset; a child starts at negative coordinates.
 +        let capture = Matrix::create_box(
 +            2.0, 2.0, Twips::from_pixels_i32(18), Twips::from_pixels_i32(12),
@@ -912,9 +928,7 @@ index 0e6995e..737340d 100644
 +    #[test]
 +    #[ignore = "requires a DX12 device"]
 +    fn gpu_local_blends_match_full_surface() {
-+        let mut backend = WgpuRenderBackend::for_offscreen(
-+            (WIDTH, HEIGHT), wgpu::Backends::DX12, wgpu::PowerPreference::HighPerformance,
-+        ).expect("A DX12 device is required for this offline GPU fixture");
++        let mut backend = dx12_backend((WIDTH, HEIGHT));
 +        for quality in [StageQuality::Low, StageQuality::Medium, StageQuality::High] {
 +            for mode in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Layer, BlendMode::Overlay] {
 +                for (alpha, stencil) in [(false, false), (true, false), (false, true)] {
@@ -1049,7 +1063,7 @@ index 0e6995e..737340d 100644
 +    }
 +}
 diff --git a/render/wgpu/src/buffer_pool.rs b/render/wgpu/src/buffer_pool.rs
-index 4239845..135e5ed 100644
+index 4239845..ca0c6e4 100644
 --- a/render/wgpu/src/buffer_pool.rs
 +++ b/render/wgpu/src/buffer_pool.rs
 @@ -1,15 +1,125 @@
@@ -1863,6 +1877,12 @@ index 4239845..135e5ed 100644
 +        BufferPool::new_budgeted(Box::new(|_, _| 0), Arc::clone(budget), bytes)
 +    }
 +
++    fn readback_pool() -> BufferPool<u64, AlwaysCompatible> {
++        BufferPool::new_bounded(
++            Box::new(|_, _| 0), MAX_CACHED_READBACK_BYTES, |(bytes, _)| *bytes,
++        )
++    }
++
 +    fn make_reservation(
 +        pool: &BufferPool<usize, AlwaysCompatible>,
 +        bytes: u64,
@@ -2003,10 +2023,7 @@ index 4239845..135e5ed 100644
 +    fn readback_pool_caps_idle_bytes_and_expires_after_90_frames() {
 +        assert_eq!(MAX_CACHED_READBACK_BYTES, 32 * 1024 * 1024);
 +        assert_eq!(MAX_IDLE_READBACK_BYTES, 16 * 1024 * 1024);
-+        let pool = BufferPool::new_bounded(
-+            Box::new(|_, _: &AlwaysCompatible| 0_u64), MAX_CACHED_READBACK_BYTES,
-+            |(bytes, _)| *bytes,
-+        );
++        let pool = readback_pool();
 +        let first = pool.take_with(AlwaysCompatible, |_| 12 * 1024 * 1024);
 +        let second = pool.take_with(AlwaysCompatible, |_| 8 * 1024 * 1024);
 +        drop(first);
@@ -2023,10 +2040,7 @@ index 4239845..135e5ed 100644
 +
 +    #[test]
 +    fn readback_active_reservations_share_the_total_budget() {
-+        let pool = BufferPool::new_bounded(
-+            Box::new(|_, _: &AlwaysCompatible| 0_u64), MAX_CACHED_READBACK_BYTES,
-+            |(bytes, _)| *bytes,
-+        );
++        let pool = readback_pool();
 +        let budget = Arc::clone(&pool.available.budget.as_ref().unwrap().shared);
 +        let first = pool.take_with(AlwaysCompatible, |_| 20 * 1024 * 1024);
 +        let second = pool.take_with(AlwaysCompatible, |_| 12 * 1024 * 1024);
@@ -3145,10 +3159,10 @@ index 7d40e07..ef50131 100644
                  }
 diff --git a/render/wgpu/src/surface/bounds.rs b/render/wgpu/src/surface/bounds.rs
 new file mode 100644
-index 0000000..a1d3463
+index 0000000..3838924
 --- /dev/null
 +++ b/render/wgpu/src/surface/bounds.rs
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,425 @@
 +use crate::globals::ViewRegion;
 +use crate::mesh::as_mesh;
 +use crate::surface::mask::{MaskMode, MaskState};
@@ -3462,13 +3476,17 @@ index 0000000..a1d3463
 +    fn rect(x: i32, y: i32, w: f32, h: f32) -> Matrix {
 +        Matrix::create_box(w, h, Twips::from_pixels_i32(x), Twips::from_pixels_i32(y))
 +    }
++    fn rectangle(matrix: Matrix) -> CommandList {
++        let mut commands = CommandList::new();
++        commands.draw_rect(Color::WHITE, matrix);
++        commands
++    }
 +    #[test]
 +    fn small_layers_use_byte_budget() {
 +        let view = ViewRegion::full(3206, 2248);
 +        let mut all = CommandList::new();
 +        for _ in 0..290 {
-+            let mut layer = CommandList::new();
-+            layer.draw_rect(Color::WHITE, rect(5, 5, 300.0, 300.0));
++            let layer = rectangle(rect(5, 5, 300.0, 300.0));
 +            all.blend(layer, RenderBlendMode::Builtin(BlendMode::Normal));
 +        }
 +        let each = command_allocation_bytes(&all.commands[0], MaskState::empty(), view);
@@ -3487,8 +3505,7 @@ index 0000000..a1d3463
 +    fn nested_bounds_and_unsafe_cases_fall_back() {
 +        let root = ViewRegion::full(100, 80);
 +        let view = root.crop([10, 10, 50, 40]);
-+        let mut nested = CommandList::new();
-+        nested.draw_rect(Color::WHITE, rect(20, 20, 12.0, 6.0));
++        let nested = rectangle(rect(20, 20, 12.0, 6.0));
 +        let mut all = CommandList::new();
 +        all.blend(
 +            nested.clone(),
@@ -3545,14 +3562,12 @@ index 0000000..a1d3463
 +    #[test]
 +    fn bounds_clip_and_empty() {
 +        let view = ViewRegion::full(100, 80);
-+        let mut list = CommandList::new();
-+        list.draw_rect(Color::WHITE, rect(10, 20, 12.0, 6.0));
++        let list = rectangle(rect(10, 20, 12.0, 6.0));
 +        assert_eq!(
 +            estimate_command_list_screen_bounds(&list, view),
 +            ScreenBounds::Bounded([8, 18, 16, 10])
 +        );
-+        let mut outside = CommandList::new();
-+        outside.draw_rect(Color::WHITE, rect(200, 200, 2.0, 2.0));
++        let outside = rectangle(rect(200, 200, 2.0, 2.0));
 +        assert_eq!(
 +            blend_allocation(
 +                &outside,

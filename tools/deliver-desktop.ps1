@@ -8,6 +8,7 @@ param(
     [switch]$RunTests,
     [switch]$SkipTests, # Compatibility: tests are skipped by default.
     [switch]$VerifyGameInputs,
+    [switch]$Clean,
     [switch]$KeepOldRuntimes
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
@@ -25,6 +26,7 @@ if ($RunId) {
 }
 
 if ($Commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Commit must be a 40-digit hexadecimal SHA.' }
+if (-not $DeliverName) { $DeliverName = "摩尔勇士桌面版-字体清晰度与性能工作流优化-$($Commit.Substring(0, 8).ToLowerInvariant()).exe" }
 if ($DeliverName -and ([IO.Path]::GetFileName($DeliverName) -cne $DeliverName -or $DeliverName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0)) {
     throw 'DeliverName must be a standalone file name.'
 }
@@ -59,7 +61,9 @@ $cmake = if (Get-Command cmake.exe -ErrorAction SilentlyContinue) { 'cmake.exe' 
 $rtSlash = $rtExe -replace '\\', '/'; $wv2Slash = $wv2Sdk -replace '\\', '/'
 & $cmake -S (Join-Path $repo 'launcher/client') -B $buildDir -G 'Visual Studio 17 2022' -A x64 "-DMOLEHERO_RUFFLE_EXE=$rtSlash" "-DMOLEHERO_RUFFLE_SHA=$rtSha" "-DMOLEHERO_WEBVIEW2_SDK=$wv2Slash"
 if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
-& $cmake --build $buildDir --config Release --target MoleHeroDesktop --clean-first
+$buildArgs = @('--build', $buildDir, '--config', 'Release', '--target', 'MoleHeroDesktop')
+if ($Clean) { $buildArgs += '--clean-first' }
+& $cmake @buildArgs
 if ($LASTEXITCODE -ne 0) { throw 'cmake build failed' }
 
 $builtExe = Join-Path $buildDir 'Release/MoleHeroDesktop.exe'
@@ -75,13 +79,13 @@ if (-not $KeepOldRuntimes) {
         Remove-Item -LiteralPath $_.FullName -Recurse -Force
     }
 }
+Get-ChildItem -LiteralPath (Join-Path $repo 'build') -Directory -Filter 'desktop-*' | Where-Object { $_.Name -ne $buildName } | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Recurse -Force
+}
 $delivered = $null
 if ($DeliverName) {
     $delivered = Join-Path $ClientDir (($DeliverName -replace '\.exe$', '') + '.exe')
     [IO.File]::Copy($builtExe, $delivered, $false)
-}
-Get-ChildItem -LiteralPath (Join-Path $repo 'build') -Directory -Filter 'desktop-*' | Where-Object { $_.Name -ne $buildName } | ForEach-Object {
-    Remove-Item -LiteralPath $_.FullName -Recurse -Force
 }
 $exePath = if ($delivered) { $delivered } else { $artExe }
 Write-Host "EXE_PATH=$exePath"; Write-Host "EXE_BYTES=$builtBytes"; Write-Host "EXE_SHA256=$builtSha"

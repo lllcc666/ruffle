@@ -57,10 +57,11 @@ file(GENERATE OUTPUT "${_rc}" CONTENT
 file(GENERATE OUTPUT "${_generated_header}" CONTENT
     "#pragma once\ninline constexpr wchar_t kRuntimeSha[] = L\"${_runtime_sha}\";\ninline constexpr wchar_t kRuntimeLicenseSha[] = L\"${_runtime_license_sha}\";\ninline constexpr wchar_t kWebLicenseSha[] = L\"${_web_license_sha}\";\ninline constexpr wchar_t kWebNoticeSha[] = L\"${_web_notice_sha}\";\n")
 set_source_files_properties("${_rc}" "${_generated_header}" PROPERTIES GENERATED TRUE)
+set(_resource_inputs "${MOLEHERO_RUFFLE_EXE}" "${_runtime_license}" "${_ui}" "${_web_license}" "${_web_notice}")
+# Visual Studio regenerates the RC when an input hash changes; other generators also use OBJECT_DEPENDS.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${MOLEHERO_RUFFLE_EXE}" "${_runtime_license}" "${_ui}" "${_web_license}" "${_web_notice}" "${_host_patch}" "${_provenance}")
-set_property(SOURCE "${_rc}" PROPERTY OBJECT_DEPENDS
-    "${MOLEHERO_RUFFLE_EXE};${_runtime_license};${_ui};${_web_license};${_web_notice}")
+    ${_resource_inputs} "${_host_patch}" "${_provenance}")
+set_property(SOURCE "${_rc}" PROPERTY OBJECT_DEPENDS "${_resource_inputs}")
 
 add_executable(MoleHeroDesktop WIN32 molehero_client.cpp shell_navigation.h shell_paths.h shell_viewport.h "${_rc}" "${_generated_header}")
 set_target_properties(MoleHeroDesktop PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES

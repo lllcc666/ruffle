@@ -324,6 +324,8 @@ private:
     bool prewarmOk_ = false;
     ShellNavigationGuard nav_;
     bool navReady_ = false, vpReady_ = false, stopping_ = false, closing_ = false, restart_ = false, launched_ = false;
+    bool webHidden_ = false, suspendPending_ = false, dpiChanging_ = false;
+    unsigned int suspendGeneration_ = 0;
     ULONGLONG stopTime_ = 0;
     RECT vpRect_{}, webBounds_{}, placedVp_{};
     SIZE reqSize_{};
@@ -423,7 +425,8 @@ private:
         const std::wstring html = ResourceText(1003);
         if (html.empty()) { FatalWebView(L"桌面界面资源无效。请重新获取客户端。"); return; }
         nav_.Arm();
-        if (FAILED(web_->NavigateToString(html.c_str()))) { nav_.Abort(); FatalWebView(L"无法启动桌面界面加载。"); }
+        if (FAILED(web_->NavigateToString(html.c_str()))) { nav_.Abort(); FatalWebView(L"无法启动桌面界面加载。"); return; }
+        if (IsIconic(window_)) SuspendWebView();
     }
 
     void OnNavigationStarting(ICoreWebView2NavigationStartingEventArgs* a) {
@@ -450,6 +453,7 @@ private:
         nav_.Finish(true);
         navReady_ = true;
         SendStatus(); SendWindowState(); RequestViewport(); MaybeStart();
+        if (IsIconic(window_)) SuspendWebView();
     }
 
     void OnWebMessage(ICoreWebView2WebMessageReceivedEventArgs* a) {
@@ -506,6 +510,41 @@ private:
         if (webBounds_.right <= webBounds_.left || webBounds_.bottom <= webBounds_.top) return;
         ctrl_->put_Bounds(webBounds_);
         SendWindowState(); RequestViewport();
+    }
+
+    void ResumeWebView() {
+        ++suspendGeneration_;
+        ComPtr<ICoreWebView2_3> web3;
+        if (web_ && SUCCEEDED(web_.As(&web3))) web3->Resume();
+        if (ctrl_) ctrl_->put_IsVisible(TRUE);
+        webHidden_ = false;
+        if (!dpiChanging_) ResizeWebView();
+        if (IsIconic(window_)) RequestViewport();
+    }
+
+    void SuspendWebView() {
+        if (!ctrl_ || !web_ || closing_ || !IsWindow(window_) || !IsIconic(window_)) return;
+        if (!webHidden_) {
+            if (FAILED(ctrl_->put_IsVisible(FALSE))) return;
+            webHidden_ = true;
+        }
+        if (!navReady_ || suspendPending_) return;
+        ComPtr<ICoreWebView2_3> web3;
+        if (FAILED(web_.As(&web3))) return;
+        auto cb = Callback<ICoreWebView2TrySuspendCompletedHandler>(
+            [wk = weak_from_this(), generation = suspendGeneration_](HRESULT, BOOL) -> HRESULT {
+                if (auto a = wk.lock()) {
+                    a->suspendPending_ = false;
+                    if (IsWindow(a->window_)) {
+                        if (a->closing_ || !IsIconic(a->window_)) a->ResumeWebView();
+                        else if (generation != a->suspendGeneration_) a->SuspendWebView();
+                    }
+                }
+                return S_OK;
+            });
+        if (!cb) return;
+        suspendPending_ = true;
+        if (FAILED(web3->TrySuspend(cb.Get()))) suspendPending_ = false;
     }
 
     void LayoutViewport() {
@@ -584,12 +623,22 @@ private:
     }
 
     void StopMovie(bool closeAfter) {
-        closing_ = closing_ || closeAfter;
+        if (closeAfter) { closing_ = true; ResumeWebView(); }
         if (!process_) { if (closing_ && IsWindow(window_)) DestroyWindow(window_); return; }
         if (!stopping_) {
             stopping_ = true; stopTime_ = GetTickCount64();
             if (child_ && IsWindow(child_)) PostMessageW(child_, WM_CLOSE, 0, 0);
-            SetTimer(window_, kTimer, 50, nullptr);
+            if (!SetTimer(window_, kTimer, 50, nullptr)) {
+                if (!TerminateJobObject(job_.h, 1)) TerminateProcess(process_.h, 1);
+                if (WaitForSingleObject(process_.h, 1000) == WAIT_OBJECT_0) HandleProcessExit();
+                else if (closing_) DestroyWindow(window_);
+                else {
+                    UnregisterWait(); KillTimer(window_, kTimer); job_.reset(); process_.reset(); child_ = nullptr;
+                    stopping_ = false; restart_ = false; LayoutViewport();
+                    ReportError(L"无法监测游戏组件，请重新加载。");
+                }
+                return;
+            }
             PostStatus(L"loading", L"正在关闭游戏画面");
         }
     }
@@ -652,12 +701,19 @@ private:
             if (p.y >= r.bottom - b) return l ? HTBOTTOMLEFT : rt ? HTBOTTOMRIGHT : HTBOTTOM;
             return l ? HTLEFT : rt ? HTRIGHT : HTCLIENT;
         }
-        case WM_SIZE: ResizeWebView(); return 0;
+        case WM_SIZE:
+            if (closing_) ResumeWebView();
+            else if (wp == SIZE_MINIMIZED || IsIconic(window_)) SuspendWebView();
+            else if (webHidden_ || suspendPending_) ResumeWebView();
+            else if (!dpiChanging_) ResizeWebView();
+            return 0;
         case WM_MOVE: if (ctrl_) ctrl_->NotifyParentWindowPositionChanged(); return 0;
         case WM_GETMINMAXINFO: reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = POINT{Scale(650), Scale(560)}; return 0;
         case WM_DPICHANGED: {
             const auto* r = reinterpret_cast<RECT*>(lp);
+            dpiChanging_ = true;
             SetWindowPos(window_, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            dpiChanging_ = false;
             ResizeWebView(); return 0;
         }
         case WM_TIMER: if (wp == kTimer) { OnTimer(); return 0; } break;
