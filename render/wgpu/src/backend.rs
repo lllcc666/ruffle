@@ -860,6 +860,26 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         }
         self.active_frame.breakdown.device_poll_us = self.active_frame.breakdown.device_poll_us
             .saturating_add(frame_elapsed_us(poll_started));
+        // Explicitly destroy textures whose owners dropped them at least three
+        // submitted frames ago. Keeping the handles alive while commands may
+        // still reference them protects against use-after-destroy; once the
+        // delay has elapsed this releases the underlying DX12 allocation to the
+        // allocator instead of leaving it committed until process exit.
+        self.descriptors.deferred_destroys.advance_frame();
+        for texture in self
+            .descriptors
+            .deferred_destroys
+            .take_ready(crate::DEFERRED_DESTROY_FRAMES)
+        {
+            texture.destroy();
+        }
+        for texture in self
+            .descriptors
+            .deferred_destroys
+            .promote_reusable(crate::DEFERRED_DESTROY_FRAMES)
+        {
+            texture.destroy();
+        }
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");
@@ -905,7 +925,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         // wgpu zero-initializes new textures before use; skip a redundant blank upload.
         // Above 4 MiB, avoid scanning an entire blank image just to skip the upload.
         self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
-        if bitmap.data().len() > 4 * 1024 * 1024 || bitmap_has_nonzero_bytes(bitmap.data()) {
+        if bitmap.data().len() > 64 * 1024 || bitmap_has_nonzero_bytes(bitmap.data()) {
             self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes.saturating_add(bitmap.data().len() as u64);
             self.descriptors.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -926,6 +946,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         let bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
         let handle = BitmapHandle(Arc::new(Texture {
+            retire: Some(crate::RetireTarget::destroy_only(Arc::clone(
+                &self.descriptors.deferred_destroys,
+            ))),
             _memory_charge: Some(crate::MemoryCharge::new(&self.active_bitmap_bytes, bytes)),
             view: texture.create_view(&Default::default()),
             texture,
@@ -967,7 +990,13 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             depth_or_array_layers: 1,
         };
 
-        self.active_frame.submit_direct(&self.descriptors);
+        if self.active_frame.has_recorded_commands() {
+            // Commands recorded earlier in this frame may reference the texture,
+            // so the write has to be submitted before it. When nothing has been
+            // recorded yet the upload is ordered with the next submission and the
+            // forced flush (which breaks batching) is unnecessary.
+            self.active_frame.submit_direct(&self.descriptors);
+        }
         self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes
             .saturating_add(u64::from(extent.width) * u64::from(extent.height) * 4);
         self.descriptors.queue.write_texture(
@@ -1255,6 +1284,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     });
                 self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
                 BitmapHandle(Arc::new(Texture {
+                    retire: Some(crate::RetireTarget::destroy_only(Arc::clone(
+                        &self.descriptors.deferred_destroys,
+                    ))),
                     _memory_charge: None,
                     view: texture.create_view(&Default::default()),
                     texture,
@@ -1400,28 +1432,76 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             depth_or_array_layers: 1,
         };
 
-        let texture_label = create_debug_label!("Bitmap");
-        let texture = self
-            .descriptors
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: texture_label.as_deref(),
-                size: extent,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC,
-            });
-        self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
         let bytes = u64::from(width) * u64::from(height) * 4;
+        let reusable = bytes <= crate::MAX_REUSABLE_EMPTY_TEXTURE_BYTES;
+        let queue = Arc::clone(&self.descriptors.deferred_destroys);
+        let retire = if reusable {
+            crate::RetireTarget::reusable_empty(queue, width, height, bytes)
+        } else {
+            crate::RetireTarget::destroy_only(queue)
+        };
+
+        let (texture, reused) = match self
+            .descriptors
+            .deferred_destroys
+            .take_reusable_empty(width, height)
+        {
+            Some(texture) => (texture, true),
+            None => {
+                let texture_label = create_debug_label!("Bitmap");
+                let texture = self
+                    .descriptors
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: texture_label.as_deref(),
+                        size: extent,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC,
+                    });
+                self.active_frame.breakdown.texture_creates = self
+                    .active_frame
+                    .breakdown
+                    .texture_creates
+                    .saturating_add(1);
+                (texture, false)
+            }
+        };
+        let view = texture.create_view(&Default::default());
+        if reused {
+            // A reused texture may still hold pixels from its previous life.
+            // Clear it to transparent black in the current command stream (no
+            // extra submit) so the result is pixel-identical to the zeroed
+            // memory a freshly created texture would provide.
+            let _clear_pass = self.active_frame.command_encoder.begin_render_pass(
+                &wgpu::RenderPassDescriptor {
+                    label: Some("Clear reused empty texture"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                },
+            );
+        }
         Ok(BitmapHandle(Arc::new(Texture {
+            retire: Some(retire),
             _memory_charge: Some(crate::MemoryCharge::new(&self.active_bitmap_bytes, bytes)),
-            view: texture.create_view(&Default::default()),
+            view,
             texture,
             repeating_linear: Default::default(),
             repeating_nearest: Default::default(),
@@ -1547,7 +1627,7 @@ pub struct ActiveFrame {
 
 impl ActiveFrame {
     const MAX_DRAWS_PER_FLUSH: u32 = 100;
-    const MAX_TRANSIENT_BYTES_PER_FLUSH: u64 = 64 * 1024 * 1024;
+    const MAX_TRANSIENT_BYTES_PER_FLUSH: u64 = 16 * 1024 * 1024;
 
     pub fn new(descriptors: &Descriptors) -> Self {
         Self::with_submit_counter(descriptors, Arc::new(AtomicU64::new(0)))
@@ -1590,6 +1670,12 @@ impl ActiveFrame {
         );
         self.staging_belt.recall();
         index
+    }
+
+    /// Returns true when commands have been recorded for the current frame but
+    /// not submitted yet.
+    pub fn has_recorded_commands(&self) -> bool {
+        self.draws_since_flush != 0 || self.transient_since_flush != 0
     }
 
     pub fn submit_direct(&mut self, descriptors: &Descriptors) -> SubmissionIndex {

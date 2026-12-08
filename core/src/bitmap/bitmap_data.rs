@@ -370,6 +370,19 @@ impl<'gc> BitmapData<'gc> {
         self.0.read_area(read_area, renderer)
     }
 
+    /// Reads a single pixel, borrowing the pixel buffer only once.
+    ///
+    /// Also returns the bitmap's transparency flag so callers can un-premultiply
+    /// without a second borrow.
+    pub fn read_pixel32(
+        &self,
+        x: u32,
+        y: u32,
+        renderer: &mut dyn RenderBackend,
+    ) -> Option<(Color, bool)> {
+        self.0.read_pixel32(x, y, renderer)
+    }
+
     pub fn height(&self) -> u32 {
         self.0.height()
     }
@@ -510,7 +523,7 @@ mod wrapper {
     use ruffle_render::commands::CommandHandler;
     use std::cell::Ref;
 
-    use super::{BitmapRawData, DirtyState, TrackedPixels, copy_pixels_to_bitmapdata};
+    use super::{BitmapRawData, Color, DirtyState, TrackedPixels, copy_pixels_to_bitmapdata};
 
     /// A wrapper type that ensures that we always wait for a pending
     /// GPU -> CPU sync to complete (using `sync_handle`) before accessing
@@ -720,6 +733,52 @@ mod wrapper {
                 self.sync(renderer);
             }
             self.0.borrow()
+        }
+
+        /// Reads a single pixel, returning the raw (premultiplied) color and
+        /// whether this bitmap stores transparency.
+        ///
+        /// `BitmapData.getPixel`/`getPixel32` are called hundreds of thousands of
+        /// times per second by code that scans bitmaps, and they used to borrow
+        /// this lock up to five times per pixel (width, height, disposed,
+        /// dirty_state, then the pixel itself). This does it with a single borrow
+        /// in the common case, and only drops it to wait for a pending GPU
+        /// readback when the pixel lies inside the dirty region.
+        ///
+        /// Returns `None` when the coordinates are out of bounds, which includes a
+        /// disposed bitmap since disposing resets its size to zero.
+        pub fn read_pixel32(
+            &self,
+            x: u32,
+            y: u32,
+            renderer: &mut dyn RenderBackend,
+        ) -> Option<(Color, bool)> {
+            {
+                let read = self.0.borrow();
+                if read.disposed || x >= read.width || y >= read.height {
+                    return None;
+                }
+                let needs_update = match read.dirty_state {
+                    DirtyState::GpuModified(_, area) | DirtyState::ReadbackFailed(area, _) => {
+                        area.intersects(PixelRegion::for_pixel(x, y))
+                    }
+                    _ => false,
+                };
+                if !needs_update {
+                    return Some((read.get_pixel32_raw(x, y), read.transparency));
+                }
+            }
+
+            // The pixel is inside a region the GPU still owns: wait for the readback
+            // and read it again. `sync` replaces `dirty_state`, so this happens at
+            // most once per dirty region.
+            self.sync(renderer);
+
+            let read = self.0.borrow();
+            if read.disposed || x >= read.width || y >= read.height {
+                return None;
+            }
+            Some((read.get_pixel32_raw(x, y), read.transparency))
         }
 
         // These methods do not require a sync to complete, as they do not depend on the
@@ -1218,6 +1277,57 @@ mod readback_tests {
             assert!(matches!(result.borrow().dirty_state(), DirtyState::ReadbackFailed(_, _)));
             let result = bitmap.sync(&mut renderer);
             assert!(matches!(result.borrow().dirty_state(), DirtyState::ReadbackFailed(_, _)));
+        });
+    }
+
+    #[test]
+    fn read_pixel32_rejects_out_of_bounds_and_disposed_bitmaps() {
+        use super::BitmapData;
+        use gc_arena::{Arena, Rootable};
+        use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+
+        let arena =
+            Arena::<Rootable![BitmapData<'_>]>::new(|mc| BitmapData::new(mc, 2, 2, true, 0));
+        arena.mutate(|mc, bitmap| {
+            let mut renderer = NullRenderer::new(ViewportDimensions {
+                width: 2,
+                height: 2,
+                scale_factor: 1.0,
+            });
+
+            {
+                let data = bitmap.sync(&mut renderer);
+                let mut write = data.borrow_mut(mc);
+                write.set_pixel32_raw(0, 0, Color::rgba(255, 0, 0, 255));
+                write.set_pixel32_raw(1, 1, Color::rgba(0, 64, 0, 128));
+            }
+
+            // The raw (premultiplied) color comes back unchanged, along with the
+            // bitmap's transparency flag.
+            let (color, transparency) = bitmap
+                .read_pixel32(0, 0, &mut renderer)
+                .expect("(0, 0) is inside the bitmap");
+            assert_eq!(color, Color::rgba(255, 0, 0, 255));
+            assert!(transparency);
+
+            let (color, _) = bitmap
+                .read_pixel32(1, 1, &mut renderer)
+                .expect("(1, 1) is inside the bitmap");
+            assert_eq!(color, Color::rgba(0, 64, 0, 128));
+
+            // Out-of-bounds reads report `None` rather than panicking; the pixel
+            // getters turn that into 0.
+            assert!(bitmap.read_pixel32(2, 0, &mut renderer).is_none());
+            assert!(bitmap.read_pixel32(0, 2, &mut renderer).is_none());
+            assert!(
+                bitmap
+                    .read_pixel32(u32::MAX, u32::MAX, &mut renderer)
+                    .is_none()
+            );
+
+            // Disposing frees the pixels and resets the size, so every read misses.
+            bitmap.dispose(mc);
+            assert!(bitmap.read_pixel32(0, 0, &mut renderer).is_none());
         });
     }
 

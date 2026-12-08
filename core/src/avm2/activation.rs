@@ -1204,6 +1204,29 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         &mut self,
         multiname: Gc<'gc, Multiname<'gc>>,
     ) -> Result<(), Error<'gc>> {
+        // Fast path for `byteArray.length`.
+        //
+        // Binary-decoding code reads `length` once per byte inside `for` loops
+        // (millions of times per second in the MoleHero loader), and the regular
+        // path resolves the multiname, misses the dynamic property table, walks
+        // to the native `length` getter and calls it. Reading the storage length
+        // directly skips all of that. ByteArray subclasses that shadow `length`
+        // are excluded by the class check below.
+        if !multiname.has_lazy_component()
+            && let Some(name) = multiname.local_name()
+            && name == istr!(self, "length")
+            && let Value::Object(object) = self.stack.peek(0)
+            && let Some(bytearray) = object.as_bytearray_object()
+            && object.instance_class()
+                == self.context.avm2.classes().bytearray.inner_class_definition()
+        {
+            let length = bytearray.storage().len();
+            let _ = self.pop_stack();
+            self.push_stack(Value::from_usize_lossy(length));
+
+            return Ok(());
+        }
+
         // default path for static names
         let object = self.pop_stack().null_check(self, Some(&multiname))?;
 
@@ -1229,14 +1252,30 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         if let Value::Object(object) = object_value {
             match name_value {
                 Value::Integer(_) | Value::Number(_) => {
-                    if let Some(index) = name_value.try_as_index()
-                        && let Some(value) = object.get_index_property(index)
-                    {
-                        let _ = self.pop_stack();
-                        let _ = self.pop_stack();
-                        self.push_stack(value);
+                    if let Some(index) = name_value.try_as_index() {
+                        // Fast path for `byteArray[i]`: a ByteArray answers every
+                        // index from its own storage and never falls through to the
+                        // prototype chain, so the `TObject` dispatch (and its
+                        // re-check of the object kind) can be skipped.
+                        if let Some(bytearray) = object.as_bytearray_object() {
+                            let value = bytearray
+                                .storage()
+                                .get(index.as_usize())
+                                .map_or(Value::Undefined, |byte| Value::Integer(byte as i32));
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+                            self.push_stack(value);
 
-                        return Ok(());
+                            return Ok(());
+                        }
+
+                        if let Some(value) = object.get_index_property(index) {
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+                            self.push_stack(value);
+
+                            return Ok(());
+                        }
                     }
                 }
                 Value::Object(name_object) => {
@@ -1333,14 +1372,34 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         if let Value::Object(object) = object_value {
             match name_value {
                 Value::Integer(_) | Value::Number(_) => {
-                    if let Some(index) = name_value.try_as_index()
-                        && let Some(result) = object.set_index_property(self, index, value)
-                    {
-                        let _ = self.pop_stack();
-                        let _ = self.pop_stack();
-                        let _ = self.pop_stack();
+                    if let Some(index) = name_value.try_as_index() {
+                        // Fast path for `byteArray[i] = value`, equivalent to
+                        // `ByteArrayObject::set_index_property`: coerce to `uint`,
+                        // store one byte, and grow with zeroes past the end.
+                        if let Some(bytearray) = object.as_bytearray_object() {
+                            let result = value.coerce_to_u32(self);
+                            // Borrow (rather than move) the result so it can still be
+                            // returned below.
+                            if let Ok(coerced) = result.as_ref() {
+                                bytearray.storage_mut().set(index.as_usize(), *coerced as u8);
+                            }
 
-                        return result;
+                            // The operands are consumed even if the coercion failed,
+                            // matching the path through `set_index_property`.
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+
+                            return result.map(|_| ());
+                        }
+
+                        if let Some(result) = object.set_index_property(self, index, value) {
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+                            let _ = self.pop_stack();
+
+                            return result;
+                        }
                     }
                 }
                 Value::Object(name_object) => {

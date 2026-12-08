@@ -110,6 +110,10 @@ pub struct ProcessMemoryStats {
     pub working_set_bytes: u64,
     pub rust_heap_live_bytes: Option<u64>,
     pub rust_heap_peak_bytes: Option<u64>,
+    /// Live Rust heap bytes per power-of-two allocation size bucket, when the
+    /// frontend installs a tracking allocator. Bucket order is
+    /// `<=16B, 32B, 64B, ... , 128K, 256K, >256K`.
+    pub rust_heap_size_buckets: Option<[u64; 16]>,
 }
 
 pub trait UiBackend: Any {

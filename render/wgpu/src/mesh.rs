@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt;
 
 use crate::buffer_builder::BufferBuilder;
 use ruffle_render::backend::{ShapeHandle, ShapeHandleImpl};
-use ruffle_render::bitmap::BitmapSource;
+use ruffle_render::bitmap::{BitmapHandle, BitmapSource};
 use ruffle_render::tessellator::{Bitmap, Draw as LyonDraw, DrawType as TessDrawType, Gradient};
 use swf::{CharacterId, GradientInterpolation};
 
@@ -145,6 +145,9 @@ pub enum PendingDrawType {
     Bitmap {
         binds: BitmapBinds,
         texture: wgpu::Texture,
+        /// Kept alive for as long as the mesh references the bitmap, so the
+        /// bitmap handle's reference count reflects mesh usage.
+        _handle: BitmapHandle,
     },
 }
 
@@ -194,6 +197,7 @@ impl PendingDrawType {
         Some(PendingDrawType::Bitmap {
             binds: binds.clone(),
             texture: texture.texture.clone(),
+            _handle: handle,
         })
     }
 
@@ -240,7 +244,15 @@ impl PendingDrawType {
                     });
                 DrawType::Gradient { bind_group }
             }
-            PendingDrawType::Bitmap { binds, texture } => DrawType::Bitmap { binds, texture },
+            PendingDrawType::Bitmap {
+                binds,
+                texture,
+                _handle,
+            } => DrawType::Bitmap {
+                binds,
+                texture,
+                _handle,
+            },
         }
     }
 }
@@ -254,6 +266,7 @@ pub enum DrawType {
     Bitmap {
         binds: BitmapBinds,
         texture: wgpu::Texture,
+        _handle: BitmapHandle,
     },
 }
 

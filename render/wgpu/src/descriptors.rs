@@ -24,6 +24,8 @@ pub struct Descriptors {
     pub shaders: Shaders,
     pipelines: Mutex<FnvHashMap<(u32, wgpu::TextureFormat), Arc<Pipelines>>>,
     pub filters: Filters,
+    /// Deferred explicit destruction of GPU textures retired by their owners.
+    pub deferred_destroys: Arc<crate::DeferredDestroyQueue>,
 }
 
 impl Debug for Descriptors {
@@ -61,6 +63,7 @@ impl Descriptors {
             shaders,
             pipelines: Default::default(),
             filters,
+            deferred_destroys: Arc::new(crate::DeferredDestroyQueue::new()),
         }
     }
 

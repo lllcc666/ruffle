@@ -38,7 +38,6 @@ pub enum Character<'gc> {
 pub(crate) enum BitmapEvictionOutcome {
     Evicted,
     Cooldown,
-    ShapeFill,
     SharedHandle,
     Unloaded,
 }
@@ -53,8 +52,6 @@ pub struct BitmapCharacter<'gc> {
     handle: RefCell<Option<BitmapHandle>>,
     #[collect(require_static)]
     last_used_frame: Cell<u64>,
-    #[collect(require_static)]
-    referenced_by_shape_fill: Cell<bool>,
     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
     /// a `Bitmap` displayobject.
     avm2_class: Lock<BitmapClass<'gc>>,
@@ -66,7 +63,6 @@ impl<'gc> BitmapCharacter<'gc> {
             compressed,
             handle: RefCell::new(None),
             last_used_frame: Cell::new(0),
-            referenced_by_shape_fill: Cell::new(false),
             avm2_class: Lock::new(BitmapClass::NoSubclass),
         }
     }
@@ -105,25 +101,20 @@ impl<'gc> BitmapCharacter<'gc> {
         Ok(handle)
     }
 
-    /// A shape mesh may retain a raw GPU texture without retaining BitmapHandle.
-    pub(crate) fn mark_shape_fill(&self) {
-        self.referenced_by_shape_fill.set(true);
-    }
-
     /// Release only a cold handle proven to have no other known owners.
     pub fn try_evict_if_cold(&self, min_frame: u64) -> bool {
         self.try_evict_if_cold_with_reason(min_frame) == BitmapEvictionOutcome::Evicted
     }
 
     pub(crate) fn try_evict_if_cold_with_reason(&self, min_frame: u64) -> BitmapEvictionOutcome {
-        // Count exactly one reason per scan: unloaded, shape fill, cooldown, then shared.
+        // Count exactly one reason per scan: unloaded, cooldown, then shared.
+        // A live shape mesh keeps its own `BitmapHandle` clone, so the strong
+        // count below is the authoritative "someone else still draws with this
+        // texture" signal - no permanent per-bitmap latch is needed.
         let mut slot = self.handle.borrow_mut();
         let Some(handle) = slot.as_ref() else {
             return BitmapEvictionOutcome::Unloaded;
         };
-        if self.referenced_by_shape_fill.get() {
-            return BitmapEvictionOutcome::ShapeFill;
-        }
         if self.last_used_frame.get() >= min_frame {
             return BitmapEvictionOutcome::Cooldown;
         }
@@ -169,25 +160,30 @@ mod eviction_tests {
     impl BitmapHandleImpl for TestHandle {}
 
     #[test]
-    fn bitmap_eviction_requires_cold_unique_and_never_used_by_shape() {
+    fn bitmap_eviction_requires_cold_and_unique_handle() {
         let arena = Arena::<Rootable![()]>::new(|_| ());
         arena.mutate(|mc, _| {
             let movie = crate::tag_utils::SwfMovie::new(mc, SwfMovieData::empty(10, None));
             let bitmap = BitmapCharacter::new(CompressedBitmap::Jpeg {
                 data: SwfSlice::empty(movie), alpha: None, jpeg_tables: None, width: 1, height: 1,
             });
-            bitmap.mark_shape_fill();
+            // Lazily registered handle: nothing has been uploaded yet.
             assert_eq!(bitmap.try_evict_if_cold_with_reason(0), BitmapEvictionOutcome::Unloaded);
-            bitmap.referenced_by_shape_fill.set(false);
+
             let handle = BitmapHandle(Arc::new(TestHandle));
             *bitmap.handle.borrow_mut() = Some(handle.clone());
             bitmap.last_used_frame.set(5);
+
+            // Still inside the cold window.
             assert_eq!(bitmap.try_evict_if_cold_with_reason(5), BitmapEvictionOutcome::Cooldown);
+
+            // A cloned handle (a live shape mesh) blocks eviction: this is the
+            // exact condition that previously latched forever.
             assert_eq!(bitmap.try_evict_if_cold_with_reason(6), BitmapEvictionOutcome::SharedHandle);
+
+            // Once the shape mesh is evicted its clone goes away and the cold
+            // bitmap becomes evictable on the next scan.
             drop(handle);
-            bitmap.mark_shape_fill();
-            assert_eq!(bitmap.try_evict_if_cold_with_reason(6), BitmapEvictionOutcome::ShapeFill);
-            bitmap.referenced_by_shape_fill.set(false);
             assert!(bitmap.try_evict_if_cold(6));
             assert_eq!(bitmap.try_evict_if_cold_with_reason(6), BitmapEvictionOutcome::Unloaded);
         });

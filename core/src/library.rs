@@ -334,7 +334,6 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
             return None;
         };
 
-        bitmap.mark_shape_fill();
         match bitmap.bitmap_handle_at(backend, self.library.resource_frame.get()) {
             Ok(handle) => Some(handle),
             Err(e) => {
@@ -398,6 +397,8 @@ impl<'gc> MovieLibraries<'gc> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvictionRejectStats {
     pub cooldown: u64,
+    /// Always zero. The permanent shape-fill latch was removed; the field is
+    /// retained so the existing `evict_rej_shape` log key stays stable.
     pub shape_fill: u64,
     pub shared_handle: u64,
     pub unloaded: u64,
@@ -411,7 +412,6 @@ impl EvictionRejectStats {
         let counter = match outcome {
             BitmapEvictionOutcome::Evicted => None,
             BitmapEvictionOutcome::Cooldown => Some(&mut self.cooldown),
-            BitmapEvictionOutcome::ShapeFill => Some(&mut self.shape_fill),
             BitmapEvictionOutcome::SharedHandle => Some(&mut self.shared_handle),
             BitmapEvictionOutcome::Unloaded => Some(&mut self.unloaded),
         };
@@ -430,11 +430,10 @@ mod eviction_reject_stats_tests {
     fn every_scan_records_one_outcome() {
         let mut stats = EvictionRejectStats::default();
         for outcome in [BitmapEvictionOutcome::Evicted, BitmapEvictionOutcome::Cooldown,
-            BitmapEvictionOutcome::ShapeFill, BitmapEvictionOutcome::SharedHandle,
-            BitmapEvictionOutcome::Unloaded] {
+            BitmapEvictionOutcome::SharedHandle, BitmapEvictionOutcome::Unloaded] {
             stats.record(outcome);
         }
-        assert_eq!(stats, EvictionRejectStats { scans: 5, cooldown: 1, shape_fill: 1, shared_handle: 1, unloaded: 1 });
+        assert_eq!(stats, EvictionRejectStats { scans: 4, cooldown: 1, shape_fill: 0, shared_handle: 1, unloaded: 1 });
     }
 }
 
@@ -449,6 +448,9 @@ pub struct Library<'gc> {
     cold_scan_movie: usize,
     cold_scan_item: usize,
     cold_scan_bitmaps: bool,
+    /// Alternates the forced bitmap/shape channel used while the renderer is
+    /// over budget, so cold bitmaps never queue behind the shape pass.
+    cold_prefer_bitmaps: bool,
     #[collect(require_static)]
     eviction_reject_stats: EvictionRejectStats,
 
@@ -494,6 +496,7 @@ impl<'gc> Library<'gc> {
             cold_scan_movie: 0,
             cold_scan_item: 0,
             cold_scan_bitmaps: false,
+            cold_prefer_bitmaps: true,
             eviction_reject_stats: EvictionRejectStats::default(),
             external_sounds: VecDeque::new(),
             pending_sound_unloads: VecDeque::new(),
@@ -555,16 +558,29 @@ impl<'gc> Library<'gc> {
         self.eviction_reject_stats
     }
 
-    /// Inspect at most max_items entries. Shape and bitmap passes alternate.
+    /// Inspect at most `max_items` entries. Shape and bitmap passes alternate.
+    ///
+    /// When `prioritize_bitmaps` is set (renderer over budget or GC pressure
+    /// high), every call scans one forced channel which alternates between
+    /// bitmaps and shapes. That gives the bitmap pass the same throughput as
+    /// the shape pass instead of one turn per full movie rotation.
     pub fn evict_cold_resources_step(
         &mut self,
         mc: &Mutation<'gc>,
         current_frame: u64,
         cold_frames: u64,
         max_items: usize,
+        prioritize_bitmaps: bool,
     ) -> (usize, usize) {
         self.set_resource_frame(current_frame);
         let min_frame = current_frame.saturating_sub(cold_frames);
+        let scan_bitmaps = if prioritize_bitmaps {
+            let channel = self.cold_prefer_bitmaps;
+            self.cold_prefer_bitmaps = !self.cold_prefer_bitmaps;
+            channel
+        } else {
+            self.cold_scan_bitmaps
+        };
         let mut meshes = 0;
         let mut bitmaps = 0;
         for _ in 0..max_items {
@@ -588,10 +604,10 @@ impl<'gc> Library<'gc> {
             };
             if let Some(character) = character {
                 match character {
-                    Character::Graphic(graphic) if !self.cold_scan_bitmaps => {
+                    Character::Graphic(graphic) if !scan_bitmaps => {
                         meshes += graphic.evict_cold_shapes(min_frame);
                     }
-                    Character::Bitmap(bitmap) if self.cold_scan_bitmaps => {
+                    Character::Bitmap(bitmap) if scan_bitmaps => {
                         use crate::character::BitmapEvictionOutcome;
                         let outcome = bitmap.try_evict_if_cold_with_reason(min_frame);
                         self.eviction_reject_stats.record(outcome);

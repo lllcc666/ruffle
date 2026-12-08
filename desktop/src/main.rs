@@ -44,11 +44,24 @@ thread_local! {
     static SWF_INFO: RefCell<Option<String>> = RefCell::default();
 }
 
+/// Number of power-of-two size buckets tracked by [`TrackingAllocator`].
+const HEAP_BUCKET_COUNT: usize = 16;
+
+/// Bucket index for an allocation size: `<=16B, 32B, ... , 256K, >256K`.
+#[inline]
+fn heap_bucket_index(size: usize) -> usize {
+    let aligned = size.max(1);
+    let bits = (usize::BITS - (aligned - 1).leading_zeros()) as usize;
+    bits.saturating_sub(4).min(HEAP_BUCKET_COUNT - 1)
+}
+
 /// Tracks requested allocation sizes without allocating or logging in allocator callbacks.
 struct TrackingAllocator<A> {
     inner: A,
     live: std::sync::atomic::AtomicUsize,
     peak: std::sync::atomic::AtomicUsize,
+    /// Live requested bytes per power-of-two size bucket.
+    buckets: [std::sync::atomic::AtomicUsize; HEAP_BUCKET_COUNT],
 }
 
 impl<A> TrackingAllocator<A> {
@@ -57,6 +70,7 @@ impl<A> TrackingAllocator<A> {
             inner,
             live: std::sync::atomic::AtomicUsize::new(0),
             peak: std::sync::atomic::AtomicUsize::new(0),
+            buckets: [const { std::sync::atomic::AtomicUsize::new(0) }; HEAP_BUCKET_COUNT],
         }
     }
 
@@ -81,6 +95,32 @@ impl<A> TrackingAllocator<A> {
         use std::sync::atomic::Ordering::Relaxed;
         (self.live.load(Relaxed) as u64, self.peak.load(Relaxed) as u64)
     }
+
+    /// Record `size` live bytes in its size bucket.
+    fn add_bucket(&self, size: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.buckets[heap_bucket_index(size)].fetch_add(size, Relaxed);
+    }
+
+    /// Release `size` live bytes from its size bucket, saturating at zero so a
+    /// mismatched pair can never wrap the counter.
+    fn subtract_bucket(&self, size: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bucket = &self.buckets[heap_bucket_index(size)];
+        let mut previous = bucket.load(Relaxed);
+        loop {
+            let next = previous.saturating_sub(size);
+            match bucket.compare_exchange_weak(previous, next, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => previous = actual,
+            }
+        }
+    }
+
+    fn bucket_snapshot(&self) -> [u64; 16] {
+        use std::sync::atomic::Ordering::Relaxed;
+        std::array::from_fn(|index| self.buckets[index].load(Relaxed) as u64)
+    }
 }
 
 // SAFETY: Every operation delegates to the wrapped allocator with the original
@@ -88,18 +128,25 @@ impl<A> TrackingAllocator<A> {
 unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for TrackingAllocator<A> {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let pointer = unsafe { self.inner.alloc(layout) };
-        if !pointer.is_null() { self.add(layout.size()); }
+        if !pointer.is_null() {
+            self.add(layout.size());
+            self.add_bucket(layout.size());
+        }
         pointer
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         let pointer = unsafe { self.inner.alloc_zeroed(layout) };
-        if !pointer.is_null() { self.add(layout.size()); }
+        if !pointer.is_null() {
+            self.add(layout.size());
+            self.add_bucket(layout.size());
+        }
         pointer
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
         self.subtract(layout.size());
+        self.subtract_bucket(layout.size());
         unsafe { self.inner.dealloc(pointer, layout) };
     }
 
@@ -111,6 +158,9 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for TrackingAllo
             } else {
                 self.subtract(layout.size() - new_size);
             }
+            // The allocation moved between size buckets, so move its bytes too.
+            self.subtract_bucket(layout.size());
+            self.add_bucket(new_size);
         }
         resized
     }
@@ -129,9 +179,14 @@ pub(crate) fn rust_heap_stats() -> (u64, u64) {
     GLOBAL.snapshot()
 }
 
+/// Live bytes per power-of-two size bucket (`<=16B ... >256K`).
+pub(crate) fn rust_heap_buckets() -> [u64; 16] {
+    GLOBAL.bucket_snapshot()
+}
+
 #[cfg(test)]
 mod tracking_allocator_tests {
-    use super::TrackingAllocator;
+    use super::{HEAP_BUCKET_COUNT, TrackingAllocator, heap_bucket_index};
     use std::alloc::{GlobalAlloc, Layout, System};
 
     struct TestAllocator { fail_alloc: bool, fail_realloc: bool }
@@ -185,6 +240,84 @@ mod tracking_allocator_tests {
         assert_eq!(allocator.snapshot(), (32, 32));
         unsafe { allocator.dealloc(pointer, layout) };
         assert_eq!(allocator.snapshot(), (0, 32));
+    }
+
+    #[test]
+    fn heap_bucket_index_covers_power_of_two_boundaries() {
+        // `<=16B` is bucket 0, then one bucket per power of two up to 256 KiB.
+        assert_eq!(heap_bucket_index(0), 0);
+        assert_eq!(heap_bucket_index(1), 0);
+        assert_eq!(heap_bucket_index(16), 0);
+        assert_eq!(heap_bucket_index(17), 1);
+        assert_eq!(heap_bucket_index(32), 1);
+        assert_eq!(heap_bucket_index(33), 2);
+        assert_eq!(heap_bucket_index(64), 2);
+        assert_eq!(heap_bucket_index(256 * 1024), HEAP_BUCKET_COUNT - 2);
+        assert_eq!(heap_bucket_index(256 * 1024 + 1), HEAP_BUCKET_COUNT - 1);
+        // Oversized and pathological sizes clamp to the last bucket.
+        assert_eq!(heap_bucket_index(usize::MAX), HEAP_BUCKET_COUNT - 1);
+        assert_eq!(HEAP_BUCKET_COUNT, 16);
+    }
+
+    #[test]
+    fn heap_bucket_histogram_tracks_alloc_dealloc_and_realloc_migrations() {
+        let allocator = TrackingAllocator::new(TestAllocator {
+            fail_alloc: false,
+            fail_realloc: false,
+        });
+        let small = Layout::from_size_align(16, 8).expect("valid layout");
+        // 16 and 100 bytes live in different buckets.
+        let resized = Layout::from_size_align(100, 8).expect("valid layout");
+        assert_ne!(heap_bucket_index(small.size()), heap_bucket_index(100));
+
+        let pointer = unsafe { allocator.alloc(small) };
+        assert!(!pointer.is_null());
+        let buckets = allocator.bucket_snapshot();
+        assert_eq!(buckets[heap_bucket_index(16)], 16);
+
+        let pointer = unsafe { allocator.realloc(pointer, small, 100) };
+        assert!(!pointer.is_null());
+        // The allocation migrated buckets, so the old bucket is empty again.
+        let buckets = allocator.bucket_snapshot();
+        assert_eq!(buckets[heap_bucket_index(16)], 0);
+        assert_eq!(buckets[heap_bucket_index(100)], 100);
+        // The histogram and the global live counter agree.
+        assert_eq!(allocator.snapshot().0, buckets.iter().sum::<u64>());
+
+        unsafe { allocator.dealloc(pointer, resized) };
+        let buckets = allocator.bucket_snapshot();
+        assert_eq!(buckets[heap_bucket_index(100)], 0);
+        assert_eq!(allocator.snapshot().0, 0);
+        assert_eq!(buckets.iter().sum::<u64>(), 0);
+    }
+
+    #[test]
+    fn heap_bucket_release_saturates_instead_of_underflowing() {
+        let allocator = TrackingAllocator::new(TestAllocator {
+            fail_alloc: false,
+            fail_realloc: false,
+        });
+        let bucket = heap_bucket_index(1024);
+
+        // Releasing a bucket that was never filled clamps at zero instead of
+        // wrapping to a huge value.
+        allocator.subtract_bucket(1024);
+        assert_eq!(allocator.bucket_snapshot()[bucket], 0);
+
+        let layout = Layout::from_size_align(1024, 8).expect("valid layout");
+        let pointer = unsafe { allocator.alloc(layout) };
+        assert!(!pointer.is_null());
+        assert_eq!(allocator.bucket_snapshot()[bucket], 1024);
+
+        // A double release (mismatched allocator pair) keeps the histogram at
+        // zero rather than underflowing.
+        allocator.subtract_bucket(1024);
+        allocator.subtract_bucket(1024);
+        assert_eq!(allocator.bucket_snapshot()[bucket], 0);
+
+        unsafe { allocator.dealloc(pointer, layout) };
+        assert_eq!(allocator.bucket_snapshot()[bucket], 0);
+        assert_eq!(allocator.snapshot().0, 0);
     }
 }
 

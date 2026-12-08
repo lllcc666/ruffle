@@ -241,6 +241,7 @@ impl UiBackend for DesktopUiBackend {
             working_set_bytes,
             rust_heap_live_bytes: Some(rust_heap_live_bytes),
             rust_heap_peak_bytes: Some(rust_heap_peak_bytes),
+            rust_heap_size_buckets: Some(crate::rust_heap_buckets()),
         })
     }
 

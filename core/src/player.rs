@@ -452,6 +452,35 @@ impl fmt::Display for MemoryLedger {
     }
 }
 
+/// Size-class labels matching `desktop`'s `TrackingAllocator` bucket order.
+const HEAP_BUCKET_LABELS: [&str; 16] = [
+    "<=16B", "32B", "64B", "128B", "256B", "512B", "1K", "2K", "4K", "8K", "16K", "32K", "64K",
+    "128K", "256K", ">256K",
+];
+
+/// One extra log line listing the largest live Rust heap size buckets.
+struct HeapSizeBuckets([u64; 16]);
+
+impl fmt::Display for HeapSizeBuckets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total: u64 = self.0.iter().copied().sum();
+        f.write_str("Heap size buckets:")?;
+        if total == 0 {
+            return f.write_str(" unavailable");
+        }
+        let mut order: Vec<usize> = (0..self.0.len()).filter(|index| self.0[*index] > 0).collect();
+        order.sort_by_key(|index| std::cmp::Reverse(self.0[*index]));
+        order.truncate(8);
+        for index in order {
+            let bytes = self.0[index];
+            let mib = bytes as f64 / (1024.0 * 1024.0);
+            let percent = bytes as f64 * 100.0 / total as f64;
+            write!(f, " {}={mib:.2}MiB({percent:.1}%)", HEAP_BUCKET_LABELS[index])?;
+        }
+        write!(f, " total={:.2}MiB", total as f64 / (1024.0 * 1024.0))
+    }
+}
+
 const DIAGNOSTIC_WINDOW: usize = 300;
 const DIAGNOSTIC_STAGES: [&str; 7] = [
     "avm2_frame", "gc_step", "weak_sweep", "library_sweep",
@@ -666,6 +695,7 @@ mod gc_pacing_tests {
                 working_set_bytes: 3 * 1024 * 1024,
                 rust_heap_live_bytes: Some(1536 * 1024),
                 rust_heap_peak_bytes: None,
+                rust_heap_size_buckets: None,
             }),
             swf_bytes: 8, bitmap_cpu_bytes: 9,
             render: Some(RenderMemoryStats {
@@ -696,6 +726,30 @@ mod gc_pacing_tests {
         for key in ["pool_active_mib", "readback_mib", "rust_heap_mib", "proc_private_mib", "pool_active_unknown_items"] {
             assert_eq!(fields.get(key), Some(&"unavailable"), "{key}");
         }
+    }
+
+    #[test]
+    fn heap_size_buckets_display_lists_largest_buckets_first() {
+        let mut buckets = [0u64; 16];
+        buckets[1] = 1024 * 1024; // 32B
+        buckets[9] = 4 * 1024 * 1024; // 8K
+        buckets[15] = 3 * 1024 * 1024; // >256K
+        let line = super::HeapSizeBuckets(buckets).to_string();
+        assert!(line.starts_with("Heap size buckets:"), "{line}");
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(tokens.len(), 7, "{line}");
+        assert_eq!(tokens[0], "Heap", "{line}");
+        assert_eq!(tokens[1], "size", "{line}");
+        assert_eq!(tokens[2], "buckets:", "{line}");
+        assert!(tokens[3].starts_with("8K="), "{line}");
+        let fields: HashMap<_, _> = tokens[3..]
+            .iter()
+            .filter_map(|part| part.split_once('='))
+            .collect();
+        assert_eq!(fields.get("8K"), Some(&"4.00MiB(50.0%)"), "{line}");
+        assert_eq!(fields.get(">256K"), Some(&"3.00MiB(37.5%)"), "{line}");
+        assert_eq!(fields.get("32B"), Some(&"1.00MiB(12.5%)"), "{line}");
+        assert_eq!(fields.get("total"), Some(&"8.00MiB"), "{line}");
     }
 
     #[test]
@@ -2579,6 +2633,7 @@ impl Player {
                     });
                     (movies, arena.metrics().total_gc_count(), swf_bytes, rejects)
                 };
+                let process = self.ui.process_memory_stats();
                 let ledger = MemoryLedger {
                     movies,
                     audio_sounds: self.audio.registered_sound_count(),
@@ -2586,7 +2641,7 @@ impl Player {
                     gc_cycles: self.gc_cycles,
                     movies_swept: self.movies_swept,
                     sounds_unloaded: self.sounds_unloaded,
-                    process: self.ui.process_memory_stats(),
+                    process,
                     swf_bytes,
                     bitmap_cpu_bytes: crate::bitmap::bitmap_data::live_cpu_bitmap_bytes(),
                     render: self.renderer.memory_stats(),
@@ -2596,6 +2651,9 @@ impl Player {
                     rejects,
                 };
                 tracing::info!("{}", ledger);
+                if let Some(buckets) = process.and_then(|stats| stats.rust_heap_size_buckets) {
+                    tracing::info!("{}", HeapSizeBuckets(buckets));
+                }
             }
         }
         if crate::avm2::profiler::is_enabled()
@@ -3114,10 +3172,15 @@ impl Player {
                 let over_budget = self.renderer.memory_stats().is_some_and(|stats| {
                     stats.active_bitmap_bytes.unwrap_or(0).saturating_add(stats.active_shape_bytes.unwrap_or(0)) > self.bitmap_budget_bytes
                 });
-                let cold_frames = if over_budget { self.cold_resource_frames.min(600) } else { self.cold_resource_frames };
+                let under_pressure = over_budget || self.gc_pressure == GcPressure::High;
+                let cold_frames = if under_pressure { self.cold_resource_frames.min(600) } else { self.cold_resource_frames };
+                // Under pressure scan four times as many cold resources per step,
+                // and let the library force the bitmap channel so cold bitmaps are
+                // no longer stuck behind the shape pass.
+                let max_items = if under_pressure { 64 } else { 16 };
                 let frame = self.resource_frame;
                 let (shapes, bitmaps) = self.enter_arena_mut(|mc, root, _| {
-                    root.library.evict_cold_resources_step(mc, frame, cold_frames, 16)
+                    root.library.evict_cold_resources_step(mc, frame, cold_frames, max_items, under_pressure)
                 });
                 self.evicted_shapes = self.evicted_shapes.saturating_add(shapes as u64);
                 self.evicted_bitmaps = self.evicted_bitmaps.saturating_add(bitmaps as u64);

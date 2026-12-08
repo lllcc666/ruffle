@@ -94,14 +94,13 @@ pub fn set_pixel32<'gc>(
 }
 
 pub fn get_pixel32(target: BitmapData, renderer: &mut dyn RenderBackend, x: u32, y: u32) -> u32 {
-    if x >= target.width() || y >= target.height() {
-        return 0;
-    }
-    let read = target.read_area(PixelRegion::for_pixel(x, y), renderer);
-    if read.transparency() {
-        read.get_pixel32_raw(x, y).to_un_multiplied_alpha().into()
-    } else {
-        read.get_pixel32_raw(x, y).into()
+    // `read_pixel32` does the bounds check under the same borrow as the read, so
+    // we no longer need separate `width()`/`height()` borrows (and their re-checks).
+    match target.read_pixel32(x, y, renderer) {
+        Some((color, true)) => color.to_un_multiplied_alpha().into(),
+        Some((color, false)) => color.into(),
+        // Out of bounds, or a disposed bitmap (whose size is zero).
+        None => 0,
     }
 }
 
@@ -130,14 +129,10 @@ pub fn set_pixel<'gc>(
 }
 
 pub fn get_pixel(target: BitmapData, renderer: &mut dyn RenderBackend, x: u32, y: u32) -> u32 {
-    if x >= target.width() || y >= target.height() {
-        return 0;
+    match target.read_pixel32(x, y, renderer) {
+        Some((color, _)) => color.to_un_multiplied_alpha().with_alpha(0x0).into(),
+        None => 0,
     }
-    let read = target.read_area(PixelRegion::for_pixel(x, y), renderer);
-    read.get_pixel32_raw(x, y)
-        .to_un_multiplied_alpha()
-        .with_alpha(0x0)
-        .into()
 }
 pub fn flood_fill<'gc>(
     mc: &Mutation<'gc>,

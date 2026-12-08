@@ -14,7 +14,9 @@ use ruffle_macros::istr;
 use slotmap::{SlotMap, new_key_type};
 use std::{
     cell::{Cell, RefCell},
-    time::Duration,
+    collections::VecDeque,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 new_key_type! {
@@ -60,11 +62,119 @@ pub enum SocketAction {
     Close(SocketHandle),
 }
 
+/// Per-tick limits used when draining queued [`SocketAction`]s.
+///
+/// Sockets deliver data on their own threads into an unbounded channel. If the
+/// player stalls for a frame (or the network bursts), several megabytes of
+/// packets can pile up; draining all of them in one tick runs every
+/// ActionScript `socketData` handler back to back and pushes that frame far
+/// past its budget. Spreading the dispatch over several ticks keeps frames
+/// stable without dropping or reordering anything.
+#[derive(Copy, Clone)]
+struct SocketDrainLimits {
+    /// Wall-clock budget for a single tick's dispatch.
+    time: Duration,
+    /// Maximum number of actions dispatched in a single tick.
+    max_actions: usize,
+    /// Maximum number of `Data` payload bytes dispatched in a single tick.
+    max_bytes: usize,
+}
+
+impl SocketDrainLimits {
+    /// 2.5 ms is roughly 7% of a 30 FPS frame.
+    const DEFAULT_TIME: Duration = Duration::from_micros(2_500);
+    const DEFAULT_MAX_ACTIONS: usize = 32;
+    const DEFAULT_MAX_BYTES: usize = 256 * 1024;
+
+    /// Reads the limits from the environment, falling back to the defaults.
+    ///
+    /// `MOLEHERO_SOCKET_BUDGET_MS` overrides the time budget and
+    /// `MOLEHERO_SOCKET_MAX_ACTIONS` overrides the action budget.
+    fn from_env() -> Self {
+        static LIMITS: OnceLock<SocketDrainLimits> = OnceLock::new();
+        *LIMITS.get_or_init(|| {
+            let time = std::env::var("MOLEHERO_SOCKET_BUDGET_MS")
+                .ok()
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .filter(|millis| millis.is_finite() && *millis > 0.0)
+                .map(|millis| Duration::from_secs_f64(millis / 1000.0))
+                .unwrap_or(Self::DEFAULT_TIME);
+            let max_actions = std::env::var("MOLEHERO_SOCKET_MAX_ACTIONS")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|actions| *actions > 0)
+                .unwrap_or(Self::DEFAULT_MAX_ACTIONS);
+            Self {
+                time,
+                max_actions,
+                max_bytes: Self::DEFAULT_MAX_BYTES,
+            }
+        })
+    }
+
+    #[cfg(test)]
+    fn for_test(time: Duration, max_actions: usize, max_bytes: usize) -> Self {
+        Self {
+            time,
+            max_actions,
+            max_bytes,
+        }
+    }
+}
+
+/// Collects the next batch of actions to dispatch, honoring the tick budget.
+///
+/// Actions deferred by an earlier tick are dispatched first, so the batch order
+/// matches the order in which the socket threads sent them. At least one action
+/// is always taken when one is available, so a tiny budget can never starve the
+/// queue.
+fn take_socket_batch(
+    pending: &mut VecDeque<SocketAction>,
+    receiver: &Receiver<SocketAction>,
+    limits: SocketDrainLimits,
+    started: Instant,
+) -> Vec<SocketAction> {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+
+    loop {
+        let over_budget = batch.len() >= limits.max_actions
+            || bytes >= limits.max_bytes
+            || (!batch.is_empty() && started.elapsed() >= limits.time);
+        if over_budget {
+            break;
+        }
+
+        let action = match pending.pop_front() {
+            Some(action) => action,
+            None => match receiver.try_recv() {
+                Ok(action) => action,
+                Err(_) => break,
+            },
+        };
+
+        if let SocketAction::Data(_, data) = &action {
+            bytes = bytes.saturating_add(data.len());
+        }
+
+        batch.push(action);
+    }
+
+    batch
+}
+
 /// Manages the collection of Sockets.
 #[derive(Collect)]
 #[collect(no_drop)]
 pub struct Sockets<'gc> {
     sockets: SlotMap<SocketHandle, Socket<'gc>>,
+
+    /// Actions that were received but did not fit in a tick's budget.
+    ///
+    /// They are dispatched before anything still in `receiver`, which keeps the
+    /// overall order identical to the order the socket threads sent them.
+    #[collect(require_static)]
+    pending: RefCell<VecDeque<SocketAction>>,
 
     #[collect(require_static)]
     receiver: Receiver<SocketAction>,
@@ -78,6 +188,7 @@ impl<'gc> Sockets<'gc> {
 
         Self {
             sockets: SlotMap::with_key(),
+            pending: RefCell::new(VecDeque::new()),
             receiver,
             sender,
         }
@@ -200,13 +311,22 @@ impl<'gc> Sockets<'gc> {
     }
 
     pub fn update_sockets(context: &mut UpdateContext<'gc>) {
-        let mut actions = vec![];
+        let limits = SocketDrainLimits::from_env();
+        let started = Instant::now();
 
-        while let Ok(action) = context.sockets.receiver.try_recv() {
-            actions.push(action)
-        }
+        // Only take what fits in this tick; the rest stays queued (in order) for
+        // the next one instead of stalling this frame.
+        let batch = {
+            let mut pending = context.sockets.pending.borrow_mut();
+            take_socket_batch(
+                &mut *pending,
+                &context.sockets.receiver,
+                limits,
+                started,
+            )
+        };
 
-        for action in actions {
+        for action in batch {
             match action {
                 SocketAction::Connect(handle, ConnectionState::Connected) => {
                     let target = match context.sockets.sockets.get(handle) {
@@ -291,7 +411,13 @@ impl<'gc> Sockets<'gc> {
                             let mut activation = Avm2Activation::from_nothing(context);
 
                             let bytes_loaded = data.len();
-                            target.read_buffer().extend(data);
+                            {
+                                let mut buffer = target.read_buffer();
+                                // Reserve once so a burst doesn't reallocate the
+                                // read buffer once per chunk.
+                                buffer.reserve(data.len());
+                                buffer.extend(data);
+                            }
 
                             let progress_evt = EventObject::progress_event(
                                 &mut activation,
@@ -316,38 +442,46 @@ impl<'gc> Sockets<'gc> {
                             // since they are always processed immediately. Therefore, we
                             // only need to check the new data for null bytes.
                             let has_null = data.contains(&0);
-                            xml_socket.read_buffer().extend(data);
+                            {
+                                let mut buffer = xml_socket.read_buffer();
+                                buffer.reserve(data.len());
+                                buffer.extend(data);
+                            }
 
                             if has_null {
-                                // Process complete messages (null-terminated) one at a time.
+                                // Split the buffer into complete null-terminated messages in
+                                // a single pass. Draining the front of the buffer once per
+                                // message (as this used to do) memmoves the whole remaining
+                                // buffer every time, which is quadratic on large, message
+                                // dense payloads; compacting once at the end is linear and
+                                // leaves the same unprocessed remainder behind.
+                                let mut messages: Vec<Vec<u8>> = Vec::new();
+                                {
+                                    let mut buffer = std::mem::take(&mut *xml_socket.read_buffer());
+                                    let mut consumed = 0;
+                                    while let Some(offset) =
+                                        buffer.range(consumed..).position(|&b| b == 0)
+                                    {
+                                        let end = consumed + offset;
+                                        messages.push(
+                                            buffer.range(consumed..end).copied().collect(),
+                                        );
+                                        consumed = end + 1;
+                                    }
+                                    buffer.drain(..consumed);
+                                    *xml_socket.read_buffer() = buffer;
+                                }
+
                                 // We release the buffer borrow before each AS call to avoid
                                 // conflicts if AS code accesses the socket.
-                                loop {
-                                    let message = {
-                                        let buffer = &mut *xml_socket.read_buffer();
-                                        match buffer.iter().position(|&b| b == 0) {
-                                            Some(pos) => {
-                                                let msg: Vec<u8> = buffer.drain(..=pos).collect();
-                                                Some(AvmString::new_utf8_bytes(
-                                                    activation.gc(),
-                                                    &msg[..msg.len() - 1],
-                                                ))
-                                            }
-                                            None => None,
-                                        }
-                                    };
-
-                                    match message {
-                                        Some(msg) => {
-                                            let _ = target.call_method(
-                                                istr!("onData"),
-                                                &[msg.into()],
-                                                &mut activation,
-                                                ExecutionReason::Special,
-                                            );
-                                        }
-                                        None => break,
-                                    }
+                                for msg in messages {
+                                    let msg = AvmString::new_utf8_bytes(activation.gc(), &msg);
+                                    let _ = target.call_method(
+                                        istr!("onData"),
+                                        &[msg.into()],
+                                        &mut activation,
+                                        ExecutionReason::Special,
+                                    );
                                 }
                             }
                         }
@@ -406,7 +540,23 @@ fn sanitize_host(host: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_host;
+    use super::{
+        SocketAction, SocketDrainLimits, SocketHandle, sanitize_host, take_socket_batch,
+    };
+    use async_channel::unbounded;
+    use slotmap::SlotMap;
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    /// An opaque handle for the batches below; they only care about identity.
+    fn test_handle() -> SocketHandle {
+        let mut sockets: SlotMap<SocketHandle, ()> = SlotMap::with_key();
+        sockets.insert(())
+    }
+
+    fn no_timeout() -> SocketDrainLimits {
+        SocketDrainLimits::for_test(Duration::from_secs(60), 32, 1024 * 1024)
+    }
 
     #[test]
     fn truncate_host_at_null() {
@@ -421,5 +571,107 @@ mod tests {
     #[test]
     fn normal_host() {
         assert_eq!(sanitize_host("1.2.3.4"), "1.2.3.4");
+    }
+
+    #[test]
+    fn fifo_order_is_preserved_across_ticks() {
+        let handle = test_handle();
+        let (sender, receiver) = unbounded();
+
+        // Two actions were deferred by an earlier tick, one is still in the channel.
+        let mut pending = VecDeque::from([
+            SocketAction::Data(handle, vec![1, 2]),
+            SocketAction::Close(handle),
+        ]);
+        sender
+            .try_send(SocketAction::Data(handle, vec![3]))
+            .unwrap();
+
+        let batch = take_socket_batch(&mut pending, &receiver, no_timeout(), Instant::now());
+
+        // Deferred actions go first, and nothing is reordered or lost.
+        assert_eq!(
+            batch,
+            vec![
+                SocketAction::Data(handle, vec![1, 2]),
+                SocketAction::Close(handle),
+                SocketAction::Data(handle, vec![3]),
+            ]
+        );
+        assert!(pending.is_empty());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn action_budget_spreads_the_queue_over_ticks() {
+        let handle = test_handle();
+        let (sender, receiver) = unbounded();
+        let limits = SocketDrainLimits::for_test(Duration::from_secs(60), 3, 1024 * 1024);
+
+        for byte in 0..8u8 {
+            sender
+                .try_send(SocketAction::Data(handle, vec![byte]))
+                .unwrap();
+        }
+
+        let mut pending = VecDeque::new();
+        let mut dispatched = Vec::new();
+        loop {
+            let batch = take_socket_batch(&mut pending, &receiver, limits, Instant::now());
+            if batch.is_empty() {
+                break;
+            }
+            assert!(
+                batch.len() <= 3,
+                "a tick dispatched {} actions, over its budget",
+                batch.len()
+            );
+            dispatched.extend(batch);
+        }
+
+        assert_eq!(dispatched.len(), 8);
+        for (index, action) in dispatched.iter().enumerate() {
+            assert_eq!(*action, SocketAction::Data(handle, vec![index as u8]));
+        }
+    }
+
+    #[test]
+    fn byte_budget_stops_the_batch() {
+        let handle = test_handle();
+        let (sender, receiver) = unbounded();
+        let limits = SocketDrainLimits::for_test(Duration::from_secs(60), 32, 4);
+
+        for byte in 0..3u8 {
+            sender
+                .try_send(SocketAction::Data(handle, vec![byte; 3]))
+                .unwrap();
+        }
+
+        let mut pending = VecDeque::new();
+        let first = take_socket_batch(&mut pending, &receiver, limits, Instant::now());
+        // Two 3-byte payloads fit in the 4-byte budget; the third does not.
+        assert_eq!(first.len(), 2);
+
+        let second = take_socket_batch(&mut pending, &receiver, limits, Instant::now());
+        assert_eq!(second, vec![SocketAction::Data(handle, vec![2; 3])]);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn at_least_one_action_runs_with_an_exhausted_time_budget() {
+        let handle = test_handle();
+        let (sender, receiver) = unbounded();
+        let limits = SocketDrainLimits::for_test(Duration::ZERO, 32, 1024 * 1024);
+        for byte in 0..4u8 {
+            sender
+                .try_send(SocketAction::Data(handle, vec![byte]))
+                .unwrap();
+        }
+
+        let mut pending = VecDeque::new();
+        let batch = take_socket_batch(&mut pending, &receiver, limits, Instant::now());
+        // A zero time budget still dispatches one action per tick, so the queue
+        // always makes progress.
+        assert_eq!(batch, vec![SocketAction::Data(handle, vec![0])]);
     }
 }

@@ -1,7 +1,7 @@
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::atlas::{BitmapAtlas, BitmapAtlasRegion};
 use ruffle_render::bitmap::{Bitmap, BitmapFormat, BitmapHandle, BitmapSize, PixelRegion};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use swf::Twips;
 
@@ -11,7 +11,41 @@ struct FontAtlasData {
 
     /// All atlas pages created so far, in the order they were created. A fresh
     /// page is only added once none of the existing ones fit.
-    pages: Vec<BitmapAtlas>,
+    pages: Vec<FontAtlasPage>,
+}
+
+/// A single atlas page together with the number of glyphs currently on it.
+#[derive(Debug)]
+struct FontAtlasPage {
+    atlas: BitmapAtlas,
+
+    /// Shared with every [`FontAtlasGlyphData`] placed on this page. Each glyph
+    /// decrements it on drop, which lets [`FontAtlas`] reclaim pages whose
+    /// pixels are no longer referenced by any glyph.
+    live_glyphs: Rc<Cell<usize>>,
+}
+
+impl FontAtlasData {
+    /// Drop pages that no live glyph references, releasing their CPU bitmap and
+    /// GPU texture. The newest page is always kept so a steady create/drop glyph
+    /// cycle cannot thrash page allocation.
+    fn reclaim_empty_pages(&mut self) -> usize {
+        let total = self.pages.len();
+        if total == 0 {
+            return 0;
+        }
+        let mut kept = Vec::with_capacity(total);
+        let mut removed = 0;
+        for (index, page) in self.pages.drain(..).enumerate() {
+            if page.live_glyphs.get() > 0 || index + 1 == total {
+                kept.push(page);
+            } else {
+                removed += 1;
+            }
+        }
+        self.pages = kept;
+        removed
+    }
 }
 
 /// Font atlas takes care of allocating bitmaps and managing glyphs on them.
@@ -43,9 +77,14 @@ impl FontAtlas {
         assert!(bitmap.width() != 0 && bitmap.height() != 0);
 
         let mut data = self.0.borrow_mut();
+        data.reclaim_empty_pages();
 
-        let atlas_region = match data.pages.iter().find_map(|page| allocate(page, &bitmap)) {
-            Some(atlas_region) => atlas_region,
+        let found = data.pages.iter().find_map(|page| {
+            allocate(&page.atlas, &bitmap).map(|region| (region, page.live_glyphs.clone()))
+        });
+
+        let (atlas_region, live_glyphs) = match found {
+            Some(found) => found,
             None => {
                 // None of the existing pages have room; start a fresh one, sized to
                 // guarantee it fits `bitmap` (plus its margin) even if it's larger
@@ -55,15 +94,22 @@ impl FontAtlas {
                 let new_page = BitmapAtlas::new(width, height, data.format);
                 let atlas_region = allocate(&new_page, &bitmap)
                     .expect("a fresh page sized to fit `bitmap` should fit `bitmap`");
-                data.pages.push(new_page);
-                atlas_region
+                let live_glyphs = Rc::new(Cell::new(0));
+                data.pages.push(FontAtlasPage {
+                    atlas: new_page,
+                    live_glyphs: live_glyphs.clone(),
+                });
+                (atlas_region, live_glyphs)
             }
         };
+
+        live_glyphs.set(live_glyphs.get().saturating_add(1));
 
         let region = trim_margin(&atlas_region);
 
         FontAtlasGlyph(Rc::new(FontAtlasGlyphData {
             atlas_region,
+            live_glyphs,
             region,
             tx,
             ty,
@@ -72,7 +118,12 @@ impl FontAtlas {
 
     /// All atlas pages, for debug/inspection purposes.
     pub fn pages(&self) -> Vec<BitmapAtlas> {
-        self.0.borrow().pages.clone()
+        self.0
+            .borrow()
+            .pages
+            .iter()
+            .map(|page| page.atlas.clone())
+            .collect()
     }
 }
 
@@ -113,6 +164,10 @@ fn trim_margin(atlas_region: &BitmapAtlasRegion) -> PixelRegion {
 struct FontAtlasGlyphData {
     atlas_region: BitmapAtlasRegion,
 
+    /// Page usage counter, decremented when this glyph is dropped so the atlas
+    /// can reclaim pages that no longer hold any glyph.
+    live_glyphs: Rc<Cell<usize>>,
+
     /// The glyph's own pixels within the atlas, excluding the margin
     /// reserved around them. Held in an `Rc` so it can be handed out as a
     /// `Weak` alongside render commands: once this glyph is dropped, that
@@ -124,6 +179,13 @@ struct FontAtlasGlyphData {
 
     tx: Twips,
     ty: Twips,
+}
+
+impl Drop for FontAtlasGlyphData {
+    fn drop(&mut self) {
+        let live = self.live_glyphs.get();
+        self.live_glyphs.set(live.saturating_sub(1));
+    }
 }
 
 #[derive(Clone)]
@@ -554,5 +616,70 @@ mod test {
             0x00, 0x00, 0x00, 0x00,
         ]);
         assert_eq!(atlas.pages()[0].to_rgba().data(), expected);
+    }
+
+    /// An 8x8 page only fits a single 4x4 glyph (6x6 including the margin), so
+    /// every glyph below gets its own page.
+    fn three_single_glyph_pages(atlas: &FontAtlas) -> (FontAtlasGlyph, FontAtlasGlyph, FontAtlasGlyph) {
+        let first = add_glyph(atlas, 4, 4, 0x11);
+        let stale = add_glyph(atlas, 4, 4, 0x22);
+        let last = add_glyph(atlas, 4, 4, 0x33);
+        assert_eq!(atlas.pages().len(), 3);
+        (first, stale, last)
+    }
+
+    #[test]
+    fn reclaim_frees_pages_without_live_glyphs() {
+        let atlas = font_atlas(8, 8);
+        let (first, stale, last) = three_single_glyph_pages(&atlas);
+
+        drop(stale);
+        // Reclaim is also driven by `new_glyph`; call the shared helper directly
+        // so the test observes the freed page count.
+        let freed = atlas.0.borrow_mut().reclaim_empty_pages();
+        assert_eq!(freed, 1, "the empty middle page is freed");
+        assert_eq!(atlas.pages().len(), 2);
+
+        // Pages still referenced by live glyphs (including the newest one) stay.
+        let mut renderer = null_renderer();
+        assert!(first.atlas_handle(&mut renderer).is_some());
+        assert!(last.atlas_handle(&mut renderer).is_some());
+    }
+
+    #[test]
+    fn reclaim_keeps_the_newest_page_when_all_glyphs_are_dropped() {
+        let atlas = font_atlas(8, 8);
+        let glyph = add_glyph(&atlas, 4, 4, 0x44);
+        assert_eq!(atlas.pages().len(), 1);
+
+        drop(glyph);
+        let freed = atlas.0.borrow_mut().reclaim_empty_pages();
+        assert_eq!(freed, 0, "the newest page is retained");
+        assert_eq!(atlas.pages().len(), 1);
+
+        // The retained page is reused instead of allocating a second one.
+        let _second = add_glyph(&atlas, 4, 4, 0x55);
+        assert_eq!(atlas.pages().len(), 1);
+    }
+
+    #[test]
+    fn reclaim_runs_automatically_on_the_next_allocation() {
+        let atlas = font_atlas(8, 8);
+        let (_first, stale, _last) = three_single_glyph_pages(&atlas);
+
+        drop(stale);
+
+        // `new_glyph` reclaims before searching. A 3x3 padded glyph cannot fit in
+        // the 2 pixel wide/tall leftovers of the other pages, so a new page is
+        // allocated - but the dropped page's pixels are already gone.
+        let _tiny = add_glyph(&atlas, 1, 1, 0x66);
+        assert_eq!(atlas.pages().len(), 3);
+        assert!(
+            atlas
+                .pages()
+                .iter()
+                .all(|page| page.to_rgba().data().iter().all(|byte| *byte != 0x22)),
+            "the reclaimed page no longer holds glyph 0x22"
+        );
     }
 }

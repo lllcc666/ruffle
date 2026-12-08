@@ -161,10 +161,19 @@ fn evict_idle_textures(
     let Some(mut available) = lock_cache(&pool.available.available, &pool.available.enabled) else {
         return;
     };
+    let frame = pool.available.frame.load(Ordering::Relaxed);
     while shared.cached_bytes > target_cached {
         let Some(idle) = available.pop() else { break };
+        let age = frame.wrapping_sub(idle.returned_at);
         let bytes = charge.bytes_for(&idle.item);
-        evicted.push(idle.item);
+        if age >= 2 {
+            // Idle for at least two frames: no in-flight command can still
+            // reference the texture, so release the DX12 allocation explicitly
+            // instead of leaving the committed heap to the process exit.
+            idle.item.0.0.destroy();
+        } else {
+            evicted.push(idle.item);
+        }
         if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, &pool.available.enabled)) {
             disable_cache(&pool.available.enabled, "invalid cached texture charge");
             break;
@@ -265,7 +274,12 @@ impl TexturePool {
         };
         let mut expired = Vec::new();
         for pool in &pools {
-            expired.extend(pool.available.advance_frame());
+            for ((texture, _view), _description) in pool.available.advance_frame() {
+                // These entries left the pool only because they sat idle for at
+                // least MAX_IDLE_FRAMES frames; destroying them is safe and lets
+                // the DX12 allocator return the committed block.
+                texture.destroy();
+            }
         }
         if let Some(mut shared) = lock_cache(&self.budget, &self.enabled) {
             while shared.cached_bytes > MAX_IDLE_TEXTURE_BYTES {
@@ -281,12 +295,16 @@ impl TexturePool {
                     }
                 }
                 if !self.enabled.load(Ordering::Relaxed) { break; }
-                let Some((_, pool_index, index)) = oldest else { break };
+                let Some((age, pool_index, index)) = oldest else { break };
                 let pool = &pools[pool_index];
                 let Some(mut available) = lock_cache(&pool.available.available, &self.enabled) else { break };
                 let item = available.remove(index).item;
                 let bytes = pool.available.budget.as_ref().and_then(|charge| charge.bytes_for(&item));
-                expired.push(item);
+                if age >= 2 {
+                    item.0.0.destroy();
+                } else {
+                    expired.push(item);
+                }
                 if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, &self.enabled)) {
                     disable_cache(&self.enabled, "invalid cached texture charge");
                     break;

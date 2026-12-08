@@ -16,13 +16,272 @@ use ruffle_render::shape_utils::GradientType;
 use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex};
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use swf::GradientSpread;
 pub use wgpu;
 pub use wgpu_profiler;
 
 type Error = Box<dyn std::error::Error>;
+
+/// How many submitted frames must elapse before a retired GPU resource may be
+/// destroyed. Three frames keep every command buffer that could still reference
+/// the resource out of flight before the underlying DX12 allocation is released.
+pub(crate) const DEFERRED_DESTROY_FRAMES: u64 = 3;
+
+#[derive(Debug)]
+struct RetiredResource<T> {
+    frame: u64,
+    resource: T,
+    /// Set when the resource may be reused as an empty texture of this size.
+    reusable: Option<(u32, u32, u64)>,
+}
+
+#[derive(Debug)]
+struct ReusableEntry<T> {
+    resource: T,
+    width: u32,
+    height: u32,
+    bytes: u64,
+    pooled_at: u64,
+}
+
+/// Largest single empty texture allowed to enter the reuse pool (4 MiB).
+pub(crate) const MAX_REUSABLE_EMPTY_TEXTURE_BYTES: u64 = 4 * 1024 * 1024;
+/// Total bytes of idle empty textures kept for reuse.
+const MAX_REUSABLE_EMPTY_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum number of idle empty textures kept for reuse.
+const MAX_REUSABLE_EMPTY_TEXTURES: usize = 64;
+/// Idle empty textures older than this are destroyed instead of reused.
+const MAX_REUSABLE_EMPTY_IDLE_FRAMES: u64 = 90;
+
+/// How a `Texture` should be retired when its last handle is dropped.
+#[derive(Debug)]
+pub struct RetireTarget {
+    queue: Arc<DeferredDestroyQueue>,
+    reusable_empty: Option<(u32, u32, u64)>,
+}
+
+impl RetireTarget {
+    /// Destroy the GPU texture after the safety delay; never reuse it.
+    pub fn destroy_only(queue: Arc<DeferredDestroyQueue>) -> Self {
+        Self {
+            queue,
+            reusable_empty: None,
+        }
+    }
+
+    /// Offer the GPU texture to the bounded empty-texture reuse pool after the
+    /// safety delay; the pool falls back to destruction when it is full.
+    pub fn reusable_empty(
+        queue: Arc<DeferredDestroyQueue>,
+        width: u32,
+        height: u32,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            queue,
+            reusable_empty: Some((width, height, bytes)),
+        }
+    }
+}
+
+/// Tracks GPU resources that were dropped by their logical owner but that may
+/// still be referenced by commands that have not finished executing. The render
+/// backend advances this queue once per submitted frame and destroys resources
+/// only after they have been retired for at least `DEFERRED_DESTROY_FRAMES`.
+///
+/// Empty textures created by `create_empty_texture` may additionally be kept in
+/// a small bounded pool so repeated blank bitmaps do not need fresh GPU
+/// allocations. Pooled textures are cleared to transparent black before reuse.
+#[derive(Debug)]
+pub struct DeferredDestroyQueue<T = wgpu::Texture> {
+    frame: AtomicU64,
+    retired: Mutex<Vec<RetiredResource<T>>>,
+    reusable: Mutex<Vec<ReusableEntry<T>>>,
+}
+
+impl<T> Default for DeferredDestroyQueue<T> {
+    fn default() -> Self {
+        Self {
+            frame: AtomicU64::new(0),
+            retired: Mutex::new(Vec::new()),
+            reusable: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<T> DeferredDestroyQueue<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current frame index.
+    pub fn frame(&self) -> u64 {
+        self.frame.load(Ordering::Relaxed)
+    }
+
+    /// Advances the frame index; called once per submitted frame.
+    pub fn advance_frame(&self) -> u64 {
+        self.frame.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Queues a resource for destruction after the safety delay.
+    pub fn retire(&self, resource: T) {
+        let frame = self.frame();
+        self.retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(RetiredResource {
+                frame,
+                resource,
+                reusable: None,
+            });
+    }
+
+    /// Queues a resource for the empty-texture reuse pool after the safety delay.
+    pub fn retire_reusable(&self, resource: T, width: u32, height: u32, bytes: u64) {
+        let frame = self.frame();
+        self.retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(RetiredResource {
+                frame,
+                resource,
+                reusable: Some((width, height, bytes)),
+            });
+    }
+
+    /// Removes and returns destroy-only resources retired at least
+    /// `min_age_frames` frames ago. Reusable entries are left for promotion.
+    pub fn take_ready(&self, min_age_frames: u64) -> Vec<T> {
+        let now = self.frame();
+        let mut guard = self
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pending = std::mem::take(&mut *guard);
+        let mut ready = Vec::new();
+        let mut keep = Vec::with_capacity(pending.len());
+        for entry in pending.drain(..) {
+            if entry.reusable.is_some() {
+                keep.push(entry);
+            } else if now.saturating_sub(entry.frame) >= min_age_frames {
+                ready.push(entry.resource);
+            } else {
+                keep.push(entry);
+            }
+        }
+        *guard = keep;
+        ready
+    }
+
+    /// Promotes reusable entries that have been retired for at least
+    /// `min_age_frames` frames into the bounded reuse pool. Returns textures
+    /// evicted from the pool (idle too long, or over the count/byte budget) which
+    /// the caller must destroy.
+    pub fn promote_reusable(&self, min_age_frames: u64) -> Vec<T> {
+        let now = self.frame();
+        let mut promoted = Vec::new();
+        {
+            let mut guard = self
+                .retired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut pending = std::mem::take(&mut *guard);
+            let mut keep = Vec::with_capacity(pending.len());
+            for entry in pending.drain(..) {
+                if let Some((width, height, bytes)) = entry.reusable {
+                    if now.saturating_sub(entry.frame) >= min_age_frames {
+                        promoted.push(ReusableEntry {
+                            resource: entry.resource,
+                            width,
+                            height,
+                            bytes,
+                            pooled_at: now,
+                        });
+                    } else {
+                        keep.push(entry);
+                    }
+                } else {
+                    keep.push(entry);
+                }
+            }
+            *guard = keep;
+        }
+
+        let mut evicted = Vec::new();
+        let mut pool = self
+            .reusable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.extend(promoted);
+
+        let mut index = 0;
+        while index < pool.len() {
+            if now.saturating_sub(pool[index].pooled_at) >= MAX_REUSABLE_EMPTY_IDLE_FRAMES {
+                evicted.push(pool.swap_remove(index).resource);
+            } else {
+                index += 1;
+            }
+        }
+
+        while pool.len() > MAX_REUSABLE_EMPTY_TEXTURES || reusable_bytes(&pool) > MAX_REUSABLE_EMPTY_BYTES {
+            let Some(oldest) = pool
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.pooled_at)
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            evicted.push(pool.remove(oldest).resource);
+        }
+        evicted
+    }
+
+    /// Takes a pooled empty texture matching `(width, height)` exactly.
+    pub fn take_reusable_empty(&self, width: u32, height: u32) -> Option<T> {
+        let mut pool = self
+            .reusable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = pool
+            .iter()
+            .position(|entry| entry.width == width && entry.height == height)?;
+        Some(pool.remove(index).resource)
+    }
+
+    #[cfg(test)]
+    pub fn retired_len(&self) -> usize {
+        self.retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn reusable_len(&self) -> usize {
+        self.reusable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn reusable_bytes(&self) -> u64 {
+        reusable_bytes(
+            &self
+                .reusable
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+}
+
+fn reusable_bytes<T>(pool: &[ReusableEntry<T>]) -> u64 {
+    pool.iter().map(|entry| entry.bytes).sum()
+}
 
 #[derive(Debug)]
 struct MemoryCharge {
@@ -309,11 +568,142 @@ pub struct Texture {
     clamped_nearest: OnceCell<BitmapBinds>,
     copy_count: Cell<u8>,
     _memory_charge: Option<MemoryCharge>,
+    retire: Option<RetireTarget>,
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        // Hand the GPU resource to the deferred destruction queue instead of
+        // letting wgpu recycle it immediately: DX12 keeps committed heaps alive
+        // until the allocation is explicitly destroyed after the GPU is done.
+        if let Some(target) = &self.retire {
+            match target.reusable_empty {
+                Some((width, height, bytes)) => {
+                    target
+                        .queue
+                        .retire_reusable(self.texture.clone(), width, height, bytes);
+                }
+                None => target.queue.retire(self.texture.clone()),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
+
+    #[test]
+    fn deferred_destroy_waits_for_full_delay() {
+        let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
+        queue.retire(7);
+        assert_eq!(queue.retired_len(), 1);
+        // Same frame: nothing is ready.
+        assert!(queue.take_ready(DEFERRED_DESTROY_FRAMES).is_empty());
+        queue.advance_frame();
+        assert!(queue.take_ready(DEFERRED_DESTROY_FRAMES).is_empty());
+        queue.advance_frame();
+        // Only two frames have elapsed since retirement: still unsafe to destroy.
+        assert!(queue.take_ready(DEFERRED_DESTROY_FRAMES).is_empty());
+        assert_eq!(queue.retired_len(), 1);
+        queue.advance_frame();
+        // Three frames elapsed: now the resource is handed back for destruction.
+        assert_eq!(queue.take_ready(DEFERRED_DESTROY_FRAMES), vec![7]);
+        assert_eq!(queue.retired_len(), 0);
+        assert!(queue.take_ready(DEFERRED_DESTROY_FRAMES).is_empty());
+    }
+
+    #[test]
+    fn deferred_destroy_keeps_recent_entries() {
+        let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
+        queue.retire(1); // frame 0
+        queue.advance_frame(); // frame 1
+        queue.retire(2); // frame 1
+        queue.advance_frame(); // frame 2
+        queue.advance_frame(); // frame 3
+        // Entry 1 is three frames old (ready), entry 2 is only two frames old.
+        assert_eq!(queue.take_ready(DEFERRED_DESTROY_FRAMES), vec![1]);
+        assert_eq!(queue.retired_len(), 1);
+        queue.advance_frame(); // frame 4
+        assert_eq!(queue.take_ready(DEFERRED_DESTROY_FRAMES), vec![2]);
+    }
+
+    #[test]
+    fn reusable_empty_waits_three_frames_and_matches_size() {
+        let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
+        queue.retire_reusable(7, 16, 16, 1024);
+        assert!(queue.take_reusable_empty(16, 16).is_none());
+        queue.advance_frame();
+        assert!(queue.take_reusable_empty(16, 16).is_none());
+        queue.advance_frame();
+        assert!(queue.take_reusable_empty(16, 16).is_none());
+        queue.advance_frame();
+        // Still retired: promotion only happens when the frame advances.
+        assert!(queue.take_reusable_empty(16, 16).is_none());
+        assert!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES).is_empty());
+        assert_eq!(queue.reusable_len(), 1);
+        assert!(queue.take_reusable_empty(17, 16).is_none());
+        assert_eq!(queue.take_reusable_empty(16, 16), Some(7));
+        assert_eq!(queue.reusable_len(), 0);
+        assert!(queue.take_reusable_empty(16, 16).is_none());
+    }
+
+    #[test]
+    fn reusable_pool_enforces_byte_budget() {
+        let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
+        for i in 0..5 {
+            queue.retire_reusable(i, 10 + i, 10, 4 * 1024 * 1024);
+        }
+        queue.advance_frame();
+        queue.advance_frame();
+        queue.advance_frame();
+        let evicted = queue.promote_reusable(DEFERRED_DESTROY_FRAMES);
+        assert_eq!(evicted, vec![0]);
+        assert_eq!(queue.reusable_len(), 4);
+        assert_eq!(queue.reusable_bytes(), MAX_REUSABLE_EMPTY_BYTES);
+    }
+
+    #[test]
+    fn reusable_pool_enforces_count_budget() {
+        let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
+        for i in 0..70 {
+            queue.retire_reusable(i, 8, 8, 4);
+        }
+        queue.advance_frame();
+        queue.advance_frame();
+        queue.advance_frame();
+        let evicted = queue.promote_reusable(DEFERRED_DESTROY_FRAMES);
+        assert_eq!(evicted.len(), 6);
+        assert_eq!(queue.reusable_len(), MAX_REUSABLE_EMPTY_TEXTURES);
+    }
+
+    #[test]
+    fn reusable_pool_expires_idle_entries() {
+        let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
+        queue.retire_reusable(9, 8, 8, 64);
+        queue.advance_frame();
+        queue.advance_frame();
+        queue.advance_frame();
+        assert!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES).is_empty());
+        assert_eq!(queue.reusable_len(), 1);
+        for _ in 0..MAX_REUSABLE_EMPTY_IDLE_FRAMES {
+            queue.advance_frame();
+        }
+        assert_eq!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES), vec![9]);
+        assert_eq!(queue.reusable_len(), 0);
+    }
+
+    #[test]
+    fn destroy_only_entries_never_reuse() {
+        let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
+        queue.retire(5);
+        queue.advance_frame();
+        queue.advance_frame();
+        queue.advance_frame();
+        assert!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES).is_empty());
+        assert_eq!(queue.take_reusable_empty(1, 1), None);
+        assert_eq!(queue.take_ready(DEFERRED_DESTROY_FRAMES), vec![5]);
+    }
 
     #[test]
     fn charge_tracks_shared_wrapper_lifetime() {

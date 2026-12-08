@@ -51,6 +51,22 @@ impl ScriptObjectHandle {
     }
 }
 
+/// A method installed on a specific object, keyed by its vtable `disp_id`.
+#[derive(Clone, Copy, Collect)]
+#[collect(no_drop)]
+struct ObjectBoundMethod<'gc> {
+    disp_id: u32,
+    function: FunctionObject<'gc>,
+}
+
+/// The `bound_methods` key for a vtable `disp_id`.
+///
+/// `disp_id` indexes the class's method table and is always far below
+/// `u32::MAX`; saturating keeps a malformed id from aliasing another method.
+fn bound_method_key(disp_id: usize) -> u32 {
+    u32::try_from(disp_id).unwrap_or(u32::MAX)
+}
+
 /// Base data common to all `TObject` implementations.
 ///
 /// Host implementations of `TObject` should embed `ScriptObjectData` and
@@ -66,8 +82,14 @@ pub struct ScriptObjectData<'gc> {
     /// Slots stored on this object.
     slots: Box<[Lock<Value<'gc>>]>,
 
-    /// Methods stored on this object.
-    bound_methods: RefLock<Vec<Option<FunctionObject<'gc>>>>,
+    /// Methods stored on this object, sorted by `disp_id`.
+    ///
+    /// A `disp_id` indexes the class's whole method table, so it can be large
+    /// even though an instance rarely has more than a handful of bound methods.
+    /// Keeping a compact sorted list, rather than a `disp_id`-indexed vector,
+    /// avoids allocating and permanently retaining a sparse vector with hundreds
+    /// of empty slots for every object.
+    bound_methods: RefLock<Vec<ObjectBoundMethod<'gc>>>,
 
     /// Implicit prototype of this script object.
     proto: Lock<Option<Object<'gc>>>,
@@ -189,14 +211,11 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         unlock!(Gc::write(mc, self.0), ScriptObjectData, values).borrow_mut()
     }
 
-    fn bound_methods(&self) -> Ref<'_, Vec<Option<FunctionObject<'gc>>>> {
+    fn bound_methods(&self) -> Ref<'_, Vec<ObjectBoundMethod<'gc>>> {
         self.0.bound_methods.borrow()
     }
 
-    fn bound_methods_mut(
-        &self,
-        mc: &Mutation<'gc>,
-    ) -> RefMut<'_, Vec<Option<FunctionObject<'gc>>>> {
+    fn bound_methods_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, Vec<ObjectBoundMethod<'gc>>> {
         unlock!(Gc::write(mc, self.0), ScriptObjectData, bound_methods).borrow_mut()
     }
 
@@ -298,7 +317,12 @@ impl<'gc> ScriptObjectWrapper<'gc> {
 
     /// Retrieve a bound method from the method table.
     pub fn get_bound_method(self, id: usize) -> Option<FunctionObject<'gc>> {
-        self.bound_methods().get(id).and_then(|v| *v)
+        let key = bound_method_key(id);
+        let bound_methods = self.bound_methods();
+        bound_methods
+            .binary_search_by_key(&key, |method| method.disp_id)
+            .ok()
+            .map(|index| bound_methods[index].function)
     }
 
     pub fn has_own_dynamic_property(self, name: &Multiname<'gc>) -> bool {
@@ -362,13 +386,13 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         disp_id: usize,
         function: FunctionObject<'gc>,
     ) {
+        let key = bound_method_key(disp_id);
         let mut bound_methods = self.bound_methods_mut(mc);
 
-        if bound_methods.len() <= disp_id {
-            bound_methods.resize_with(disp_id + 1, Default::default);
+        match bound_methods.binary_search_by_key(&key, |method| method.disp_id) {
+            Ok(index) => bound_methods[index].function = function,
+            Err(index) => bound_methods.insert(index, ObjectBoundMethod { disp_id: key, function }),
         }
-
-        *bound_methods.get_mut(disp_id).unwrap() = Some(function);
     }
 
     /// Get the `Class` for this object.
