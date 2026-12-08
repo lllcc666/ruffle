@@ -7,7 +7,7 @@ param([switch]$KeepOld, [switch]$Force, [switch]$RefreshEnv, [switch]$CheckReuse
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $watch = [Diagnostics.Stopwatch]::StartNew()
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 Import-MhDevEnv -Refresh:$RefreshEnv | Out-Null
 $commit = (& git.exe -C $repo rev-parse --verify HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Cannot identify recipe commit.' }
@@ -86,7 +86,7 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
     $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') {
     throw 'Build requires the authorized GitHub-hosted Windows x64 workflow.'
 }
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 if ((& git.exe -C $repo rev-parse --verify HEAD).Trim() -cne $env:GITHUB_SHA -or $LASTEXITCODE -ne 0) { throw 'Source checkout does not match the workflow commit.' }
 if (@(& git.exe -C $repo status --porcelain --untracked-files=normal).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Source checkout is not clean.' }
 $env:SOURCE_DATE_EPOCH = (& git.exe -C $repo show -s --format=%ct HEAD).Trim()
@@ -175,7 +175,7 @@ $exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'; $manifestName = 'provenanc
 function Assert-NoReparse([string]$p) { if ((Test-Path -LiteralPath $p) -and ([IO.File]::GetAttributes($p) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device)) -ne 0) { throw "Reparse points/devices disallowed: $p" } }
 function Get-Sha256([string]$p) { Get-MhSha256 $p }
 
-$project = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)); Assert-NoReparse $project
+$project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..')); Assert-NoReparse $project
 $downloadedZip = $null
 try {
     if ($RunId -and -not $ArtifactPath) {

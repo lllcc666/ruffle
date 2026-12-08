@@ -18,7 +18,7 @@ param(
     [switch]$KeepOldRuntimes
 )
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $rtRoot = Join-Path $repo 'runtime/native'
 
 if ($Profile -and !$LocalBuild) { throw '-Profile requires -LocalBuild.' }
