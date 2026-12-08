@@ -12,7 +12,7 @@ const RETESSELLATION_CACHE_SIZE: usize = 4;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TessellationCache {
-    entries: [Option<(f32, ShapeHandle)>; RETESSELLATION_CACHE_SIZE],
+    entries: [Option<(f32, ShapeHandle, u64)>; RETESSELLATION_CACHE_SIZE],
     len: usize,
 }
 
@@ -36,12 +36,12 @@ impl TessellationCache {
     ///
     /// If the closest scale is NOT within the retessellation threshold,
     /// then `None` is returned, indicating that the shape should be retessellated at the target scale.
-    pub(crate) fn find_near_and_touch(&mut self, target_scale: f32) -> Option<ShapeHandle> {
+    pub(crate) fn find_near_and_touch(&mut self, target_scale: f32, frame: u64) -> Option<ShapeHandle> {
         let mut best_index = None;
         let mut best_deviation = f32::INFINITY;
 
         for (index, entry) in self.entries[..self.len].iter().enumerate() {
-            if let Some((cached_scale, _)) = entry {
+            if let Some((cached_scale, _, _)) = entry {
                 let ratio = f32::abs(target_scale / cached_scale);
 
                 // Check if the cached scale is within the retessellation threshold of the target scale.
@@ -60,17 +60,20 @@ impl TessellationCache {
         }
 
         // If we found a suitable cached entry, move it to the most recently used position.
-        best_index.map(|index| self.touch_entry(index))
+        best_index.map(|index| {
+            self.entries[index].as_mut().expect("entry exists").2 = frame;
+            self.touch_entry(index)
+        })
     }
 
     /// Inserts a new cached shape handle with the given scale.
     ///
     /// If the cache is full, the least recently used entry will be evicted to make room for the new entry.
     /// We assume that the caller has already checked that the new entry is not too similar to existing entries.
-    pub(crate) fn insert(&mut self, scale: f32, handle: ShapeHandle) {
+    pub(crate) fn insert(&mut self, scale: f32, handle: ShapeHandle, frame: u64) {
         if self.len < RETESSELLATION_CACHE_SIZE {
             // If the cache is not full, simply add the new entry at the end.
-            self.entries[self.len] = Some((scale, handle));
+            self.entries[self.len] = Some((scale, handle, frame));
             self.len += 1;
             return;
         }
@@ -80,7 +83,21 @@ impl TessellationCache {
             self.entries[i - 1] = self.entries[i].take();
         }
 
-        self.entries[self.len - 1] = Some((scale, handle));
+        self.entries[self.len - 1] = Some((scale, handle, frame));
+    }
+
+    /// Drop cache entries last used before the given frame.
+    pub(crate) fn evict_older_than(&mut self, min_frame: u64) -> usize {
+        let old_len = self.len;
+        let mut kept = 0;
+        for i in 0..old_len {
+            if let Some(entry) = self.entries[i].take() && entry.2 >= min_frame {
+                self.entries[kept] = Some(entry);
+                kept += 1;
+            }
+        }
+        self.len = kept;
+        old_len - kept
     }
 
     /// Returns the number of cached entries currently stored in the cache.
@@ -108,5 +125,27 @@ impl TessellationCache {
         // Move touched entry to MRU position (end)
         self.entries[self.len - 1] = Some(entry.clone());
         entry.1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruffle_render::backend::ShapeHandleImpl;
+    use std::sync::Arc;
+    #[derive(Debug)]
+    struct Shape;
+    impl ShapeHandleImpl for Shape {}
+
+    #[test]
+    fn cold_eviction_preserves_recently_used_scales() {
+        let mut cache = TessellationCache::new();
+        cache.insert(1.0, ShapeHandle(Arc::new(Shape)), 1);
+        cache.insert(8.0, ShapeHandle(Arc::new(Shape)), 2);
+        assert!(cache.find_near_and_touch(1.0, 5).is_some());
+        assert_eq!(cache.evict_older_than(4), 1);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.find_near_and_touch(1.0, 6).is_some());
+        assert_eq!(cache.evict_older_than(7), 1);
     }
 }

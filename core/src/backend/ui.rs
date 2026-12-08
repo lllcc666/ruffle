@@ -103,7 +103,25 @@ pub type DialogResultFuture = OwnedFuture<FileDialogResult, DialogLoaderError>;
 /// Future representing a multi-file selection in process.
 pub type MultiDialogResultFuture = OwnedFuture<MultiFileDialogResult, DialogLoaderError>;
 
+/// Process memory measurements. Individual heap measurements may be unavailable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessMemoryStats {
+    pub private_bytes: u64,
+    pub working_set_bytes: u64,
+    pub rust_heap_live_bytes: Option<u64>,
+    pub rust_heap_peak_bytes: Option<u64>,
+}
+
 pub trait UiBackend: Any {
+    /// Extended process measurements, preserving the existing backend contract.
+    fn process_memory_stats(&self) -> Option<ProcessMemoryStats> {
+        self.process_memory_bytes().map(|(private_bytes, working_set_bytes)| ProcessMemoryStats {
+            private_bytes,
+            working_set_bytes,
+            ..ProcessMemoryStats::default()
+        })
+    }
+
     /// Private committed bytes and resident working-set bytes for this process.
     fn process_memory_bytes(&self) -> Option<(u64, u64)> {
         None

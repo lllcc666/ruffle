@@ -103,6 +103,11 @@ pub trait AudioBackend: Any {
         None
     }
 
+    /// Bytes currently held by registered sound definitions, if available.
+    fn memory_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Registers an sound embedded in an SWF.
     fn register_sound(&mut self, swf_sound: &swf::Sound) -> Result<SoundHandle, RegisterError>;
 

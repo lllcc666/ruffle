@@ -114,17 +114,16 @@ pub fn eliminate_dead_stores<'gc>(
         return;
     }
 
-    // NOTE: We assemble the list of blocks once already in the type-aware
-    // optimizer, but we do it again here. This is because the type-aware
-    // optimizer simplifies branches when possible, which can modify the list
-    // of blocks.
-    let (block_list, op_index_to_block_index_table) = assemble_blocks(code_slice, jump_targets);
-
     let method_body = method
         .body()
         .expect("Cannot verify non-native method without body!");
-
     let num_locals = method_body.num_locals as usize;
+    if skip_dse(num_locals, 0, sets_local_0) {
+        return;
+    }
+
+    // Type-aware optimization can change the block list by simplifying branches.
+    let (block_list, op_index_to_block_index_table) = assemble_blocks(code_slice, jump_targets);
     if skip_dse(num_locals, block_list.len(), sets_local_0) {
         return;
     }

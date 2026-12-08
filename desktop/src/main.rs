@@ -44,10 +44,149 @@ thread_local! {
     static SWF_INFO: RefCell<Option<String>> = RefCell::default();
 }
 
+/// Tracks requested allocation sizes without allocating or logging in allocator callbacks.
+struct TrackingAllocator<A> {
+    inner: A,
+    live: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl<A> TrackingAllocator<A> {
+    const fn new(inner: A) -> Self {
+        Self {
+            inner,
+            live: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn add(&self, size: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let live = self.live.fetch_add(size, Relaxed).saturating_add(size);
+        self.peak.fetch_max(live, Relaxed);
+    }
+
+    fn subtract(&self, size: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut previous = self.live.load(Relaxed);
+        loop {
+            match self.live.compare_exchange_weak(previous, previous.saturating_sub(size), Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => previous = actual,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.live.load(Relaxed) as u64, self.peak.load(Relaxed) as u64)
+    }
+}
+
+// SAFETY: Every operation delegates to the wrapped allocator with the original
+// pointers and layouts; accounting never changes the allocation result.
+unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for TrackingAllocator<A> {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let pointer = unsafe { self.inner.alloc(layout) };
+        if !pointer.is_null() { self.add(layout.size()); }
+        pointer
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let pointer = unsafe { self.inner.alloc_zeroed(layout) };
+        if !pointer.is_null() { self.add(layout.size()); }
+        pointer
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
+        self.subtract(layout.size());
+        unsafe { self.inner.dealloc(pointer, layout) };
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let resized = unsafe { self.inner.realloc(pointer, layout, new_size) };
+        if !resized.is_null() {
+            if new_size >= layout.size() {
+                self.add(new_size - layout.size());
+            } else {
+                self.subtract(layout.size() - new_size);
+            }
+        }
+        resized
+    }
+}
+
+#[cfg(not(feature = "tracy"))]
+#[global_allocator]
+static GLOBAL: TrackingAllocator<std::alloc::System> = TrackingAllocator::new(std::alloc::System);
+
 #[cfg(feature = "tracy")]
 #[global_allocator]
-static GLOBAL: tracing_tracy::client::ProfiledAllocator<std::alloc::System> =
-    tracing_tracy::client::ProfiledAllocator::new(std::alloc::System, 0);
+static GLOBAL: TrackingAllocator<tracing_tracy::client::ProfiledAllocator<std::alloc::System>> =
+    TrackingAllocator::new(tracing_tracy::client::ProfiledAllocator::new(std::alloc::System, 0));
+
+pub(crate) fn rust_heap_stats() -> (u64, u64) {
+    GLOBAL.snapshot()
+}
+
+#[cfg(test)]
+mod tracking_allocator_tests {
+    use super::TrackingAllocator;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    struct TestAllocator { fail_alloc: bool, fail_realloc: bool }
+    unsafe impl GlobalAlloc for TestAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if self.fail_alloc { std::ptr::null_mut() } else { unsafe { System.alloc(layout) } }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if self.fail_alloc { std::ptr::null_mut() } else { unsafe { System.alloc_zeroed(layout) } }
+        }
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(pointer, layout) };
+        }
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if self.fail_realloc { std::ptr::null_mut() } else { unsafe { System.realloc(pointer, layout, size) } }
+        }
+    }
+
+    #[test]
+    fn tracks_allocation_reallocation_and_peak() {
+        let allocator = TrackingAllocator::new(TestAllocator { fail_alloc: false, fail_realloc: false });
+        let small = Layout::from_size_align(32, 8).expect("valid layout");
+        let large = Layout::from_size_align(64, 8).expect("valid layout");
+        let tiny = Layout::from_size_align(16, 8).expect("valid layout");
+        let pointer = unsafe { allocator.alloc_zeroed(small) };
+        assert!(!pointer.is_null());
+        assert_eq!(allocator.snapshot(), (32, 32));
+        let pointer = unsafe { allocator.realloc(pointer, small, 64) };
+        assert!(!pointer.is_null());
+        assert_eq!(allocator.snapshot(), (64, 64));
+        let pointer = unsafe { allocator.realloc(pointer, large, 16) };
+        assert!(!pointer.is_null());
+        assert_eq!(allocator.snapshot(), (16, 64));
+        unsafe { allocator.dealloc(pointer, tiny) };
+        assert_eq!(allocator.snapshot(), (0, 64));
+        allocator.subtract(1);
+        assert_eq!(allocator.snapshot(), (0, 64));
+    }
+
+    #[test]
+    fn failed_allocations_and_realloc_do_not_change_accounting() {
+        let failing = TrackingAllocator::new(TestAllocator { fail_alloc: true, fail_realloc: true });
+        let layout = Layout::from_size_align(32, 8).expect("valid layout");
+        assert!(unsafe { failing.alloc(layout) }.is_null());
+        assert!(unsafe { failing.alloc_zeroed(layout) }.is_null());
+        assert_eq!(failing.snapshot(), (0, 0));
+        let allocator = TrackingAllocator::new(TestAllocator { fail_alloc: false, fail_realloc: true });
+        let pointer = unsafe { allocator.alloc(layout) };
+        assert!(!pointer.is_null());
+        assert!(unsafe { allocator.realloc(pointer, layout, 64) }.is_null());
+        assert_eq!(allocator.snapshot(), (32, 32));
+        unsafe { allocator.dealloc(pointer, layout) };
+        assert_eq!(allocator.snapshot(), (0, 32));
+    }
+}
 
 static RUFFLE_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -141,72 +280,113 @@ fn panic_hook(info: &PanicHookInfo) {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn panic_message(payload: Option<&str>) -> String {
+    const LIMIT: usize = 8192;
+    const SUFFIX: &str = "...[truncated]";
+    let message = payload.unwrap_or("<non-string panic payload>");
+    if message.len() <= LIMIT {
+        return message.to_owned();
+    }
+    let mut end = LIMIT - SUFFIX.len();
+    while !message.is_char_boundary(end) { end -= 1; }
+    format!("{}{SUFFIX}", &message[..end])
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn json_panic_message(message: &str) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::from("\"");
+    for ch in message.chars() {
+        match ch {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\u{0008}' => output.push_str("\\b"),
+            '\u{000c}' => output.push_str("\\f"),
+            ch if ch <= '\u{001f}' => { let _ = write!(output, "\\u{:04x}", ch as u32); }
+            ch => output.push(ch),
+        }
+    }
+    output.push('"');
+    output
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn embedded_panic_record(
     process_id: u32,
-    utc_epoch_seconds: Option<u64>,
+    now: chrono::DateTime<chrono::Utc>,
+    local_offset: chrono::FixedOffset,
     location: Option<&std::panic::Location<'_>>,
     payload: Option<&str>,
 ) -> String {
-    use std::fmt::Write;
-
-    let mut record = format!("Game process {process_id} panicked at {location:?}\n");
-    if let Some(error) = payload.filter(|text| text.starts_with("wgpu error:")) {
-        let _ = writeln!(record, "{}", truncate_to_line_boundary(error.to_owned(), 8192));
-    }
-    match utc_epoch_seconds {
-        Some(seconds) => {
-            let _ = writeln!(record, "utc_epoch_seconds: {seconds}");
-        }
-        None => record.push_str("utc_epoch_seconds: unavailable\n"),
-    }
-    record
+    let utc = chrono::DateTime::<chrono::Utc>::from_timestamp(now.timestamp().max(0), 0).unwrap_or(now);
+    let local = utc.with_timezone(&local_offset);
+    let location = location.map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+        .unwrap_or_else(|| "unknown".to_owned())
+        .chars().map(|ch| if ch.is_control() { '?' } else { ch }).collect::<String>();
+    let message = json_panic_message(&panic_message(payload));
+    format!("[molehero-panic] pid={process_id} utc_epoch_seconds={} utc={} local={} location={location} message={message}\n",
+        utc.timestamp(), utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
 
 #[cfg(test)]
 mod molehero_panic_record_tests {
-    use super::embedded_panic_record;
+    use super::{embedded_panic_record, json_panic_message, panic_message};
+    use chrono::{DateTime, FixedOffset, Utc};
 
     #[test]
-    fn retains_wgpu_error_and_adds_session_fields() {
-        let location = std::panic::Location::caller();
-        let record = embedded_panic_record(42, Some(123456), Some(location), Some("wgpu error: mapping failed"));
-        assert_eq!(
-            record,
-            format!("Game process 42 panicked at {:?}\nwgpu error: mapping failed\nutc_epoch_seconds: 123456\n", Some(location))
-        );
+    fn json_message_escapes_controls_quotes_and_backslashes() {
+        let value = "line\n\"\\\r\t\u{0001}\u{0008}\u{000c}";
+        assert_eq!(json_panic_message(value), r#""line\n\"\\\r\t\u0001\b\f""#);
     }
 
     #[test]
-    fn omits_other_payloads_and_marks_an_unavailable_clock() {
-        let record = embedded_panic_record(7, None, None, Some("private panic payload"));
-        assert_eq!(record, "Game process 7 panicked at None\nutc_epoch_seconds: unavailable\n");
+    fn non_string_and_long_payloads_are_marked_and_utf8_safe() {
+        assert_eq!(panic_message(None), "<non-string panic payload>");
+        let original = format!("{}中", "a".repeat(8191));
+        let shortened = panic_message(Some(&original));
+        assert!(shortened.len() <= 8192);
+        assert!(shortened.ends_with("...[truncated]"));
+        assert!(original.starts_with(shortened.trim_end_matches("...[truncated]")));
+    }
+
+    #[test]
+    fn single_line_timestamps_represent_the_same_second() {
+        let utc = DateTime::<Utc>::from_timestamp(1_234_567, 123).expect("valid timestamp");
+        let offset = FixedOffset::east_opt(8 * 3600).expect("valid offset");
+        let record = embedded_panic_record(42, utc, offset, Some(std::panic::Location::caller()), Some("one\ntwo"));
+        assert_eq!(record.lines().count(), 1);
+        let fields: Vec<_> = record.split_whitespace().collect();
+        assert_eq!(fields[0], "[molehero-panic]");
+        assert_eq!(fields[1], "pid=42");
+        let seconds = fields[2].strip_prefix("utc_epoch_seconds=").expect("epoch").parse::<i64>().expect("integer epoch");
+        let utc = DateTime::parse_from_rfc3339(fields[3].strip_prefix("utc=").expect("utc")).expect("UTC time");
+        let local = DateTime::parse_from_rfc3339(fields[4].strip_prefix("local=").expect("local")).expect("local time");
+        assert_eq!(seconds, utc.timestamp());
+        assert_eq!(seconds, local.timestamp());
+        assert!(fields[3].ends_with('Z'));
+        assert!(fields[4].ends_with("+08:00"));
+        assert!(record.ends_with("message=\"one\\ntwo\"\n"));
     }
 }
 
 #[cfg(target_os = "windows")]
 fn embedded_panic(info: &PanicHookInfo) -> ! {
     use std::io::Write;
-
     static PANIC_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = PANIC_LOG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-
-    // Write synchronously because the normal tracing writer is asynchronous.
-    // Avoid ActionScript traces, arbitrary panic payloads and modal dialogs.
-    if let Some(path) = env::var_os("MOLEHERO_PANIC_LOG")
-        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
-    {
-        let utc_epoch_seconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .map(|duration| duration.as_secs());
-        let record = embedded_panic_record(
-            std::process::id(),
-            utc_epoch_seconds,
-            info.location(),
-            info.payload_as_str(),
-        );
-        let _ = file.write_all(record.as_bytes());
-        let _ = file.flush();
+    let now = chrono::Utc::now();
+    let offset = *now.with_timezone(&chrono::Local).offset();
+    let record = embedded_panic_record(std::process::id(), now, offset, info.location(), info.payload_as_str());
+    let written = env::var_os("MOLEHERO_PANIC_LOG").is_some_and(|path| {
+        std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .and_then(|mut file| { file.write_all(record.as_bytes())?; file.sync_all() }).is_ok()
+    });
+    if !written {
+        let _ = std::io::stderr().write_all(record.as_bytes());
     }
     std::process::exit(101);
 }
@@ -247,8 +427,7 @@ fn main() -> Result<(), Error> {
 
     // [NA] `_guard` cannot be `_` or it'll immediately drop
     // https://docs.rs/tracing-appender/latest/tracing_appender/non_blocking/index.html
-    // Append rather than truncate: the log used to describe only the last session, so a
-    // comparison against the run that showed the problem was impossible.
+    log::rotate_log(&log_path);
     let (non_blocking_file, _file_guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .buffered_lines_limit(4096)
         .finish(std::fs::OpenOptions::new().create(true).append(true).open(log_path)?);
@@ -276,7 +455,11 @@ fn main() -> Result<(), Error> {
     subscriber.init();
 
     let result = App::new(preferences).and_then(|(mut app, event_loop)| {
-        event_loop.run_app(&mut app).context("Event loop failure")
+        let result = event_loop.run_app(&mut app).context("Event loop failure");
+        if let Some(error) = app.take_startup_error() {
+            return Err(error);
+        }
+        result
     });
 
     #[cfg(windows)]

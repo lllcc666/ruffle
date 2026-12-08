@@ -3,6 +3,8 @@ use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame};
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 #[derive(Debug)]
@@ -260,6 +262,20 @@ impl RenderTarget for MovieView {
         _frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
         queue.submit(command_buffers)
+    }
+
+    fn submit_timed<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        command_buffers: I,
+        _frame: Self::Frame,
+        counter: &AtomicU64,
+    ) -> wgpu::SubmissionIndex {
+        let start = Instant::now();
+        let submission = queue.submit(command_buffers);
+        counter.fetch_add(start.elapsed().as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        submission
     }
 }
 

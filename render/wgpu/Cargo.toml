@@ -36,7 +36,7 @@ workspace = true
 # wasm
 [target.'cfg(target_family = "wasm")'.dependencies.web-sys]
 workspace = true
-features = ["HtmlCanvasElement"]
+features = ["HtmlCanvasElement", "Window", "Performance"]
 
 [features]
 render_debug_labels = []

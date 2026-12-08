@@ -17,7 +17,7 @@ use image::imageops::FilterType;
 use ruffle_render::backend::{
     BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
 };
-use ruffle_render::backend::{RenderBackend, RenderMemoryStats, ShapeHandle, ViewportDimensions};
+use ruffle_render::backend::{RenderBackend, RenderFrameBreakdown, RenderMemoryStats, ShapeHandle, ViewportDimensions};
 use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle,
 };
@@ -34,10 +34,30 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use swf::Color;
 use tracing::instrument;
 use wgpu::SubmissionIndex;
 use wgpu_profiler::{GpuProfiler, GpuProfilerSettings};
+
+#[cfg(not(target_family = "wasm"))]
+type FrameInstant = std::time::Instant;
+#[cfg(target_family = "wasm")]
+type FrameInstant = Option<f64>;
+
+fn frame_now() -> FrameInstant {
+    #[cfg(not(target_family = "wasm"))]
+    { std::time::Instant::now() }
+    #[cfg(target_family = "wasm")]
+    { web_sys::window().and_then(|window| window.performance()).map(|p| p.now()) }
+}
+
+fn frame_elapsed_us(start: FrameInstant) -> u64 {
+    #[cfg(not(target_family = "wasm"))]
+    { start.elapsed().as_micros().min(u64::MAX as u128) as u64 }
+    #[cfg(target_family = "wasm")]
+    { start.and_then(|start| web_sys::window().and_then(|w| w.performance()).map(|p| ((p.now() - start) * 1000.0).max(0.0) as u64)).unwrap_or(0) }
+}
 
 #[inline(always)]
 fn bitmap_has_nonzero_bytes(data: &[u8]) -> bool {
@@ -123,6 +143,9 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     viewport_scale_factor: f64,
     texture_pool: TexturePool,
     offscreen_texture_pool: TexturePool,
+    active_bitmap_bytes: Arc<AtomicU64>,
+    active_shape_bytes: Arc<AtomicU64>,
+    submit_cpu_us: Arc<AtomicU64>,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
@@ -246,16 +269,21 @@ impl WgpuRenderBackend<crate::target::TextureTarget> {
     }
 
     pub fn capture_frame(&self) -> Option<image::RgbaImage> {
-        use crate::utils::buffer_to_image;
-        if let Some(buffer) = &self.target.buffer {
-            let (buffer, dimensions) = buffer.buffer.inner();
-            Some(buffer_to_image(
-                &self.descriptors.device,
-                buffer,
-                dimensions,
-                None,
-                self.target.size,
-            ))
+        use crate::utils::try_buffer_to_image;
+        if let Some(buffer_info) = &self.target.buffer {
+            let (buffer, dimensions) = buffer_info.buffer.inner();
+            match try_buffer_to_image(
+                &self.descriptors.device, buffer, dimensions, None, self.target.size,
+            ) {
+                Ok(image) => Some(image),
+                Err(error) => {
+                    if let MaybeOwnedBuffer::Borrowed(entry, _) = &buffer_info.buffer {
+                        entry.poison();
+                    }
+                    tracing::error!("Frame capture failed: {error}");
+                    None
+                }
+            }
         } else {
             None
         }
@@ -300,7 +328,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         );
 
         let chunk_buffers = ChunkBuffers::new(&descriptors);
-        let active_frame = ActiveFrame::new(&descriptors);
+        let submit_cpu_us = Arc::new(AtomicU64::new(0));
+        let active_frame = ActiveFrame::with_submit_counter(&descriptors, Arc::clone(&submit_cpu_us));
 
         let profiler_settings = GpuProfilerSettings {
             enable_timer_queries: cfg!(feature = "profile-with-tracy"),
@@ -328,6 +357,9 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             viewport_scale_factor: 1.0,
             texture_pool,
             offscreen_texture_pool,
+            active_bitmap_bytes: Arc::new(AtomicU64::new(0)),
+            active_shape_bytes: Arc::new(AtomicU64::new(0)),
+            submit_cpu_us,
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
             chunk_buffers,
             active_frame,
@@ -424,11 +456,13 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             .map(|d| d.finish(&self.descriptors, &uniform_buffer, &gradients))
             .collect();
 
+        let bytes = vertex_buffer.size() + index_buffer.size();
         Mesh {
             bounds,
             draws,
             vertex_buffer,
             index_buffer,
+            _memory_charge: crate::MemoryCharge::new(&self.active_shape_bytes, bytes),
         }
     }
 
@@ -456,6 +490,16 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         } else {
             false
         }
+    }
+
+    fn collect_frame_activity(&mut self) {
+        let (bytes, creates, uploads) = self.texture_pool.take_activity();
+        self.active_frame.note_transient_bytes(bytes);
+        self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates
+            .saturating_add(creates.min(u32::MAX as u64) as u32);
+        self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes
+            .saturating_add(self.chunk_buffers.take_upload_bytes())
+            .saturating_add(uploads);
     }
 
     pub fn descriptors(&self) -> &Arc<Descriptors> {
@@ -505,12 +549,44 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn memory_stats(&self) -> Option<RenderMemoryStats> {
         let (texture_cached_bytes, texture_reserved_bytes) = self.texture_pool.memory_stats();
         let (readback_cached_bytes, readback_reserved_bytes) = self.offscreen_buffer_pool.memory_stats();
+        let (pool_active_bytes, pool_active_unknown_items) = self.texture_pool.active_stats();
         Some(RenderMemoryStats {
             texture_cached_bytes,
             texture_reserved_bytes,
             readback_cached_bytes,
             readback_reserved_bytes,
+            active_bitmap_bytes: Some(self.active_bitmap_bytes.load(Ordering::Relaxed)),
+            active_shape_bytes: Some(self.active_shape_bytes.load(Ordering::Relaxed)),
+            pool_active_bytes: Some(pool_active_bytes),
+            readback_active_bytes: Some(self.offscreen_buffer_pool.active_bytes()),
+            pool_active_unknown_items,
         })
+    }
+
+    fn take_submit_cpu_us(&mut self) -> u64 {
+        crate::take_submit_cpu_us(&self.submit_cpu_us)
+    }
+
+    fn take_frame_breakdown(&mut self) -> RenderFrameBreakdown {
+        self.collect_frame_activity();
+        std::mem::take(&mut self.active_frame.breakdown)
+    }
+
+    fn readback_bitmap(
+        &mut self,
+        handle: &BitmapHandle,
+        with_rgba: &mut dyn FnMut(&[u8], u32),
+    ) -> Result<(), BitmapError> {
+        let texture = (&*handle.0 as &dyn Any).downcast_ref::<Texture>()
+            .ok_or_else(|| BitmapError::ReadbackFailed("invalid bitmap handle".into()))?;
+        let copy_area = PixelRegion::for_whole_size(texture.texture.width(), texture.texture.height());
+        let sync = QueueSyncHandle::NotCopied {
+            handle: handle.clone(),
+            copy_area,
+            descriptors: self.descriptors.clone(),
+            pool: self.offscreen_buffer_pool.clone(),
+        };
+        sync.capture(|bytes, pitch| with_rgba(bytes, pitch), &mut self.active_frame)
     }
 
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
@@ -551,6 +627,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         Ok(Box::new(WgpuContext3D::new(
             self.descriptors.clone(),
             profile,
+            Arc::clone(&self.submit_cpu_us),
         )))
     }
 
@@ -649,6 +726,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         };
 
         for entry in cache_entries {
+            let draw_started = frame_now();
             let texture = as_texture(&entry.handle);
             let cache_segments_before = self.offscreen_texture_pool.streamed_segments();
             let surface = Surface::new(
@@ -724,6 +802,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     &mut scope.scope("Copy filtered to CAB"),
                 );
             }
+            self.active_frame.breakdown.draw_commands_us = self.active_frame.breakdown.draw_commands_us
+                .saturating_add(frame_elapsed_us(draw_started));
+            self.collect_frame_activity();
             // Periodically flush GPU work to prevent OOM when many cache entries
             // accumulate (e.g. when a large container's cacheAsBitmap is skipped
             // but its hundreds of children each have their own bitmap caches).
@@ -736,6 +817,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 .maybe_flush_with_weight(&self.descriptors, flush_weight);
         }
 
+        let draw_started = frame_now();
         self.surface.draw_commands_and_copy_to(
             frame_output.view(),
             RenderTargetMode::FreshWithColor(wgpu::Color {
@@ -754,20 +836,30 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             LayerRef::None,
             &mut self.texture_pool,
         );
+        self.active_frame.breakdown.draw_commands_us = self.active_frame.breakdown.draw_commands_us
+            .saturating_add(frame_elapsed_us(draw_started));
+        self.collect_frame_activity();
         self.profiler
             .resolve_queries(&mut self.active_frame.command_encoder);
-        self.active_frame.staging_belt.finish();
 
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
         // The offscreen pool used to be replaced here on every frame, which threw away the
         // render targets the map caches had just paid for and left the pool useless for the
         // one workload it exists for. Its byte budget in `buffer_pool.rs` keeps it bounded.
+        let maintenance_started = frame_now();
         self.offscreen_texture_pool.advance_frame();
         self.offscreen_buffer_pool.advance_frame();
         self.chunk_buffers.finish_frame(&self.descriptors.device);
+        self.active_frame.breakdown.pool_maint_us = self.active_frame.breakdown.pool_maint_us
+            .saturating_add(frame_elapsed_us(maintenance_started));
         // Make progress on deferred resource destruction without waiting for the GPU.
-        let _ = self.descriptors.device.poll(wgpu::PollType::Poll);
+        let poll_started = frame_now();
+        if let Err(error) = self.descriptors.device.poll(wgpu::PollType::Poll) {
+            tracing::error!("GPU device poll failed: {error}");
+        }
+        self.active_frame.breakdown.device_poll_us = self.active_frame.breakdown.device_poll_us
+            .saturating_add(frame_elapsed_us(poll_started));
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");
@@ -812,7 +904,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         // wgpu zero-initializes new textures before use; skip a redundant blank upload.
         // Above 4 MiB, avoid scanning an entire blank image just to skip the upload.
+        self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
         if bitmap.data().len() > 4 * 1024 * 1024 || bitmap_has_nonzero_bytes(bitmap.data()) {
+            self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes.saturating_add(bitmap.data().len() as u64);
             self.descriptors.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -830,7 +924,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             );
         }
 
+        let bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
         let handle = BitmapHandle(Arc::new(Texture {
+            _memory_charge: Some(crate::MemoryCharge::new(&self.active_bitmap_bytes, bytes)),
             view: texture.create_view(&Default::default()),
             texture,
             repeating_linear: Default::default(),
@@ -872,6 +968,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         };
 
         self.active_frame.submit_direct(&self.descriptors);
+        self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes
+            .saturating_add(u64::from(extent.width) * u64::from(extent.height) * 4);
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture.texture,
@@ -904,6 +1002,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         quality: StageQuality,
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
+        let draw_started = frame_now();
         let streamed_before = self.offscreen_texture_pool.streamed_surfaces();
         let texture = as_texture(&handle);
 
@@ -973,6 +1072,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             );
         }
         drop(encoder);
+        self.active_frame.breakdown.draw_commands_us = self.active_frame.breakdown.draw_commands_us
+            .saturating_add(frame_elapsed_us(draw_started));
+        self.collect_frame_activity();
         let streamed_surfaces_delta = self
             .offscreen_texture_pool
             .streamed_surfaces()
@@ -1032,6 +1134,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             buffer: None,
         };
 
+        let draw_started = frame_now();
         let applied_filter = self.descriptors.filters.apply(
             &self.descriptors,
             &mut self.active_frame.command_encoder,
@@ -1045,6 +1148,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             filter,
         );
 
+        self.active_frame.breakdown.draw_commands_us = self.active_frame.breakdown.draw_commands_us
+            .saturating_add(frame_elapsed_us(draw_started));
+        self.collect_frame_activity();
         let (dest_x, dest_y) = dest_point;
 
         let src_offset_x = dest_x.min(0).unsigned_abs();
@@ -1147,7 +1253,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                             | wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::COPY_SRC,
                     });
+                self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
                 BitmapHandle(Arc::new(Texture {
+                    _memory_charge: None,
                     view: texture.create_view(&Default::default()),
                     texture,
                     repeating_linear: Default::default(),
@@ -1202,6 +1310,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             arguments,
             &target_texture.texture,
             &mut self.active_frame.command_encoder,
+            &mut self.active_frame.staging_belt,
             Some(wgpu::RenderPassColorAttachment {
                 view: frame_output.view(),
                 resolve_target: None,
@@ -1308,7 +1417,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     | wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC,
             });
+        self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
+        let bytes = u64::from(width) * u64::from(height) * 4;
         Ok(BitmapHandle(Arc::new(Texture {
+            _memory_charge: Some(crate::MemoryCharge::new(&self.active_bitmap_bytes, bytes)),
             view: texture.create_view(&Default::default()),
             texture,
             repeating_linear: Default::default(),
@@ -1324,9 +1436,9 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         handle: Box<dyn SyncHandle>,
         with_rgba: RgbaBufRead,
     ) -> Result<(), ruffle_render::error::Error> {
-        let handle = Box::<dyn Any>::downcast::<QueueSyncHandle>(handle).unwrap();
-        handle.capture(with_rgba, &mut self.active_frame);
-        Ok(())
+        let handle = Box::<dyn Any>::downcast::<QueueSyncHandle>(handle)
+            .map_err(|_| BitmapError::ReadbackFailed("invalid synchronization handle".into()))?;
+        handle.capture(with_rgba, &mut self.active_frame)
     }
 }
 
@@ -1428,18 +1540,29 @@ pub struct ActiveFrame {
     pub staging_belt: wgpu::util::StagingBelt,
     pub command_encoder: wgpu::CommandEncoder,
     draws_since_flush: u32,
+    transient_since_flush: u64,
+    breakdown: RenderFrameBreakdown,
+    submit_cpu_us: Arc<AtomicU64>,
 }
 
 impl ActiveFrame {
     const MAX_DRAWS_PER_FLUSH: u32 = 100;
+    const MAX_TRANSIENT_BYTES_PER_FLUSH: u64 = 64 * 1024 * 1024;
 
     pub fn new(descriptors: &Descriptors) -> Self {
+        Self::with_submit_counter(descriptors, Arc::new(AtomicU64::new(0)))
+    }
+
+    fn with_submit_counter(descriptors: &Descriptors, submit_cpu_us: Arc<AtomicU64>) -> Self {
         Self {
+            submit_cpu_us,
             command_encoder: descriptors
                 .device
                 .create_command_encoder(&Default::default()),
             staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
             draws_since_flush: 0,
+            transient_since_flush: 0,
+            breakdown: RenderFrameBreakdown::default(),
         }
     }
 
@@ -1450,6 +1573,7 @@ impl ActiveFrame {
         frame: T::Frame,
     ) -> SubmissionIndex {
         self.draws_since_flush = 0;
+        self.transient_since_flush = 0;
         self.staging_belt.finish();
         let draw_encoder = std::mem::replace(
             &mut self.command_encoder,
@@ -1457,11 +1581,12 @@ impl ActiveFrame {
                 .device
                 .create_command_encoder(&Default::default()),
         );
-        let index = target.submit(
+        let index = target.submit_timed(
             &descriptors.device,
             &descriptors.queue,
             Some(draw_encoder.finish()),
             frame,
+            &self.submit_cpu_us,
         );
         self.staging_belt.recall();
         index
@@ -1469,14 +1594,20 @@ impl ActiveFrame {
 
     pub fn submit_direct(&mut self, descriptors: &Descriptors) -> SubmissionIndex {
         self.draws_since_flush = 0;
+        self.transient_since_flush = 0;
         self.staging_belt.finish();
         let draw_encoder = std::mem::replace(
             &mut self.command_encoder,
             descriptors.device.create_command_encoder(&Default::default()),
         );
-        let index = descriptors.queue.submit(Some(draw_encoder.finish()));
+        let index = crate::timed_submit(&descriptors.queue, Some(draw_encoder.finish()), &self.submit_cpu_us);
         self.staging_belt.recall();
         index
+    }
+
+    pub fn note_transient_bytes(&mut self, bytes: u64) {
+        self.transient_since_flush = self.transient_since_flush.saturating_add(bytes);
+        self.breakdown.transient_bytes = self.breakdown.transient_bytes.saturating_add(bytes);
     }
 
     pub fn maybe_flush(&mut self, descriptors: &Descriptors) {
@@ -1490,7 +1621,9 @@ impl ActiveFrame {
         // Hard to track that though... so let's just flush it out if we do more than X draws per frame
         self.draws_since_flush = self.draws_since_flush.saturating_add(weight.max(1));
 
-        if self.draws_since_flush > Self::MAX_DRAWS_PER_FLUSH {
+        if self.draws_since_flush > Self::MAX_DRAWS_PER_FLUSH
+            || self.transient_since_flush >= Self::MAX_TRANSIENT_BYTES_PER_FLUSH
+        {
             self.submit_direct(descriptors);
         }
     }

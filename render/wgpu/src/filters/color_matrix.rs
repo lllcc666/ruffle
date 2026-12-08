@@ -154,9 +154,11 @@ impl ColorMatrixFilter {
             draw_encoder,
         );
         let source_view = source.texture.create_view(&Default::default());
+        texture_pool.note_upload_bytes(self.uniform_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
             .copy_from_slice(bytemuck::cast_slice(&filter.matrix));
+        texture_pool.note_upload_bytes(self.vertices_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));

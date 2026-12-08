@@ -60,6 +60,9 @@ pub struct AudioMixer {
     /// The currently registered sounds.
     sounds: SlotMap<SoundHandle, Sound>,
 
+    /// Bytes in currently registered sound definitions.
+    registered_sound_bytes: u64,
+
     /// Sounds waiting for their last playing instance to finish.
     pending_unload: HashSet<SoundHandle>,
 
@@ -247,10 +250,16 @@ impl AudioMixer {
         self.sounds.len()
     }
 
+    /// Bytes in currently registered sound definitions.
+    pub fn memory_bytes(&self) -> u64 {
+        self.registered_sound_bytes
+    }
+
     /// Creates a new `AudioMixer` with the given number of channels and sample rate.
     pub fn new(num_output_channels: u8, output_sample_rate: u32) -> Self {
         Self {
             sounds: SlotMap::with_key(),
+            registered_sound_bytes: 0,
             pending_unload: HashSet::new(),
             sound_instances: Arc::new(Mutex::new(SlotMap::with_key())),
             volume: Arc::new(RwLock::new(1.0)),
@@ -540,6 +549,7 @@ impl AudioMixer {
             num_sample_frames: swf_sound.num_samples,
             skip_sample_frames,
         };
+        self.registered_sound_bytes += sound.data.len() as u64;
         Ok(self.sounds.insert(sound))
     }
 
@@ -560,6 +570,7 @@ impl AudioMixer {
             num_sample_frames: metadata.num_sample_frames,
             skip_sample_frames: 0,
         };
+        self.registered_sound_bytes += sound.data.len() as u64;
         Ok(self.sounds.insert(sound))
     }
 
@@ -597,7 +608,9 @@ impl AudioMixer {
             self.pending_unload.insert(handle);
         } else {
             self.pending_unload.remove(&handle);
-            self.sounds.remove(handle);
+            if let Some(sound) = self.sounds.remove(handle) {
+                self.registered_sound_bytes -= sound.data.len() as u64;
+            }
         }
     }
 
@@ -608,11 +621,14 @@ impl AudioMixer {
         }
         let instances = self.sound_instances.lock().expect("Cannot be called reentrant");
         let sounds = &mut self.sounds;
+        let registered_sound_bytes = &mut self.registered_sound_bytes;
         self.pending_unload.retain(|handle| {
             if instances.values().any(|instance| instance.handle == Some(*handle)) {
                 true
             } else {
-                sounds.remove(*handle);
+                if let Some(sound) = sounds.remove(*handle) {
+                    *registered_sound_bytes -= sound.data.len() as u64;
+                }
                 false
             }
         });
@@ -1146,9 +1162,11 @@ mod tests {
     fn unload_waits_for_every_playing_instance() {
         let mut mixer = AudioMixer::new(2, 44100);
         let handle = register_pcm(&mut mixer);
+        assert_eq!(mixer.memory_bytes(), 8192);
         let first = mixer.start_sound(handle, &sound_info()).unwrap();
         mixer.unload_sound(handle);
         assert_eq!(mixer.registered_sound_count(), 1);
+        assert_eq!(mixer.memory_bytes(), 8192);
         let second = mixer.start_sound(handle, &sound_info()).unwrap();
         let mut output = [0.0_f32; 128];
         mixer.proxy().mix(&mut output);
@@ -1157,6 +1175,7 @@ mod tests {
         assert_eq!(mixer.registered_sound_count(), 1);
         mixer.stop_sound(second);
         assert_eq!(mixer.registered_sound_count(), 0);
+        assert_eq!(mixer.memory_bytes(), 0);
         assert!(matches!(mixer.start_sound(handle, &sound_info()), Err(DecodeError::InvalidSoundHandle)));
     }
 
@@ -1171,6 +1190,7 @@ mod tests {
         assert!(output.iter().any(|sample| *sample != 0.0));
         mixer.collect_pending_unloads();
         assert_eq!(mixer.registered_sound_count(), 0);
+        assert_eq!(mixer.memory_bytes(), 0);
     }
 }
 
@@ -1180,6 +1200,11 @@ macro_rules! impl_audio_mixer_backend {
         #[inline]
         fn registered_sound_count(&self) -> Option<usize> {
             Some(self.$mixer.registered_sound_count())
+        }
+
+        #[inline]
+        fn memory_bytes(&self) -> Option<u64> {
+            Some(self.$mixer.memory_bytes())
         }
 
         #[inline]

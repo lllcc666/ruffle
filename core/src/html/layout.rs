@@ -17,6 +17,142 @@ use std::ops::Range;
 use std::slice::Iter;
 use swf::{Rectangle, Twips};
 
+// Lookup explicit families in order; no generic fallback is attempted here.
+fn first_available_fonts<T>(names: &[&str], mut lookup: impl FnMut(&str) -> Vec<T>) -> Option<Vec<T>> {
+    let is_list = names.len() > 1;
+    for name in names {
+        let name = if is_list { name.trim() } else { *name };
+        let fonts = lookup(name);
+        if !fonts.is_empty() {
+            return Some(fonts);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod font_fallback_tests {
+    use super::{first_available_fonts, LayoutBuilder, LayoutContext, LayoutParams};
+    use crate::font::{DefaultFont, Font, FontSet, FontType};
+    use crate::html::text_format::TextSpan;
+    use crate::string::WStr;
+    use crate::tag_utils::{SwfMovie, SwfMovieData};
+    use gc_arena::{Arena, Mutation, Rootable};
+    use swf::Twips;
+
+    struct FakeFonts<'gc> {
+        gc: &'gc Mutation<'gc>,
+        installed: Option<Font<'gc>>,
+        default: Option<Font<'gc>>,
+        cjk: Option<Font<'gc>>,
+        requested: Vec<String>,
+        default_calls: usize,
+    }
+
+    impl<'gc> LayoutContext<'gc> for FakeFonts<'gc> {
+        fn gc(&self) -> &'gc Mutation<'gc> { self.gc }
+
+        fn get_embedded_font_by_name(
+            &self, _name: &str, _font_type: FontType, _is_bold: bool,
+            _is_italic: bool, _movie: Option<SwfMovie<'gc>>,
+        ) -> Option<Font<'gc>> { None }
+
+        fn default_font(&mut self, _name: DefaultFont, _is_bold: bool, _is_italic: bool) -> Vec<Font<'gc>> {
+            self.default_calls += 1;
+            self.default.into_iter().collect()
+        }
+
+        fn get_or_sort_device_fonts(&mut self, name: &str, _is_bold: bool, _is_italic: bool) -> Vec<Font<'gc>> {
+            self.requested.push(name.to_owned());
+            match name {
+                "Installed" => self.installed.into_iter().collect(),
+                "Microsoft YaHei" => self.cjk.into_iter().collect(),
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    fn resolve<'gc>(fonts: &mut FakeFonts<'gc>, movie: SwfMovie<'gc>, name: &[u8]) -> FontSet<'gc> {
+        let mut span = TextSpan::default();
+        span.font.face = WStr::from_units(name).to_owned();
+        let params = LayoutParams { movie, is_input: false, is_word_wrap: false, font_type: FontType::Device };
+        let mut builder = LayoutBuilder::new(fonts, params, Twips::ZERO, WStr::from_units(b""));
+        builder.resolve_font_inner(&span)
+    }
+
+    #[test]
+    fn selects_next_installed_family_before_fallback() {
+        let mut visited = Vec::new();
+        let result = first_available_fonts(&[" Missing ", " Installed ", "Later"], |name| {
+            visited.push(name.to_owned());
+            if name == "Installed" { vec![name.to_owned()] } else { Vec::new() }
+        });
+        assert_eq!(result, Some(vec!["Installed".to_owned()]));
+        assert_eq!(visited, vec!["Missing".to_owned(), "Installed".to_owned()]);
+    }
+
+    #[test]
+    fn missing_families_leave_final_fallback_to_caller() {
+        let mut visited = Vec::new();
+        let result = first_available_fonts::<String>(&["Missing", " Other "], |name| {
+            visited.push(name.to_owned());
+            Vec::new()
+        });
+        assert_eq!(result, None);
+        assert_eq!(visited, vec!["Missing".to_owned(), "Other".to_owned()]);
+        let mut single_name = String::new();
+        let _ = first_available_fonts::<String>(&[" Missing "], |name| {
+            single_name = name.to_owned();
+            Vec::new()
+        });
+        assert_eq!(single_name, " Missing ");
+    }
+
+    #[test]
+    fn layout_tries_all_explicit_families_before_default() {
+        let arena = Arena::<Rootable![()]>::new(|_| ());
+        arena.mutate(|mc, _| {
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let installed = Font::empty_font(mc, "Installed", false, false, FontType::Device);
+            let fallback = Font::empty_font(mc, "Default", false, false, FontType::Device);
+            let mut fonts = FakeFonts { gc: mc, installed: Some(installed), default: Some(fallback), cjk: None, requested: Vec::new(), default_calls: 0 };
+            let result = resolve(&mut fonts, movie, b"Missing, Installed");
+            assert_eq!(result.main_font().as_ptr(), installed.as_ptr());
+            assert_eq!(&fonts.requested[..2], &["Missing".to_owned(), "Installed".to_owned()]);
+            assert_eq!(fonts.default_calls, 0);
+        });
+    }
+
+    #[test]
+    fn layout_uses_default_after_explicit_families_fail() {
+        let arena = Arena::<Rootable![()]>::new(|_| ());
+        arena.mutate(|mc, _| {
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let fallback = Font::empty_font(mc, "Default", false, false, FontType::Device);
+            let mut fonts = FakeFonts { gc: mc, installed: None, default: Some(fallback), cjk: None, requested: Vec::new(), default_calls: 0 };
+            let result = resolve(&mut fonts, movie, b"Missing, Other");
+            assert_eq!(result.main_font().as_ptr(), fallback.as_ptr());
+            assert_eq!(&fonts.requested[..2], &["Missing".to_owned(), "Other".to_owned()]);
+            assert_eq!(fonts.default_calls, 1);
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn layout_uses_cjk_when_default_is_unavailable() {
+        let arena = Arena::<Rootable![()]>::new(|_| ());
+        arena.mutate(|mc, _| {
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let cjk = Font::empty_font(mc, "Microsoft YaHei", false, false, FontType::Device);
+            let mut fonts = FakeFonts { gc: mc, installed: None, default: None, cjk: Some(cjk), requested: Vec::new(), default_calls: 0 };
+            let result = resolve(&mut fonts, movie, b"Missing, Other");
+            assert_eq!(result.main_font().as_ptr(), cjk.as_ptr());
+            assert_eq!(fonts.default_calls, 1);
+            assert_eq!(&fonts.requested[..3], &["Missing".to_owned(), "Other".to_owned(), "Microsoft YaHei".to_owned()]);
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct LayoutParams<'gc> {
     pub movie: SwfMovie<'gc>,
@@ -527,7 +663,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
         font_set
     }
 
-    /// Appends Windows CJK faces behind a resolved device font.
+    /// Appends Windows CJK faces after the selected font, or uses them as a final fallback.
     ///
     /// A bare ActionScript `new TextField()` resolves to the hard-coded face
     /// "Times New Roman", which has no Han glyphs. Ruffle then draws nothing for those
@@ -540,7 +676,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
         mut fonts: Vec<Font<'gc>>,
         span: &TextSpan,
     ) -> Vec<Font<'gc>> {
-        if cfg!(target_os = "windows") && !fonts.is_empty() {
+        if cfg!(target_os = "windows") {
             for fallback in ["Microsoft YaHei", "SimSun", "SimHei"] {
                 fonts.extend(self.context.get_or_sort_device_fonts(
                     fallback,
@@ -604,41 +740,18 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
 
         // Specifying multiple font names is supported only for device fonts.
         let font_names: Vec<&str> = font_name.split(",").collect();
-        let is_font_list = font_names.len() > 1;
-        for font_name in &font_names {
-            // Flash only trims whitespace around commas in a font-family list; a
-            // single font name is looked up as-is, so we must not trim it.
-            let font_name = if is_font_list {
-                font_name.trim()
+        // Flash trims whitespace around commas, but preserves a single name as-is.
+        let explicit = first_available_fonts(&font_names, |name| {
+            if let Some(default_font) = DefaultFont::from_name(name) {
+                self.context.default_font(default_font, span.style.bold, span.style.italic)
             } else {
-                *font_name
-            };
-
-            // Check if the font name is one of the known default fonts.
-            if let Some(default_font) = DefaultFont::from_name(font_name) {
-                let fonts =
-                    self.context
-                        .default_font(default_font, span.style.bold, span.style.italic);
-                let fonts = self.with_cjk_fallback(fonts, span);
-                if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
-                    return font_sort;
-                } else {
-                    let font_desc = describe_font(span);
-                    tracing::error!(
-                        "Known default device font not found: {font_desc}, text will be missing"
-                    );
-                    return new_empty_font(self.context, span, self.font_type);
-                }
+                self.context.get_or_sort_device_fonts(name, span.style.bold, span.style.italic)
             }
-
-            let fonts = self.context.get_or_sort_device_fonts(
-                font_name,
-                span.style.bold,
-                span.style.italic,
-            );
+        });
+        if let Some(fonts) = explicit {
             let fonts = self.with_cjk_fallback(fonts, span);
-            if let Some(font_sort) = FontSet::from_fonts(self.context.gc(), &fonts) {
-                return font_sort;
+            if let Some(font_set) = FontSet::from_fonts(self.context.gc(), &fonts) {
+                return font_set;
             }
         }
 

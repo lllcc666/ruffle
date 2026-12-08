@@ -216,6 +216,7 @@ impl BevelFilter {
         shadow_color[0] *= shadow_color[3];
         shadow_color[1] *= shadow_color[3];
         shadow_color[2] *= shadow_color[3];
+        texture_pool.note_upload_bytes(self.uniform_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
             .copy_from_slice(bytemuck::cast_slice(&[BevelUniform {
@@ -232,6 +233,7 @@ impl BevelFilter {
                 knockout: if filter.is_knockout() { 1 } else { 0 },
                 composite_source: 1,
             }]));
+        texture_pool.note_upload_bytes(self.vertices_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[

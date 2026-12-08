@@ -1617,6 +1617,7 @@ pub fn load_sound_avm2<'gc>(
             match response {
                 Ok((body, _, _, _)) => {
                     let handle = uc.audio.register_mp3(&body)?;
+                    uc.library.register_external_sound(sound_object.downgrade(), handle);
                     sound.set_sound(uc, handle, None);
 
                     let total_len = body.len();

@@ -298,6 +298,10 @@ pub struct UpdateContext<'gc> {
     pub frame_script_cleanup_queue: VecDeque<MovieClip<'gc>>,
 
     pub(crate) frame_work: crate::frame_lifecycle::FrameWork,
+
+    /// Tick-local timing accumulation; disabled for updates outside a tick.
+    pub(crate) frame_timings: &'gc mut crate::player::SlowFrameBreakdown,
+    pub(crate) frame_timings_enabled: bool,
 }
 
 impl<'gc> HasStringContext<'gc> for UpdateContext<'gc> {

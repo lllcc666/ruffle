@@ -994,13 +994,13 @@ impl<'gc> Value<'gc> {
 
                     Ok(bound_method.into())
                 } else {
-                    let bound_method = vtable
-                        .make_bound_method(activation.context, *self, disp_id)
-                        .expect("Method should exist");
-
-                    // TODO: Bound methods should be cached on the Method in a
-                    // WeakKeyHashMap<Value, FunctionObject>, not on the Object
-
+                    let full_method = vtable.get_full_method(disp_id).expect("Method should exist");
+                    let method = full_method.method;
+                    if let Some(bound_method) = method.primitive_bound_method(*self, activation.gc()) {
+                        return Ok(bound_method.into());
+                    }
+                    let bound_method = VTable::bind_method(activation.context, *self, full_method);
+                    method.cache_primitive_bound_method(*self, bound_method, activation.gc());
                     Ok(bound_method.into())
                 }
             }
@@ -1327,12 +1327,17 @@ impl<'gc> Value<'gc> {
             );
         }
 
+        let method = full_method.method;
+        if self.as_object().is_none()
+            && let Some(bound_method) = method.primitive_bound_method(*self, activation.gc())
+        {
+            return bound_method.call(activation, *self, arguments);
+        }
         let bound_method = VTable::bind_method(activation.context, *self, full_method);
-
-        // TODO: Bound methods should be cached on the Method in a
-        // WeakKeyHashMap<Value, FunctionObject>, not on the Object
         if let Some(object) = self.as_object() {
             object.install_bound_method(activation.gc(), id, bound_method);
+        } else {
+            method.cache_primitive_bound_method(*self, bound_method, activation.gc());
         }
 
         bound_method.call(activation, *self, arguments)

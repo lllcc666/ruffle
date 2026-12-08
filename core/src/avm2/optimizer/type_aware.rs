@@ -2253,6 +2253,9 @@ fn maybe_optimize_static_call<'gc>(
         }
 
         if all_matches {
+            if crate::avm2::profiler::is_enabled() {
+                crate::avm2::profiler::register_native(*native_method, speculated_method);
+            }
             *result_op = Op::CallNative {
                 method: *native_method,
                 num_args: passed_args.len() as u32,

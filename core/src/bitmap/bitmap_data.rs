@@ -11,9 +11,78 @@ use ruffle_render::bitmap::{
 use ruffle_wstr::WStr;
 use std::cell::Ref;
 use std::fmt::Debug;
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
+use std::sync::atomic::{AtomicU64, Ordering};
 use swf::{Rectangle, Twips};
 use tracing::instrument;
+
+static LIVE_CPU_BITMAP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Capacity in bytes of live CPU-side bitmap pixel buffers.
+pub fn live_cpu_bitmap_bytes() -> u64 {
+    LIVE_CPU_BITMAP_BYTES.load(Ordering::Relaxed)
+}
+
+#[derive(Debug)]
+struct TrackedPixels {
+    pixels: Vec<Color>,
+    counter: &'static AtomicU64,
+}
+
+impl TrackedPixels {
+    fn new(pixels: Vec<Color>) -> Self {
+        Self::with_counter(pixels, &LIVE_CPU_BITMAP_BYTES)
+    }
+
+    fn with_counter(pixels: Vec<Color>, counter: &'static AtomicU64) -> Self {
+        counter.fetch_add((pixels.capacity() * std::mem::size_of::<Color>()) as u64, Ordering::Relaxed);
+        Self { pixels, counter }
+    }
+}
+
+impl Clone for TrackedPixels {
+    fn clone(&self) -> Self {
+        Self::with_counter(self.pixels.clone(), self.counter)
+    }
+}
+
+impl Drop for TrackedPixels {
+    fn drop(&mut self) {
+        self.counter.fetch_sub((self.pixels.capacity() * std::mem::size_of::<Color>()) as u64, Ordering::Relaxed);
+    }
+}
+
+impl Deref for TrackedPixels {
+    type Target = Vec<Color>;
+    fn deref(&self) -> &Self::Target { &self.pixels }
+}
+impl DerefMut for TrackedPixels {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.pixels }
+}
+
+/// Tracks changes to vector capacity made through the raw pixel API.
+pub struct BitmapPixelsMut<'a> {
+    pixels: &'a mut TrackedPixels,
+    old_capacity: usize,
+}
+impl Deref for BitmapPixelsMut<'_> {
+    type Target = Vec<Color>;
+    fn deref(&self) -> &Self::Target { &self.pixels.pixels }
+}
+impl DerefMut for BitmapPixelsMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.pixels.pixels }
+}
+impl Drop for BitmapPixelsMut<'_> {
+    fn drop(&mut self) {
+        let current = self.pixels.pixels.capacity();
+        let size = std::mem::size_of::<Color>() as u64;
+        if current > self.old_capacity {
+            self.pixels.counter.fetch_add((current - self.old_capacity) as u64 * size, Ordering::Relaxed);
+        } else if current < self.old_capacity {
+            self.pixels.counter.fetch_sub((self.old_capacity - current) as u64 * size, Ordering::Relaxed);
+        }
+    }
+}
 
 /// An implementation of the Lehmer/Park-Miller random number generator
 /// Uses the fixed parameters m = 2,147,483,647 and a = 16,807
@@ -376,7 +445,7 @@ impl<'gc> BitmapData<'gc> {
 pub struct BitmapRawData<'gc> {
     /// The pixels in the bitmap, stored as a array of pre-multiplied ARGB colour values
     #[collect(require_static)]
-    pixels: Vec<Color>,
+    pixels: TrackedPixels,
 
     width: u32,
     height: u32,
@@ -423,6 +492,10 @@ pub enum DirtyState {
 
     // The GPU pixels have been modified, and need to be synced to the CPU via `BitmapRawDataWrapper::sync`
     GpuModified(Box<dyn SyncHandle>, PixelRegion),
+
+    // The consumed readback failed. Preserve the GPU dirty region and any
+    // later CPU writes until a full readback can be merged successfully.
+    ReadbackFailed(PixelRegion, Option<PixelRegion>),
 }
 
 mod wrapper {
@@ -437,7 +510,7 @@ mod wrapper {
     use ruffle_render::commands::CommandHandler;
     use std::cell::Ref;
 
-    use super::{BitmapRawData, DirtyState, copy_pixels_to_bitmapdata};
+    use super::{BitmapRawData, DirtyState, TrackedPixels, copy_pixels_to_bitmapdata};
 
     /// A wrapper type that ensures that we always wait for a pending
     /// GPU -> CPU sync to complete (using `sync_handle`) before accessing
@@ -484,7 +557,7 @@ mod wrapper {
             BitmapRawDataWrapper(Gc::new(
                 mc,
                 BitmapRawData {
-                    pixels: Vec::new(),
+                    pixels: TrackedPixels::new(Vec::new()),
                     width: 0,
                     height: 0,
                     transparency: false,
@@ -534,17 +607,56 @@ mod wrapper {
                 .borrow_mut();
             match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                 DirtyState::GpuModified(sync_handle, bounds) => {
-                    renderer
-                        .resolve_sync_handle(
-                            sync_handle,
-                            Box::new(|buffer, buffer_width| {
-                                copy_pixels_to_bitmapdata(&mut write, buffer, buffer_width, bounds)
-                            }),
-                        )
-                        .expect("Failed to sync BitmapData");
-                    write.dirty_state = DirtyState::Clean;
-                    #[cfg(feature = "egui")]
-                    write.egui_texture.borrow_mut().take();
+                    let result = renderer.resolve_sync_handle(
+                        sync_handle,
+                        Box::new(|buffer, buffer_width| {
+                            copy_pixels_to_bitmapdata(&mut write, buffer, buffer_width, bounds)
+                        }),
+                    );
+                    match result {
+                        Ok(()) => {
+                            write.dirty_state = DirtyState::Clean;
+                            #[cfg(feature = "egui")]
+                            write.egui_texture.borrow_mut().take();
+                        }
+                        Err(error) => {
+                            tracing::warn!("Failed to sync BitmapData: {error}");
+                            write.dirty_state = DirtyState::ReadbackFailed(bounds, None);
+                        }
+                    }
+                }
+                DirtyState::ReadbackFailed(bounds, cpu_modified) => {
+                    let mut captured = None;
+                    let result = if let Some(handle) = write.bitmap_handle.clone() {
+                        renderer.readback_bitmap(&handle, &mut |buffer, pitch| {
+                            captured = Some((buffer.to_vec(), pitch));
+                        })
+                    } else {
+                        Err(ruffle_render::error::Error::ReadbackFailed("bitmap handle missing".into()))
+                    };
+                    let full = write.full_region();
+                    let data = captured.filter(|(bytes, pitch)| {
+                        (*pitch as u64) >= u64::from(full.width()) * 4
+                            && u64::from(*pitch) * u64::from(full.height()) <= bytes.len() as u64
+                    });
+                    if result.is_ok() && let Some((buffer, pitch)) = data {
+                        let saved = cpu_modified.map(|_| write.pixels().to_vec());
+                        copy_pixels_to_bitmapdata(&mut write, &buffer, pitch, full);
+                        if let (Some(area), Some(saved)) = (cpu_modified, saved) {
+                            let width = write.width() as usize;
+                            for y in area.y_min..area.y_max {
+                                let start = y as usize * width + area.x_min as usize;
+                                let end = y as usize * width + area.x_max as usize;
+                                write.raw_pixels_mut()[start..end].copy_from_slice(&saved[start..end]);
+                            }
+                            write.dirty_state = DirtyState::CpuModified(area);
+                        } else {
+                            write.dirty_state = DirtyState::Clean;
+                        }
+                    } else {
+                        if let Err(error) = result { tracing::warn!("BitmapData readback retry failed: {error}"); }
+                        write.dirty_state = DirtyState::ReadbackFailed(bounds, cpu_modified);
+                    }
                 }
                 old_state => write.dirty_state = old_state,
             }
@@ -581,6 +693,10 @@ mod wrapper {
                     write.dirty_state = DirtyState::Clean;
                     Some(rect)
                 }
+                DirtyState::ReadbackFailed(rect, _) => {
+                    write.dirty_state = DirtyState::Clean;
+                    Some(rect)
+                }
                 DirtyState::CpuModified(_) | DirtyState::Clean => None,
             };
             #[cfg(feature = "egui")]
@@ -596,11 +712,9 @@ mod wrapper {
             read_area: PixelRegion,
             renderer: &mut dyn RenderBackend,
         ) -> Ref<'_, BitmapRawData<'gc>> {
-            let needs_update = if let DirtyState::GpuModified(_, area) = self.0.borrow().dirty_state
-            {
-                area.intersects(read_area)
-            } else {
-                false
+            let needs_update = match self.0.borrow().dirty_state {
+                DirtyState::GpuModified(_, area) | DirtyState::ReadbackFailed(area, _) => area.intersects(read_area),
+                _ => false,
             };
             if needs_update {
                 self.sync(renderer);
@@ -690,10 +804,9 @@ mod wrapper {
         }
 
         pub fn can_read(&self, read_area: PixelRegion) -> bool {
-            if let DirtyState::GpuModified(_, area) = self.0.borrow().dirty_state {
-                !area.intersects(read_area)
-            } else {
-                true
+            match self.0.borrow().dirty_state {
+                DirtyState::GpuModified(_, area) | DirtyState::ReadbackFailed(area, _) => !area.intersects(read_area),
+                _ => true,
             }
         }
 
@@ -709,6 +822,7 @@ mod wrapper {
                     "GPU modified from {}, {} to {}, {}",
                     area.x_min, area.y_min, area.x_max, area.y_max
                 )),
+                DirtyState::ReadbackFailed(_, _) => std::borrow::Cow::Borrowed("Readback failed"),
             }
         }
 
@@ -740,10 +854,10 @@ impl std::fmt::Debug for BitmapRawData<'_> {
 impl<'gc> BitmapRawData<'gc> {
     pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
         Self {
-            pixels: vec![
+            pixels: TrackedPixels::new(vec![
                 Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
                 width as usize * height as usize
-            ],
+            ]),
             width,
             height,
             transparency,
@@ -764,7 +878,7 @@ impl<'gc> BitmapRawData<'gc> {
         pixels: Vec<Color>,
     ) -> Self {
         Self {
-            pixels,
+            pixels: TrackedPixels::new(pixels),
             width,
             height,
             transparency,
@@ -785,7 +899,7 @@ impl<'gc> BitmapRawData<'gc> {
     pub fn dispose(&mut self) {
         self.width = 0;
         self.height = 0;
-        self.pixels = Vec::new(); // free the CPU pixel buffer
+        self.pixels = TrackedPixels::new(Vec::new()); // free the CPU pixel buffer
         self.bitmap_handle = None;
         // There's no longer a handle to update
         self.dirty_state = DirtyState::Clean;
@@ -856,6 +970,10 @@ impl<'gc> BitmapRawData<'gc> {
             DirtyState::GpuModified(_, _) => {
                 panic!("Attempted to modify CPU dirty state while GPU sync is in progress!")
             }
+            DirtyState::ReadbackFailed(_, cpu_modified) => {
+                if let Some(old) = cpu_modified { old.union(region); } else { *cpu_modified = Some(region); }
+                true
+            }
         };
         if inform_changes {
             self.inform_display_objects(gc_context);
@@ -908,8 +1026,9 @@ impl<'gc> BitmapRawData<'gc> {
         self.pixels[(x + y * self.width()) as usize]
     }
 
-    pub fn raw_pixels_mut(&mut self) -> &mut Vec<Color> {
-        &mut self.pixels
+    pub fn raw_pixels_mut(&mut self) -> BitmapPixelsMut<'_> {
+        let old_capacity = self.pixels.capacity();
+        BitmapPixelsMut { pixels: &mut self.pixels, old_capacity }
     }
 
     pub fn raw_pixels(&self) -> &[Color] {
@@ -936,7 +1055,19 @@ impl<'gc> BitmapRawData<'gc> {
                 }
                 self.dirty_state = DirtyState::Clean
             }
-            DirtyState::Clean | DirtyState::GpuModified(_, _) => {}
+            DirtyState::ReadbackFailed(bounds, Some(region)) => {
+                let bounds = *bounds;
+                let region = *region;
+                match renderer.update_texture(
+                    &handle,
+                    Bitmap::new(self.width(), self.height(), BitmapFormat::Rgba, self.pixels_rgba()),
+                    region,
+                ) {
+                    Ok(()) => self.dirty_state = DirtyState::ReadbackFailed(bounds, None),
+                    Err(error) => tracing::warn!("Failed to upload BitmapData after readback failure: {error}"),
+                }
+            }
+            DirtyState::Clean | DirtyState::GpuModified(_, _) | DirtyState::ReadbackFailed(_, None) => {}
         }
     }
 
@@ -1010,7 +1141,8 @@ fn copy_pixels_to_bitmapdata(
             if source_end <= buffer.len() && destination_end <= write.raw_pixels().len() {
                 let bitmap_width = write.width();
                 let row_bytes = row_pixels as usize * 4;
-                let destination: &mut [u8] = bytemuck::cast_slice_mut(write.raw_pixels_mut());
+                let mut pixels = write.raw_pixels_mut();
+                let destination: &mut [u8] = bytemuck::cast_slice_mut(&mut pixels);
                 for y in area.y_min..area.y_max {
                     let src = ((y - area.y_min) * buffer_width_pixels) as usize * 4;
                     let dst = (area.x_min + y * bitmap_width) as usize * 4;
@@ -1049,6 +1181,45 @@ fn copy_pixels_to_bitmapdata(
 #[cfg(test)]
 mod readback_tests {
     use super::{BitmapRawData, Color, PixelRegion, copy_pixels_to_bitmapdata};
+
+    #[test]
+    fn tracked_pixel_capacity_follows_clone_resize_and_drop() {
+        use super::{BitmapPixelsMut, TrackedPixels};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut pixels = TrackedPixels::with_counter(vec![Color::default(); 4], &COUNTER);
+        let first = pixels.capacity() as u64 * 4;
+        assert_eq!(COUNTER.load(Ordering::Relaxed), first);
+        let clone = pixels.clone();
+        let second = clone.capacity() as u64 * 4;
+        assert_eq!(COUNTER.load(Ordering::Relaxed), first + second);
+        let old_capacity = pixels.capacity();
+        { let mut guard = BitmapPixelsMut { pixels: &mut pixels, old_capacity }; guard.resize(64, Color::default()); }
+        assert_eq!(COUNTER.load(Ordering::Relaxed), pixels.capacity() as u64 * 4 + second);
+        drop(clone);
+        drop(pixels);
+        assert_eq!(COUNTER.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn failed_readback_keeps_dirty_state_and_can_retry() {
+        use super::{BitmapData, DirtyState};
+        use gc_arena::{Arena, Rootable};
+        use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+        use ruffle_render::bitmap::SyncHandle;
+        #[derive(Debug)]
+        struct FailedSync;
+        impl SyncHandle for FailedSync {}
+        let arena = Arena::<Rootable![BitmapData<'_>]>::new(|mc| BitmapData::new(mc, 1, 1, true, 0));
+        arena.mutate(|mc, bitmap| {
+            let mut renderer = NullRenderer::new(ViewportDimensions { width: 1, height: 1, scale_factor: 1.0 });
+            bitmap.sync(&mut renderer).borrow_mut(mc).set_gpu_dirty(mc, Box::new(FailedSync), PixelRegion::for_whole_size(1, 1));
+            let result = bitmap.sync(&mut renderer);
+            assert!(matches!(result.borrow().dirty_state(), DirtyState::ReadbackFailed(_, _)));
+            let result = bitmap.sync(&mut renderer);
+            assert!(matches!(result.borrow().dirty_state(), DirtyState::ReadbackFailed(_, _)));
+        });
+    }
 
     // The pre-optimization implementation, retained as an independent oracle.
     fn reference_copy(

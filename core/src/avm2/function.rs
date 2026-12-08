@@ -82,6 +82,10 @@ impl<'gc> BoundMethod<'gc> {
         )
     }
 
+    pub(super) fn bound_receiver(&self) -> Option<Value<'gc>> {
+        self.bound_receiver
+    }
+
     pub fn as_method(&self) -> Method<'gc> {
         self.method
     }
@@ -240,6 +244,11 @@ pub fn exec<'gc>(
     activation: &mut Activation<'_, 'gc>,
     callee: Option<FunctionObject<'gc>>,
 ) -> Result<Value<'gc>, Error<'gc>> {
+    let _profile = if super::profiler::is_enabled() {
+        Some(super::profiler::Guard::enter(method))
+    } else {
+        None
+    };
     let mc = activation.gc();
 
     let caller_dxns = activation.default_xml_namespace();

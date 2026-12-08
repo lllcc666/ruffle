@@ -127,10 +127,8 @@ impl BufferDescription for BufferDimensions {
     }
 }
 
-fn check_buffer_mapping_result<E: std::fmt::Display>(result: Result<(), E>) {
-    if let Err(error) = result {
-        panic!("wgpu error: buffer readback mapping failed: {error}");
-    }
+fn check_buffer_mapping_result<E: std::fmt::Display>(result: Result<(), E>) -> Result<(), ruffle_render::error::Error> {
+    result.map_err(|error| ruffle_render::error::Error::ReadbackFailed(format!("buffer mapping failed: {error}")))
 }
 
 #[cfg(test)]
@@ -139,13 +137,13 @@ mod molehero_buffer_mapping_tests {
 
     #[test]
     fn accepts_successful_mapping() {
-        check_buffer_mapping_result::<&str>(Ok(()));
+        assert!(check_buffer_mapping_result::<&str>(Ok(())).is_ok());
     }
 
     #[test]
-    #[should_panic(expected = "wgpu error: buffer readback mapping failed: test mapping error")]
     fn reports_mapping_error() {
-        check_buffer_mapping_result(Err("test mapping error"));
+        let error = check_buffer_mapping_result(Err("test mapping error")).unwrap_err();
+        assert!(error.to_string().contains("test mapping error"));
     }
 }
 
@@ -163,7 +161,7 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
     dimensions: &BufferDimensions,
     index: Option<wgpu::SubmissionIndex>,
     with_rgba: F,
-) -> R {
+) -> Result<R, ruffle_render::error::Error> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let buffer_slice = buffer.slice(..);
     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -174,20 +172,21 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
             submission_index: index,
             timeout: None,
         })
-        .expect("Device must not fail to poll");
-    check_buffer_mapping_result(receiver.recv().expect("MPSC channel must not fail"));
+        .map_err(|error| ruffle_render::error::Error::ReadbackFailed(format!("device poll failed: {error}")))?;
+    let mapping = receiver.recv().map_err(|error| ruffle_render::error::Error::ReadbackFailed(format!("mapping callback failed: {error}")))?;
+    check_buffer_mapping_result(mapping)?;
     // Declare the guard first so mapped views are dropped before unmapping,
     // including when the callback unwinds.
     let _unmap = UnmapOnDrop(buffer);
     let map = buffer_slice
         .get_mapped_range()
-        .expect("Buffer slice must be mappable");
-    let result = with_rgba(
-        &map[..dimensions.size() as usize],
-        dimensions.padded_bytes_per_row,
-    );
+        .map_err(|error| ruffle_render::error::Error::ReadbackFailed(format!("mapped view failed: {error}")))?;
+    let bytes = map.get(..dimensions.size() as usize).ok_or_else(|| {
+        ruffle_render::error::Error::ReadbackFailed("mapped buffer is too small".into())
+    })?;
+    let result = with_rgba(bytes, dimensions.padded_bytes_per_row);
     drop(map);
-    result
+    Ok(result)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -198,6 +197,23 @@ pub fn buffer_to_image(
     index: Option<wgpu::SubmissionIndex>,
     size: wgpu::Extent3d,
 ) -> image::RgbaImage {
+    match try_buffer_to_image(device, buffer, dimensions, index, size) {
+        Ok(image) => image,
+        Err(error) => {
+            tracing::error!("Frame capture failed: {error}");
+            image::RgbaImage::new(0, 0)
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn try_buffer_to_image(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    dimensions: &BufferDimensions,
+    index: Option<wgpu::SubmissionIndex>,
+    size: wgpu::Extent3d,
+) -> Result<image::RgbaImage, ruffle_render::error::Error> {
     capture_image(device, buffer, dimensions, index, |rgba, _buffer_width| {
         let mut bytes = Vec::with_capacity(dimensions.height * dimensions.unpadded_bytes_per_row);
 
@@ -210,8 +226,8 @@ pub fn buffer_to_image(
         ruffle_render::utils::unmultiply_alpha_rgba(&mut bytes);
 
         image::RgbaImage::from_raw(size.width, size.height, bytes)
-            .expect("Retrieved texture buffer must be a valid RgbaImage")
-    })
+            .ok_or_else(|| ruffle_render::error::Error::ReadbackFailed("invalid image dimensions".into()))
+    })?
 }
 
 pub fn supported_sample_count(

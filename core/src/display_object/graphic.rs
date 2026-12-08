@@ -119,6 +119,10 @@ impl<'gc> Graphic<'gc> {
         unlock!(Gc::write(mc, self.0), GraphicData, class).set(Some(class));
     }
 
+    pub(crate) fn evict_cold_shapes(self, min_frame: u64) -> usize {
+        self.0.shared.get().scaled_handle.borrow_mut().evict_older_than(min_frame)
+    }
+
     fn set_shared(self, mc: &Mutation<'gc>, shared: Gc<'gc, GraphicShared<'gc>>) {
         unlock!(Gc::write(mc, self.0), GraphicData, shared).set(shared);
     }
@@ -135,10 +139,11 @@ impl<'gc> Graphic<'gc> {
         // Since graphics are created from a shared shape, we may be able to reuse a
         // cached tessellation from another instance at a similar scale.
         let shared = self.0.shared.get();
+        let frame = context.library.resource_frame();
 
         {
             let mut cache = shared.scaled_handle.borrow_mut();
-            if let Some(handle) = cache.find_near_and_touch(current_scale) {
+            if let Some(handle) = cache.find_near_and_touch(current_scale, frame) {
                 // Found a cached handle at a similar scale; reuse it.
                 return handle;
             }
@@ -163,7 +168,7 @@ impl<'gc> Graphic<'gc> {
                 current_scale,
                 cache.len()
             );
-            cache.insert(current_scale, new_handle.clone());
+            cache.insert(current_scale, new_handle.clone(), frame);
         }
 
         new_handle

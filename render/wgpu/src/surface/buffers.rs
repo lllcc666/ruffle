@@ -47,6 +47,7 @@ pub struct ChunkBuffers {
     pub vertex_buffer: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
     vertex_usage: VertexUsage,
+    upload_bytes: u64,
 }
 
 pub fn transforms_per_draw(limits: &wgpu::Limits) -> u64 {
@@ -86,7 +87,12 @@ impl ChunkBuffers {
             bind_group,
             vertex_buffer,
             vertex_usage: VertexUsage::default(),
+            upload_bytes: 0,
         }
+    }
+
+    pub(crate) fn take_upload_bytes(&mut self) -> u64 {
+        std::mem::take(&mut self.upload_bytes)
     }
 
     pub fn ensure_vertex_buffer_fit(&mut self, device: &wgpu::Device, required_size: u64) {
@@ -358,6 +364,9 @@ impl ChunkBufferBuilder {
         draw_encoder: &mut wgpu::CommandEncoder,
         chunk_buffers: &mut ChunkBuffers,
     ) {
+        chunk_buffers.upload_bytes = chunk_buffers.upload_bytes
+            .saturating_add(self.transforms.len() as u64)
+            .saturating_add(self.vertices.len() as u64);
         self.transforms
             .copy_to(staging_belt, draw_encoder, &chunk_buffers.transforms);
         chunk_buffers.ensure_vertex_buffer_fit(device, self.vertices.len() as u64);

@@ -1058,6 +1058,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         let receiver = self.pop_stack().null_check(self, None)?;
 
+        let _profile = if super::profiler::is_enabled() {
+            Some(super::profiler::Guard::enter_native(method))
+        } else {
+            None
+        };
         let value = method(self, receiver, args).expect("FastCall methods should not return Err");
 
         if push_return_value {

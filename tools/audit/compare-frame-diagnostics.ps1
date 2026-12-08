@@ -19,11 +19,16 @@ $rows = @((@($left.Keys) + @($right.Keys) | Sort-Object -Unique) | ForEach-Objec
         before_mean_ms=${x}?.mean_ms; after_mean_ms=${y}?.mean_ms
         mean_change_percent=if ($null -ne $x -and $null -ne $y -and $x.mean_ms -gt 0) { 100 * ($y.mean_ms / $x.mean_ms - 1) } else { $null }
         before_median_window_p95_ms=${x}?.median_window_p95_ms; after_median_window_p95_ms=${y}?.median_window_p95_ms; before_max_ms=${x}?.max_ms; after_max_ms=${y}?.max_ms
+        before_p99_windows=${x}?.p99_windows; after_p99_windows=${y}?.p99_windows
+        before_median_window_p99_ms=${x}?.median_window_p99_ms; after_median_window_p99_ms=${y}?.median_window_p99_ms
+        p99_change_ms=if ($null -ne $x -and $null -ne $y -and $null -ne $x.median_window_p99_ms -and $null -ne $y.median_window_p99_ms -and $x.median_window_p99_ms -ne 0) { $y.median_window_p99_ms - $x.median_window_p99_ms } else { $null }
+        p99_change_percent=if ($null -ne $x -and $null -ne $y -and $null -ne $x.median_window_p99_ms -and $null -ne $y.median_window_p99_ms -and $x.median_window_p99_ms -ne 0) { 100 * ($y.median_window_p99_ms / $x.median_window_p99_ms - 1) } else { $null }
     }
 })
 $meta = { param($o,$s,$e) [pscustomobject]@{ start=$s; end=$e; skipped_first_windows=$o.skipped_first_windows; skipped_discarded_windows=$o.skipped_discarded_windows; discarded_samples=$o.discarded_samples; malformed_rows=$o.malformed_rows } }
 $res = [pscustomobject]@{ before_player_id=$BeforePlayerId; after_player_id=$AfterPlayerId; before=(& $meta $b $BeforeStart $BeforeEnd); after=(& $meta $a $AfterStart $AfterEnd); stages=$rows }
 if ($AsJson) { $res | ConvertTo-Json -Depth 6 } else {
     Write-Output "旧版 player=$BeforePlayerId [$BeforeStart, $BeforeEnd)；新版 player=$AfterPlayerId [$AfterStart, $AfterEnd)。请人工核对两个运行时 SHA。"
-    $rows | Format-Table stage, before_windows, after_windows, before_mean_ms, after_mean_ms, mean_change_percent, before_median_window_p95_ms, after_median_window_p95_ms -AutoSize
+    Write-Output '窗口 p95、p99 中位数不是总体分位数。'
+    $rows | Format-Table stage, before_windows, after_windows, before_mean_ms, after_mean_ms, mean_change_percent, before_median_window_p95_ms, after_median_window_p95_ms, before_p99_windows, after_p99_windows, before_median_window_p99_ms, after_median_window_p99_ms, p99_change_ms, p99_change_percent -AutoSize
 }

@@ -30,6 +30,100 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{ImePurpose as WinitImePurpose, Theme, Window};
 
+const MAX_VALIDATION_RECOVERIES: u8 = 3;
+const VALIDATION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct SurfaceRecovery {
+    attempts: u8,
+    retry_at: Option<Instant>,
+    stopped: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SurfaceRecoveryAction { Reconfigure, Skip, Stop }
+
+impl SurfaceRecovery {
+    fn can_acquire(&self, now: Instant, drawable: bool) -> bool {
+        drawable && !self.stopped && self.retry_at.is_none_or(|retry| now >= retry)
+    }
+
+    fn on_validation(&mut self, now: Instant, drawable: bool) -> SurfaceRecoveryAction {
+        if !drawable { return SurfaceRecoveryAction::Skip; }
+        if self.stopped || self.attempts >= MAX_VALIDATION_RECOVERIES {
+            self.stopped = true;
+            self.retry_at = None;
+            return SurfaceRecoveryAction::Stop;
+        }
+        self.attempts += 1;
+        self.retry_at = Some(now + VALIDATION_RETRY_INTERVAL);
+        SurfaceRecoveryAction::Reconfigure
+    }
+
+    // Once a validation recovery is pending, other acquisition failures
+    // must not turn its scheduled retry into a tight redraw loop.
+    fn defer_pending_retry(&mut self, now: Instant) {
+        if self.retry_at.is_some() {
+            self.retry_at = Some(now + VALIDATION_RETRY_INTERVAL);
+        }
+    }
+
+    fn reset(&mut self) { *self = Self::default(); }
+}
+
+#[cfg(test)]
+mod surface_recovery_tests {
+    use super::{SurfaceRecovery, SurfaceRecoveryAction, MAX_VALIDATION_RECOVERIES, VALIDATION_RETRY_INTERVAL};
+    use std::time::Instant;
+
+    #[test]
+    fn validation_retries_are_delayed_and_success_resets() {
+        let now = Instant::now();
+        let mut state = SurfaceRecovery::default();
+        assert_eq!(state.on_validation(now, true), SurfaceRecoveryAction::Reconfigure);
+        assert!(!state.can_acquire(now, true));
+        assert!(state.can_acquire(now + VALIDATION_RETRY_INTERVAL, true));
+        state.reset();
+        assert!(state.can_acquire(now, true));
+        assert_eq!(state.attempts, 0);
+    }
+
+    #[test]
+    fn pending_retry_is_delayed_after_other_acquisition_errors() {
+        let now = Instant::now();
+        let mut state = SurfaceRecovery::default();
+        assert_eq!(state.on_validation(now, true), SurfaceRecoveryAction::Reconfigure);
+        let retry = now + VALIDATION_RETRY_INTERVAL;
+        state.defer_pending_retry(retry);
+        assert!(!state.can_acquire(retry, true));
+        assert!(state.can_acquire(retry + VALIDATION_RETRY_INTERVAL, true));
+        assert_eq!(state.attempts, 1);
+    }
+
+    #[test]
+    fn repeated_validation_stops_after_bounded_attempts() {
+        let now = Instant::now();
+        let mut state = SurfaceRecovery::default();
+        for _ in 0..MAX_VALIDATION_RECOVERIES {
+            assert_eq!(state.on_validation(now, true), SurfaceRecoveryAction::Reconfigure);
+        }
+        assert_eq!(state.on_validation(now, true), SurfaceRecoveryAction::Stop);
+        assert!(!state.can_acquire(now + VALIDATION_RETRY_INTERVAL, true));
+        assert!(state.retry_at.is_none());
+        state.reset();
+        assert!(state.can_acquire(now, true));
+    }
+
+    #[test]
+    fn zero_sized_window_is_not_reconfigured_or_retried() {
+        let now = Instant::now();
+        let mut state = SurfaceRecovery::default();
+        assert!(!state.can_acquire(now, false));
+        assert_eq!(state.on_validation(now, false), SurfaceRecoveryAction::Skip);
+        assert_eq!(state.attempts, 0);
+    }
+}
+
 /// Integration layer connecting wgpu+winit to egui.
 pub struct GuiController {
     descriptors: Arc<Descriptors>,
@@ -41,6 +135,8 @@ pub struct GuiController {
     repaint_after: Duration,
     surface: wgpu::Surface<'static>,
     surface_format: wgpu::TextureFormat,
+    surface_recovery: SurfaceRecovery,
+    surface_drawable: bool,
     movie_view_renderer: Arc<MovieViewRenderer>,
     // Note that `window.get_inner_size` can change at any point on x11, even between two lines of code.
     // Use this instead.
@@ -96,7 +192,9 @@ impl GuiController {
                     .expect("At least one format should be supported")
             });
         tracing::info!("Using surface format {:?}", surface_format);
-        let size = window.inner_size();
+        let window_size = window.inner_size();
+        let surface_drawable = window_size.width > 0 && window_size.height > 0;
+        let size = PhysicalSize::new(window_size.width.max(1), window_size.height.max(1));
         surface.configure(
             &device,
             &wgpu::SurfaceConfiguration {
@@ -180,6 +278,8 @@ impl GuiController {
             repaint_after: Duration::ZERO,
             surface,
             surface_format,
+            surface_recovery: SurfaceRecovery::default(),
+            surface_drawable,
             movie_view_renderer,
             size,
             no_gui,
@@ -206,9 +306,28 @@ impl GuiController {
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
-        if size.width > 0 && size.height > 0 {
-            self.size = size;
-            self.reconfigure_surface();
+        if size.width == 0 || size.height == 0 {
+            self.surface_drawable = false;
+            return;
+        }
+        let changed = !self.surface_drawable || self.size != size;
+        self.surface_drawable = true;
+        if !changed && (self.surface_recovery.retry_at.is_some() || self.surface_recovery.stopped) {
+            return;
+        }
+        if changed {
+            self.surface_recovery.reset();
+        }
+        self.size = size;
+        self.reconfigure_surface();
+    }
+
+    /// Next delayed validation retry, for event-loop wake scheduling.
+    pub fn next_surface_retry(&self) -> Option<Instant> {
+        if self.surface_drawable && !self.surface_recovery.stopped {
+            self.surface_recovery.retry_at
+        } else {
+            None
         }
     }
 
@@ -318,6 +437,7 @@ impl GuiController {
     }
 
     pub fn render(&mut self, mut player: Option<MutexGuard<Player>>) {
+        if !self.surface_recovery.can_acquire(Instant::now(), self.surface_drawable) { return; }
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
             wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
@@ -338,6 +458,7 @@ impl GuiController {
                 // platform-specific reasons, wgpu bugs?).
                 // Testing on Vulkan shows that reconfiguring the surface works in that case.
                 tracing::warn!("Surface became unavailable: {:?}, reconfiguring", state);
+                self.surface_recovery.defer_pending_retry(Instant::now());
                 self.reconfigure_surface();
                 return;
             }
@@ -345,6 +466,7 @@ impl GuiController {
                 // Acquiring the frame took too long (a full second, as of wgpu 29).
                 // The best thing we can do is skip a frame and wait.
                 tracing::warn!("Surface acquisition timed out, skipping a frame");
+                self.surface_recovery.defer_pending_retry(Instant::now());
                 return;
             }
             wgpu::CurrentSurfaceTexture::Occluded => {
@@ -356,13 +478,25 @@ impl GuiController {
                 // Unlike `Timeout`, this returns immediately, so it would repeat
                 // at the movie's frame rate: keep it quiet, it's not an error.
                 tracing::trace!("Surface is occluded, skipping a frame");
+                self.surface_recovery.defer_pending_retry(Instant::now());
                 return;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                // Generic error, not much we can do.
-                panic!("wgpu: Acquiring a texture failed with a validation error");
+                match self.surface_recovery.on_validation(Instant::now(), self.surface_drawable) {
+                    SurfaceRecoveryAction::Reconfigure => {
+                        tracing::warn!("Surface acquisition Validation: size={}x{} format={:?} usage=RENDER_ATTACHMENT present_mode=default frame_latency=2; reconfiguring (attempt {}/{})",
+                            self.size.width, self.size.height, self.surface_format,
+                            self.surface_recovery.attempts, MAX_VALIDATION_RECOVERIES);
+                        self.reconfigure_surface();
+                    }
+                    SurfaceRecoveryAction::Stop => tracing::error!("Surface acquisition Validation remains unrecoverable after {} retries: size={}x{} format={:?}; suspending acquisition until resize",
+                        MAX_VALIDATION_RECOVERIES, self.size.width, self.size.height, self.surface_format),
+                    SurfaceRecoveryAction::Skip => {}
+                }
+                return;
             }
         };
+        self.surface_recovery.reset();
 
         #[cfg(feature = "tracy_images")]
         if player.is_none() {
@@ -527,7 +661,9 @@ impl GuiController {
     }
 
     pub fn needs_render(&self) -> bool {
-        Instant::now().duration_since(self.last_update) >= self.repaint_after
+        let now = Instant::now();
+        if !self.surface_recovery.can_acquire(now, self.surface_drawable) { return false; }
+        self.surface_recovery.retry_at.is_some() || now.duration_since(self.last_update) >= self.repaint_after
     }
 
     pub fn show_open_dialog(&mut self) {

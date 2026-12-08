@@ -12,6 +12,9 @@ pub enum Error {
     #[error("Unknown bitmap format")]
     UnknownType,
 
+    #[error("GPU readback failed: {0}")]
+    ReadbackFailed(String),
+
     #[error("Invalid ZLIB compression: {0}")]
     InvalidZlibCompression(std::io::Error),
 

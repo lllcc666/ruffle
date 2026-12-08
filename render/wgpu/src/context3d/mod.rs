@@ -25,6 +25,7 @@ use crate::utils::supported_sample_count;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use tracing::instrument;
 
 mod current_pipeline;
@@ -44,6 +45,7 @@ pub struct WgpuContext3D {
     // store an entire `Arc<Descriptors>` rather than wrapping the fields
     // we need in individual `Arc`s.
     descriptors: Arc<Descriptors>,
+    submit_cpu_us: Arc<AtomicU64>,
     profile: Context3DProfile,
 
     buffer_staging_belt: StagingBelt,
@@ -91,7 +93,7 @@ pub struct WgpuContext3D {
 }
 
 impl WgpuContext3D {
-    pub fn new(descriptors: Arc<Descriptors>, profile: Context3DProfile) -> Self {
+    pub(crate) fn new(descriptors: Arc<Descriptors>, profile: Context3DProfile, submit_cpu_us: Arc<AtomicU64>) -> Self {
         let make_dummy_handle = || {
             let texture_label = create_debug_label!("Render target texture");
             let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -118,6 +120,7 @@ impl WgpuContext3D {
                 view: dummy_texture.create_view(&Default::default()),
                 texture: dummy_texture,
                 copy_count: Cell::new(0),
+                _memory_charge: None,
             }))
         };
 
@@ -138,6 +141,7 @@ impl WgpuContext3D {
         Self {
             profile,
             descriptors,
+            submit_cpu_us,
             buffer_staging_belt,
             back_buffer_raw_texture_handle,
             front_buffer_raw_texture_handle,
@@ -664,6 +668,7 @@ impl Context3D for WgpuContext3D {
                         clamped_linear: Default::default(),
                         clamped_nearest: Default::default(),
                         copy_count: Cell::new(0),
+                        _memory_charge: None,
                     }));
                     self.front_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
                         view: self.front_buffer_resolve_texture_view.clone().unwrap(),
@@ -673,6 +678,7 @@ impl Context3D for WgpuContext3D {
                         clamped_linear: Default::default(),
                         clamped_nearest: Default::default(),
                         copy_count: Cell::new(0),
+                        _memory_charge: None,
                     }));
                 } else {
                     // In non-multisample mode, we don't have a separate resolve buffer,
@@ -686,6 +692,7 @@ impl Context3D for WgpuContext3D {
                         clamped_linear: Default::default(),
                         clamped_nearest: Default::default(),
                         copy_count: Cell::new(0),
+                        _memory_charge: None,
                     }));
                     self.front_buffer_raw_texture_handle = BitmapHandle(Arc::new(Texture {
                         view: self.front_buffer_texture_view.clone().unwrap(),
@@ -695,6 +702,7 @@ impl Context3D for WgpuContext3D {
                         clamped_linear: Default::default(),
                         clamped_nearest: Default::default(),
                         copy_count: Cell::new(0),
+                        _memory_charge: None,
                     }));
                     self.current_texture_resolve_view = None;
                 }
@@ -939,10 +947,10 @@ impl Context3D for WgpuContext3D {
                 // easily re-use it across multiple `DrawTriangles` calls.
                 drop(render_pass);
 
-                self.descriptors.queue.submit([
+                crate::timed_submit(&self.descriptors.queue, [
                     finished_buffer_command_encoder.finish(),
                     render_command_encoder.finish(),
-                ]);
+                ], &self.submit_cpu_us);
                 self.buffer_staging_belt.recall();
             }
 

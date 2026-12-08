@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory, Position=0)][ValidateSet('logs','test','build','deliver','install','verify','env','doctor')][string]$Command,
     [int]$Session=1, [switch]$AllSessions, [switch]$Json,
     [switch]$Core, [switch]$Audio, [switch]$Wgpu, [switch]$Dx12, [Alias('Host')][switch]$HostTests, [switch]$Scripts, [switch]$All,
-    [switch]$KeepOld, [switch]$Force, [switch]$RefreshEnv, [switch]$CheckReuse, [switch]$Refresh,
+    [switch]$KeepOld, [switch]$Force, [switch]$RefreshEnv, [switch]$CheckReuse, [switch]$Refresh, [switch]$Profile,
     [string]$RunId, [string]$Commit, [string]$DeliverName, [string]$RuntimeDir, [string]$ClientDir,
     [switch]$LocalBuild, [switch]$RunTests, [switch]$SkipTests, [switch]$VerifyGameInputs, [switch]$Clean, [switch]$KeepOldRuntimes,
     [string]$Kind, [string]$ArtifactPath, [string]$Repo, [string]$ArtifactName, [int]$Chunks,

@@ -25,19 +25,74 @@ pub struct BitmapCacheEntry {
     pub filters: Vec<Filter>,
 }
 
-/// Logical pool charges; these exclude live non-pooled resources and driver overhead.
-#[derive(Clone, Copy, Debug)]
+/// Logical resource charges, excluding driver overhead and GPU-in-flight references.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RenderMemoryStats {
     pub texture_cached_bytes: u64,
     pub texture_reserved_bytes: u64,
     pub readback_cached_bytes: u64,
     pub readback_reserved_bytes: u64,
+    /// Bitmap handles registered through the renderer, in logical bytes.
+    pub active_bitmap_bytes: Option<u64>,
+    /// Shape vertex and index buffers, in logical bytes.
+    pub active_shape_bytes: Option<u64>,
+    /// Borrowed pooled textures, excluding driver allocation overhead.
+    pub pool_active_bytes: Option<u64>,
+    /// Borrowed readback buffers, including unreserved buffers.
+    pub readback_active_bytes: Option<u64>,
+    /// Borrowed textures whose logical size cannot be calculated.
+    pub pool_active_unknown_items: u64,
+}
+
+/// CPU timings and logical allocation activity since the previous read.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderFrameBreakdown {
+    pub draw_commands_us: u64,
+    pub pool_maint_us: u64,
+    pub device_poll_us: u64,
+    /// Logical bytes requested from the texture pool, including reused entries.
+    pub transient_bytes: u64,
+    /// Tracked pooled and bitmap texture creations.
+    pub texture_creates: u32,
+    /// Tracked bitmap, chunk, and filter uploads; excludes other GPU upload paths.
+    pub upload_bytes: u64,
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::{RenderFrameBreakdown, RenderMemoryStats};
+
+    #[test]
+    fn memory_and_frame_statistics_default_to_empty() {
+        let memory = RenderMemoryStats::default();
+        assert_eq!(memory.pool_active_bytes, None);
+        assert_eq!(memory.readback_active_bytes, None);
+        assert_eq!(memory.pool_active_unknown_items, 0);
+        let frame = RenderFrameBreakdown::default();
+        assert_eq!((frame.draw_commands_us, frame.transient_bytes, frame.upload_bytes), (0, 0, 0));
+    }
 }
 
 pub trait RenderBackend: Any {
-    /// Pool charges if supported by this backend.
+    /// Resource charges if supported by this backend.
     fn memory_stats(&self) -> Option<RenderMemoryStats> {
         None
+    }
+
+    fn take_submit_cpu_us(&mut self) -> u64 {
+        0
+    }
+
+    fn take_frame_breakdown(&mut self) -> RenderFrameBreakdown {
+        RenderFrameBreakdown::default()
+    }
+
+    fn readback_bitmap(
+        &mut self,
+        _handle: &BitmapHandle,
+        _with_rgba: &mut dyn FnMut(&[u8], u32),
+    ) -> Result<(), Error> {
+        Err(Error::Unimplemented("readback_bitmap".into()))
     }
 
     fn viewport_dimensions(&self) -> ViewportDimensions;

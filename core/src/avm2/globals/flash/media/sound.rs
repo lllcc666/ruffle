@@ -292,13 +292,15 @@ pub fn load_compressed_data_from_byte_array<'gc>(
         Error::rust_error(format!("Failed to register sound from bytearray: {e:?}").into())
     })?;
 
+    activation.context.library.register_external_sound(this_object.downgrade(), handle);
+    this.set_sound(activation.context, handle, None);
+
     let progress_evt =
         EventObject::progress_event(activation, "progress", bytes.len(), bytes.len());
 
     Avm2::dispatch_event(activation.context, progress_evt, this_object);
 
     this.read_and_call_id3_event(activation, bytes);
-    this.set_sound(activation.context, handle, None);
 
     Ok(Value::Undefined)
 }

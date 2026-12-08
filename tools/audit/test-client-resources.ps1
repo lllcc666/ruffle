@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
-$fixture = Join-Path $repo 'build/fixture-client-resources'
+$fixture = Join-Path $PSScriptRoot '.fixture-client-resources'
 if (Test-Path -LiteralPath $fixture) { throw "Test directory already exists: $fixture" }
 New-Item -ItemType Directory -Path $fixture | Out-Null
 $child = $null

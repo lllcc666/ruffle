@@ -26,6 +26,28 @@ struct BlurUniform {
     last_weight: f32,
 }
 
+#[cfg(test)]
+mod pass_tests {
+    use super::effective_blur_pass_count;
+
+    #[test]
+    fn counts_only_effective_passes() {
+        assert_eq!(effective_blur_pass_count(0, 8.0, 8.0), 0);
+        assert_eq!(effective_blur_pass_count(2, 1.0, 0.0), 0);
+        assert_eq!(effective_blur_pass_count(1, 2.0, 1.0), 1);
+        assert_eq!(effective_blur_pass_count(2, 2.0, 1.0), 2);
+        assert_eq!(effective_blur_pass_count(2, 2.0, 2.0), 4);
+    }
+}
+
+fn effective_blur_pass_count(passes: usize, blur_x: f32, blur_y: f32) -> usize {
+    let axes = [blur_x, blur_y]
+        .into_iter()
+        .filter(|strength| strength.min(255.0) > 1.0)
+        .count();
+    passes.saturating_mul(axes)
+}
+
 pub struct BlurFilter {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
@@ -155,37 +177,21 @@ impl BlurFilter {
         source: &FilterSource,
         filter: &BlurFilterArgs,
     ) -> Option<CommandTarget> {
+        if effective_blur_pass_count(
+            filter.num_passes() as usize,
+            filter.blur_x.to_f32(),
+            filter.blur_y.to_f32(),
+        ) == 0 {
+            return None;
+        }
         let sample_count = source.texture.sample_count();
         let format = source.texture.format();
         let pipeline = self.pipeline(descriptors, sample_count);
+        // A second target is only needed after the first effective pass.
+        let mut flip: Option<CommandTarget> = None;
+        let mut flop: Option<CommandTarget> = None;
 
-        let mut flip = CommandTarget::new(
-            descriptors,
-            texture_pool,
-            wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
-                depth_or_array_layers: 1,
-            },
-            format,
-            sample_count,
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            draw_encoder,
-        );
-        let mut flop = CommandTarget::new(
-            descriptors,
-            texture_pool,
-            wgpu::Extent3d {
-                width: source.size.0,
-                height: source.size.1,
-                depth_or_array_layers: 1,
-            },
-            format,
-            sample_count,
-            RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
-            draw_encoder,
-        );
-
+        texture_pool.note_upload_bytes(self.vertices_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));
@@ -217,13 +223,13 @@ impl BlurFilter {
                     )
                 } else {
                     (
-                        flip.color_view(),
+                        flip.as_ref().expect("previous blur pass has a target").color_view(),
                         descriptors
                             .quad
                             .vertex_buffer
                             .slice(descriptors.quad.vertices_filter.clone()),
-                        flip.width() as f32,
-                        flip.height() as f32,
+                        flip.as_ref().expect("previous blur pass has a target").width() as f32,
+                        flip.as_ref().expect("previous blur pass has a target").height() as f32,
                     )
                 };
 
@@ -266,15 +272,29 @@ impl BlurFilter {
                     last_offset,
                     last_weight,
                 };
+                texture_pool.note_upload_bytes(self.uniform_size.get());
                 staging_belt
                     .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
                     .copy_from_slice(bytemuck::cast_slice(&[uniform]));
 
+                let destination = flop.get_or_insert_with(|| CommandTarget::new(
+                    descriptors,
+                    texture_pool,
+                    wgpu::Extent3d {
+                        width: source.size.0,
+                        height: source.size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    format,
+                    sample_count,
+                    RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
+                    draw_encoder,
+                ));
                 self.render_with_uniform_buffers(
                     descriptors,
                     draw_encoder,
                     pipeline,
-                    &flop,
+                    destination,
                     previous_view,
                     previous_vertices,
                 );
@@ -283,12 +303,7 @@ impl BlurFilter {
             }
         }
 
-        if first {
-            // Nothing happened, don't return an empty unused texture
-            None
-        } else {
-            Some(flip)
-        }
+        flip
     }
 
     fn render_with_uniform_buffers(

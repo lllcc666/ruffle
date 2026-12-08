@@ -4,6 +4,7 @@ use crate::utils::{BufferDimensions, remove_srgb};
 use ruffle_render::bitmap::PixelRegion;
 use std::fmt::Debug;
 use std::ops::Deref;
+use std::sync::atomic::AtomicU64;
 use tracing::instrument;
 
 pub trait RenderTargetFrame: Debug {
@@ -35,6 +36,13 @@ pub trait RenderTarget: Debug + 'static {
         command_buffers: I,
         frame: Self::Frame,
     ) -> wgpu::SubmissionIndex;
+
+    fn submit_timed<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self, device: &wgpu::Device, queue: &wgpu::Queue,
+        command_buffers: I, frame: Self::Frame, _counter: &AtomicU64,
+    ) -> wgpu::SubmissionIndex {
+        self.submit(device, queue, command_buffers, frame)
+    }
 }
 
 #[derive(Debug)]
@@ -161,7 +169,14 @@ impl RenderTarget for SwapChainTarget {
         command_buffers: I,
         frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
-        let index = queue.submit(command_buffers);
+        self.submit_timed(_device, queue, command_buffers, frame, &AtomicU64::new(0))
+    }
+
+    fn submit_timed<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self, _device: &wgpu::Device, queue: &wgpu::Queue,
+        command_buffers: I, frame: Self::Frame, counter: &AtomicU64,
+    ) -> wgpu::SubmissionIndex {
+        let index = crate::timed_submit(queue, command_buffers, counter);
         queue.present(frame.texture);
         index
     }
@@ -305,6 +320,13 @@ impl RenderTarget for TextureTarget {
         command_buffers: I,
         _frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
+        self.submit_timed(device, queue, command_buffers, _frame, &AtomicU64::new(0))
+    }
+
+    fn submit_timed<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self, device: &wgpu::Device, queue: &wgpu::Queue,
+        command_buffers: I, _frame: Self::Frame, counter: &AtomicU64,
+    ) -> wgpu::SubmissionIndex {
         if let Some(TextureBufferInfo { buffer, copy_area }) = &self.buffer {
             let label = create_debug_label!("Render target transfer encoder");
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -336,9 +358,9 @@ impl RenderTarget for TextureTarget {
                     depth_or_array_layers: 1,
                 },
             );
-            queue.submit(command_buffers.into_iter().chain(Some(encoder.finish())))
+            crate::timed_submit(queue, command_buffers.into_iter().chain(Some(encoder.finish())), counter)
         } else {
-            queue.submit(command_buffers)
+            crate::timed_submit(queue, command_buffers, counter)
         }
     }
 }

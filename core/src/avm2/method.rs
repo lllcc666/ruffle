@@ -7,16 +7,18 @@ use crate::avm2::error::{
     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
 };
 use crate::avm2::function::FunctionArgs;
-use crate::avm2::object::ClassObject;
+use crate::avm2::object::{ClassObject, FunctionObject, FunctionObjectWeak};
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::value::{Value, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
 use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
 use gc_arena::barrier::{Write, unlock};
-use gc_arena::lock::OnceLock;
-use gc_arena::{Collect, Gc};
+use gc_arena::lock::{OnceLock, RefLock};
+use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use swf::avm2::types::{
     AbcFile, Index, Method as AbcMethod, MethodBody as AbcMethodBody,
@@ -127,6 +129,11 @@ struct MethodData<'gc> {
 
     /// The class that this method is bound to.
     association: OnceLock<MethodAssociation<'gc>>,
+    primitive_bound_methods: RefLock<HashMap<(u8, u64, u32), FunctionObjectWeak<'gc>>>,
+    #[collect(require_static)]
+    primitive_cache_writes: Cell<u8>,
+    #[collect(require_static)]
+    profile_id: Cell<u64>,
 
     /// Whether or not this method was declared as a free-standing function.
     ///
@@ -155,7 +162,61 @@ impl core::fmt::Debug for Method<'_> {
     }
 }
 
+fn primitive_key(value: Value<'_>) -> Option<(u8, u64, u32)> {
+    match value {
+        Value::Bool(value) => Some((0, value as u64, 0)),
+        Value::Integer(value) => Some((1, value as u32 as u64, 0)),
+        Value::Number(value) => Some((2, value.to_bits(), 0)),
+        Value::String(value) => {
+            let string = value.as_wstr();
+            let metadata = string.len() as u32 | ((string.is_wide() as u32) << 31);
+            Some((3, string as *const _ as *const () as usize as u64, metadata))
+        }
+        _ => None,
+    }
+}
+
+fn same_primitive<'gc>(a: Value<'gc>, b: Value<'gc>) -> bool {
+    match (a, b) {
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Integer(a), Value::Integer(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+        (Value::String(a), Value::String(b)) => AvmString::ptr_eq(&a, &b),
+        _ => false,
+    }
+}
+
 impl<'gc> Method<'gc> {
+    pub(super) fn profile_id(self) -> u64 {
+        let current = self.0.profile_id.get();
+        if current != 0 { return current; }
+        let id = crate::avm2::profiler::next_method_id();
+        self.0.profile_id.set(id);
+        id
+    }
+
+    pub(super) fn primitive_bound_method(self, receiver: Value<'gc>, mc: &Mutation<'gc>) -> Option<FunctionObject<'gc>> {
+        let key = primitive_key(receiver)?;
+        let weak = *self.0.primitive_bound_methods.borrow().get(&key)?;
+        let function = FunctionObject(weak.0.upgrade(mc)?);
+        function.executable().bound_receiver().filter(|bound| same_primitive(*bound, receiver))?;
+        Some(function)
+    }
+
+    pub(super) fn cache_primitive_bound_method(self, receiver: Value<'gc>, function: FunctionObject<'gc>, mc: &Mutation<'gc>) {
+        if let Some(key) = primitive_key(receiver) {
+            let mut cache = unlock!(Gc::write(mc, self.0), MethodData, primitive_bound_methods).borrow_mut();
+            let writes = self.0.primitive_cache_writes.get() + 1;
+            if writes == 64 {
+                cache.retain(|_, weak| weak.0.upgrade(mc).is_some());
+                self.0.primitive_cache_writes.set(0);
+            } else {
+                self.0.primitive_cache_writes.set(writes);
+            }
+            cache.insert(key, FunctionObjectWeak(Gc::downgrade(function.0)));
+        }
+    }
+
     /// Construct a `Method` from an `AbcFile` and method index.
     pub fn from_method_index(
         txunit: TranslationUnit<'gc>,
@@ -231,6 +292,9 @@ impl<'gc> Method<'gc> {
                 return_type,
                 resolved_info: OnceLock::new(),
                 association: OnceLock::new(),
+                primitive_bound_methods: RefLock::new(HashMap::new()),
+                primitive_cache_writes: Cell::new(0),
+                profile_id: Cell::new(0),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
             },
@@ -631,6 +695,34 @@ fn resolve_return_type<'gc>(
 }
 
 #[cfg(test)]
+pub(super) fn test_method<'gc>(mc: &Mutation<'gc>) -> Method<'gc> {
+    use crate::avm2::domain::Domain;
+    use crate::tag_utils::{SwfMovie, SwfMovieData};
+    use swf::avm2::types::ConstantPool;
+
+    let domain = Domain::uninitialized_domain(mc, None);
+    let abc = AbcFile {
+        major_version: 46, minor_version: 16,
+        constant_pool: ConstantPool {
+            ints: Vec::new(), uints: Vec::new(), doubles: Vec::new(), strings: Vec::new(),
+            namespaces: Vec::new(), namespace_sets: Vec::new(), multinames: Vec::new(),
+        },
+        methods: Vec::new(), metadata: Vec::new(), instances: Vec::new(),
+        classes: Vec::new(), scripts: Vec::new(), method_bodies: Vec::new(),
+    };
+    let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+    let txunit = TranslationUnit::from_abc(abc, domain, None, movie, mc);
+    Method(Gc::new(mc, MethodData {
+        txunit, abc: txunit.abc(), abc_method: 0, abc_method_body: None,
+        method_kind: MethodKind::Bytecode { verified_info: OnceLock::new() },
+        signature: Vec::new(), return_type: None, resolved_info: OnceLock::new(),
+        association: OnceLock::new(), primitive_bound_methods: RefLock::new(HashMap::new()),
+        primitive_cache_writes: Cell::new(0), profile_id: Cell::new(0),
+        is_function: false, is_unchecked: false,
+    }))
+}
+
+#[cfg(test)]
 mod frame_goto_reentry_tests {
     use super::*;
     use crate::avm2::object::FunctionObject;
@@ -687,6 +779,9 @@ mod frame_goto_reentry_tests {
                 return_type: None,
                 resolved_info: OnceLock::new(),
                 association: OnceLock::new(),
+                primitive_bound_methods: RefLock::new(HashMap::new()),
+                primitive_cache_writes: Cell::new(0),
+                profile_id: Cell::new(0),
                 is_function: true,
                 is_unchecked: true,
             }));

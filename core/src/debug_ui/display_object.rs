@@ -1010,6 +1010,7 @@ impl DisplayObjectWindow {
                         "GPU Modified ({},{} to {},{})",
                         region.x_min, region.y_min, region.x_max, region.y_max
                     )),
+                    DirtyState::ReadbackFailed(_, _) => ui.label("Readback Failed"),
                 };
                 ui.end_row();
             });

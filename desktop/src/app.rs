@@ -488,7 +488,7 @@ impl MainWindow {
         {
             player.render();
         }
-        if player_needs_render || self.gui.needs_render() {
+        if !self.minimized && !self.occluded && (player_needs_render || self.gui.needs_render()) {
             self.gui.window().request_redraw();
         }
     }
@@ -496,6 +496,7 @@ impl MainWindow {
 
 pub struct App {
     main_window: Option<MainWindow>,
+    startup_error: Option<Error>,
     runtime: Option<tokio::runtime::Runtime>,
     gilrs: Option<Gilrs>,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
@@ -515,8 +516,17 @@ impl App {
     pub fn new(preferences: GlobalPreferences) -> Result<(Self, EventLoop<RuffleEvent>), Error> {
         let mut builder = EventLoop::with_user_event();
         #[cfg(target_os = "windows")]
-        if let Some(winit::raw_window_handle::RawWindowHandle::Win32(parent)) =
-            molehero_parent_window()
+        let host_parent = if std::env::var_os("MOLEHERO_PARENT_HWND").is_some() {
+            match molehero_parent_window() {
+                Some(parent) => Some(parent),
+                None => {
+                    tracing::error!("Invalid or unavailable MoleHero host window");
+                    return Err(anyhow::anyhow!("Invalid or unavailable MoleHero host window"));
+                }
+            }
+        } else { None };
+        #[cfg(target_os = "windows")]
+        if let Some(winit::raw_window_handle::RawWindowHandle::Win32(parent)) = host_parent
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 GetParent, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_APP,
@@ -525,8 +535,9 @@ impl App {
 
             let parent = parent.hwnd.get();
             builder.with_msg_hook(move |message| {
-                // Match the host's posted resize request and apply it on the
-                // window-owning thread. Host UI never waits for this dispatch.
+                // Winit supplies a valid MSG pointer only for this callback. The host
+                // keeps its parent HWND alive until this child process has exited.
+                // Apply the host's resize on the window-owning thread without blocking it.
                 let message = unsafe { &*message.cast::<MSG>() };
                 if message.message != WM_APP + 0x431
                     || message.wParam == 0
@@ -537,7 +548,7 @@ impl App {
                 {
                     return false;
                 }
-                unsafe {
+                let positioned = unsafe {
                     SetWindowPos(
                         message.hwnd,
                         std::ptr::null_mut(),
@@ -546,7 +557,10 @@ impl App {
                         message.wParam as i32,
                         message.lParam as i32,
                         SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
+                    )
+                };
+                if positioned == 0 {
+                    tracing::warn!("Could not resize the hosted window: {}", std::io::Error::last_os_error());
                 }
                 true
             });
@@ -567,6 +581,7 @@ impl App {
         Ok((
             Self {
                 main_window: None,
+                startup_error: None,
                 runtime: Some(runtime),
                 gilrs,
                 event_loop_proxy,
@@ -575,6 +590,10 @@ impl App {
             },
             event_loop,
         ))
+    }
+
+    pub(crate) fn take_startup_error(&mut self) -> Option<Error> {
+        self.startup_error.take()
     }
 }
 
@@ -599,7 +618,17 @@ impl ApplicationHandler<RuffleEvent> for App {
             let preferred_height = self.preferences.cli.height;
             let start_fullscreen = self.preferences.cli.fullscreen;
             #[cfg(target_os = "windows")]
-            let host_parent = if std::env::var_os("MOLEHERO_PARENT_HWND").is_some() { Some(molehero_parent_window().expect("Invalid MoleHero host window")) } else { None };
+            let host_parent = if std::env::var_os("MOLEHERO_PARENT_HWND").is_some() {
+                match molehero_parent_window() {
+                    Some(parent) => Some(parent),
+                    None => {
+                        tracing::error!("MoleHero host window became invalid during startup");
+                        self.startup_error = Some(anyhow::anyhow!("MoleHero host window became invalid during startup"));
+                        event_loop.exit();
+                        return;
+                    }
+                }
+            } else { None };
             #[cfg(not(target_os = "windows"))]
             let host_parent: Option<winit::raw_window_handle::RawWindowHandle> = None;
             let embedded = host_parent.is_some();
@@ -852,9 +881,12 @@ impl ApplicationHandler<RuffleEvent> for App {
             // only place where we're setting control flow, and events cancel wait.
             // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
             // timestamp in the past! Take that into consideration when changing this code.
-            if let Some(next_frame_time) = main_window.next_frame_time {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame_time));
-            }
+            let retry = main_window.gui.next_surface_retry().filter(|time| *time > Instant::now());
+            let next = match (main_window.next_frame_time, retry) {
+                (Some(frame), Some(retry)) => Some(frame.min(retry)),
+                (frame, retry) => frame.or(retry),
+            };
+            event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
     }
 

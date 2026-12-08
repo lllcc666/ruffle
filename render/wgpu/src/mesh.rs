@@ -21,6 +21,7 @@ pub struct Mesh {
     pub draws: Vec<Draw>,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+    pub(crate) _memory_charge: crate::MemoryCharge,
 }
 
 impl ShapeHandleImpl for Mesh {}

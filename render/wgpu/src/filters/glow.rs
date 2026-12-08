@@ -195,6 +195,7 @@ impl GlowFilter {
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
             draw_encoder,
         );
+        texture_pool.note_upload_bytes(self.uniform_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
             .copy_from_slice(bytemuck::cast_slice(&[GlowUniform {
@@ -209,6 +210,7 @@ impl GlowFilter {
                 knockout: if filter.is_knockout() { 1 } else { 0 },
                 composite_source: if filter.composite_source() { 1 } else { 0 },
             }]));
+        texture_pool.note_upload_bytes(self.vertices_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[

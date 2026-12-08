@@ -91,6 +91,11 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
         self.table.find(hash, |(k, _)| k == key).map(|(_, v)| v)
     }
 
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut DynamicProperty<V>> {
+        let hash = self.hash_key(key);
+        self.table.find_mut(hash, |(stored, _)| stored == key).map(|(_, value)| value)
+    }
+
     pub fn contains_key(&self, key: &K) -> bool {
         let hash = self.hash_key(key);
 
@@ -111,6 +116,15 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
 
     pub fn is_empty(&self) -> bool {
         self.table.is_empty()
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.table.len() == self.table.capacity()
+    }
+
+    pub(crate) fn reset_enumeration(&self) {
+        self.public_index.set(0);
+        self.real_index.set(0);
     }
 
     /// Gets the bucket index from the current public index.

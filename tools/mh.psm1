@@ -8,7 +8,7 @@ function Get-MhSha256([Parameter(Mandatory)][string]$Path) {
 }
 function Import-MhDevEnv {
     [CmdletBinding()]
-    param([switch]$Refresh)
+    param([switch]$Refresh, [string]$CacheDirectory)
     if (!$IsWindows) { throw 'The development environment requires Windows.' }
     $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
     if (![IO.File]::Exists($vswhere)) { throw 'vswhere.exe was not found.' }
@@ -16,7 +16,8 @@ function Import-MhDevEnv {
     if (!$? -or !$vs.Count) { throw 'Visual Studio 2022 C++ Build Tools not found.' }
     $vcvars = Join-Path $vs[0] 'VC/Auxiliary/Build/vcvars64.bat'
     if (![IO.File]::Exists($vcvars)) { throw "Missing vcvars64.bat: $vcvars" }
-    $cache = Join-Path $script:Repo 'build/.env-cache.json'
+    $cacheDirectory = if ($CacheDirectory) { [IO.Path]::GetFullPath($CacheDirectory) } else { Join-Path $script:Repo 'build' }
+    $cache = Join-Path $cacheDirectory '.env-cache.json'
     $rustup = 'D:\Rust\.cargo\bin\rustup.exe'
     $javaHome = $env:JAVA_HOME
     if (!$javaHome) {
@@ -53,9 +54,8 @@ function Import-MhDevEnv {
     $state = 'hit'
     if (!$cached) {
         $state = 'rebuilt'
-        $build = Join-Path $script:Repo 'build'
-        [void][IO.Directory]::CreateDirectory($build)
-        $commandFile = Join-Path $build '.mh-env-capture.cmd'
+        [void][IO.Directory]::CreateDirectory($cacheDirectory)
+        $commandFile = Join-Path $cacheDirectory '.mh-env-capture.cmd'
         $original = $env:Path
         $content = @('@echo off', 'chcp 65001 >nul', 'set "INCLUDE="', 'set "LIB="', 'set "LIBPATH="', 'set "VSCMD_VER="', 'set "__VSCMD_PREINIT_PATH="', ('call "{0}" >nul' -f $vcvars), 'if errorlevel 1 exit /b 1', 'set', '') -join ([string][char]13 + [char]10)
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes($content)
@@ -107,13 +107,14 @@ function Import-MhDevEnv {
     [pscustomobject]@{ Cache=$state; Vcvars=$vcvars; Java=$java; Rustup=$rustup; CachePath=$cache }
 }
 function Get-MhBuildFingerprint {
+    param([switch]$Profile, [string[]]$CargoFeatures = @())
     $files = foreach ($name in 'cl.exe','link.exe','lib.exe','rc.exe','java.exe','rustup.exe','rustc.exe','cargo.exe') {
         $command = Get-Command $name -CommandType Application -ErrorAction Stop | Select-Object -First 1
         $file = Get-Item -LiteralPath $command.Source
         [pscustomobject]@{ name=$name; path=$file.FullName; bytes=$file.Length; modified=$file.LastWriteTimeUtc.Ticks }
     }
     $variables = @(Get-ChildItem Env: | Where-Object { $_.Name -match '^(?i:RUST.*|CARGO_.*|CC.*|CXX.*|CL|_CL_|LINK|_LINK_|INCLUDE|LIB|LIBPATH|JAVA_HOME|WindowsSdk.*|VCTools.*|VCINSTALLDIR|SOURCE_DATE_EPOCH)$' } | Sort-Object Name | ForEach-Object { [pscustomobject]@{ name=$_.Name; value=$_.Value } })
-    $json = ConvertTo-Json -InputObject ([ordered]@{ version=1; files=@($files); variables=$variables }) -Depth 6 -Compress
+    $json = ConvertTo-Json -InputObject ([ordered]@{ version=2; files=@($files); variables=$variables; profile=[bool]$Profile; cargo_features=@($CargoFeatures) }) -Depth 6 -Compress
     $bytes = [Text.Encoding]::UTF8.GetBytes($json); $sha = [Security.Cryptography.SHA256]::Create()
     try { [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
 }
@@ -208,8 +209,14 @@ try {
                 foreach ($m in [regex]::Matches($safeLine, '\b([a-z_]+)=([^\s]+)')) { $fields[$m.Groups[1].Value] = $m.Groups[2].Value }
                 $s.memory.Add([pscustomobject]@{ time=$timeText; fields=$fields; line=$safeLine })
             }
-            if ($isSlow -and $line -match 'Slow frame:\s+total=([\d.]+)ms\s+update=([\d.]+)ms\s+render=([\d.]+)ms') {
-                $s.slow.Add([pscustomobject]@{ time=$timeText; total=[double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture); update=[double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture); render=[double]::Parse($Matches[3], [Globalization.CultureInfo]::InvariantCulture); line=$safeLine })
+            if ($isSlow) {
+                $slowMatch = [regex]::Match($safeLine, 'Slow frame:\s+total=(?<total>\d+(?:\.\d+)?)ms\s+update=(?<update>\d+(?:\.\d+)?)ms\s+render=(?<render>\d+(?:\.\d+)?)ms(?:\s+frames=(?<frames>\d+))?(?<breakdown>(?:\s+.*)?)$')
+                if ($slowMatch.Success) {
+                    $frames = if ($slowMatch.Groups['frames'].Success) { [long]$slowMatch.Groups['frames'].Value } else { $null }
+                    $breakdown = $slowMatch.Groups['breakdown'].Value.Trim()
+                    if (!$breakdown) { $breakdown = $null }
+                    $s.slow.Add([pscustomobject]@{ time=$timeText; total=[double]::Parse($slowMatch.Groups['total'].Value, [Globalization.CultureInfo]::InvariantCulture); update=[double]::Parse($slowMatch.Groups['update'].Value, [Globalization.CultureInfo]::InvariantCulture); render=[double]::Parse($slowMatch.Groups['render'].Value, [Globalization.CultureInfo]::InvariantCulture); frames=$frames; breakdown=$breakdown; line=$safeLine })
+                }
             }
             if ($isError) {
                 $template = $safeLine -replace '^\S+\s+ERROR\s+', '' -replace '(?i)https?://[^\s"''<>]+', '[URL]' -replace '\b\d+\b', '#'
@@ -219,32 +226,90 @@ try {
         }
     }
 } finally { $reader.Dispose() }
-$unknownPanics = 0
+# Legacy records have no escaping or unambiguous delimiter. Refuse attribution
+# when a nested header or multiple timestamps make a record ambiguous.
+$panicSummary = [pscustomobject]@{ unknown=0 }
+function Add-Panic([string]$epoch) {
+    $seconds = 0L
+    if (!$epoch -or ![long]::TryParse($epoch, [ref]$seconds)) { $panicSummary.unknown++; return }
+    try { $time = [DateTimeOffset]::FromUnixTimeSeconds($seconds) }
+    catch { $panicSummary.unknown++; return }
+    foreach ($s in $selected) { if ($time -ge $s.start -and ($null -eq $s.end -or $time -le $s.end)) { $s.panic_count++ } }
+}
+function Finish-LegacyPanic($record) {
+    if ($record.ambiguous -or $record.timestamps -ne 1) { Add-Panic $null }
+    else { Add-Panic $record.epoch }
+}
 if (Test-Path -LiteralPath $panicPath -PathType Leaf) {
-    $pending = $false
+    $legacyHeader = '^Game process \d+ panicked at (?:None|Some\(Location \{ file: "(?:[^"\\]|\\.)*", line: \d+, column: \d+ \}\))$|^thread(?: ''[^''\r\n]*'')? panicked at .+$'
+    $singleLine = '^\[molehero-panic\] pid=(?<pid>\d+) utc_epoch_seconds=(?<epoch>\d+) utc=(?<utc>\S+) local=(?<local>\S+) location=(?<location>.*?) message=(?<message>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")$'
+    $pending = $null
     foreach ($line in [IO.File]::ReadLines($panicPath)) {
-        if ($line -match '(?i)panicked at') { if ($pending) { $unknownPanics++ }; $pending = $true }
-        if ($line -match '^utc_epoch_seconds:\s*(\d+)') {
-            $time = [DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1])
-            foreach ($s in $selected) { if ($time -ge $s.start -and ($null -eq $s.end -or $time -le $s.end)) { $s.panic_count++ } }
-            $pending = $false
+        $single = [regex]::Match($line, $singleLine)
+        $isLegacyHeader = [regex]::IsMatch($line, $legacyHeader)
+        if ($single.Success -or $isLegacyHeader) {
+            if ($null -ne $pending) {
+                if ($pending.timestamps -gt 0 -or $pending.body -eq 0 -or $pending.lastBlank) {
+                    Finish-LegacyPanic $pending
+                    $pending = $null
+                } else {
+                    $pending.ambiguous = $true
+                    $pending.body++
+                    $pending.lastBlank = $false
+                    continue
+                }
+            }
+            if ($single.Success) {
+                $seconds = 0L
+                $utc = [DateTimeOffset]::MinValue; $local = [DateTimeOffset]::MinValue
+                $utcText = $single.Groups['utc'].Value; $localText = $single.Groups['local'].Value
+                $isoTime = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$'
+                $valid = [long]::TryParse($single.Groups['epoch'].Value, [ref]$seconds) -and
+                    $utcText -cmatch $isoTime -and $localText -cmatch $isoTime -and
+                    [DateTimeOffset]::TryParse($utcText, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$utc) -and
+                    [DateTimeOffset]::TryParse($localText, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$local)
+                if ($valid -and $utc.Offset -eq [TimeSpan]::Zero -and $utc.ToUnixTimeSeconds() -eq $seconds -and $utc -eq $local) { Add-Panic $single.Groups['epoch'].Value }
+                else { Add-Panic $null }
+            } else {
+                $pending = @{ body=0; lastBlank=$false; timestamps=0; epoch=$null; ambiguous=$false }
+            }
+            continue
+        }
+        if ($null -eq $pending) { continue }
+        $timestamp = [regex]::Match($line, '^utc_epoch_seconds:\s*(?<epoch>\d+|unavailable)\s*$')
+        if ($timestamp.Success) {
+            $pending.timestamps++
+            $pending.epoch = $timestamp.Groups['epoch'].Value
+            if ($pending.timestamps -gt 1) { $pending.ambiguous = $true }
+            $pending.lastBlank = $false
+        } elseif ($line.Trim().Length -eq 0) {
+            $pending.lastBlank = $true
+        } else {
+            if ($pending.timestamps -gt 0) { $pending.ambiguous = $true }
+            $pending.body++
+            $pending.lastBlank = $false
         }
     }
-    if ($pending) { $unknownPanics++ }
+    if ($null -ne $pending) { Finish-LegacyPanic $pending }
 }
+$unknownPanics = $panicSummary.unknown
 function Number($v) {
     if ($null -eq $v) { return $null }
-    $m = [regex]::Match([string]$v, '^(?:Some\()?(-?\d+(?:\.\d+)?)\)?$')
-    if ($m.Success) { return [double]::Parse($m.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture) }
+    $m = [regex]::Match([string]$v, '^(?:Some\((?<number>-?\d+(?:\.\d+)?)\)|(?<number>-?\d+(?:\.\d+)?))$')
+    if ($m.Success) {
+        $number = [decimal]0
+        if ([decimal]::TryParse($m.Groups['number'].Value, [Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$number)) { return $number }
+    }
     return $null
 }
 $results = foreach ($s in $selected) {
     $delta = @{}
-    foreach ($name in 'movies','audio_sounds','gc_objects','proc_private_mib','movies_swept','sounds_unloaded','gc_cycles') {
+    $memorySamples = @($s.memory | Sort-Object time)
+    foreach ($name in 'proc_private_mib','proc_ws_mib','rust_heap_mib','rust_heap_peak_mib','movies','audio_sounds','gc_objects','gc_cycles','movies_swept','sounds_unloaded','swf_bytes','bitmap_cpu_bytes','active_bitmap_bytes','active_shape_bytes','audio_bytes','evicted_shapes','evicted_bitmaps','evict_rej_cool','evict_rej_shape','evict_rej_shared','pool_cached_mib','pool_reserved_mib','pool_active_mib','readback_cached_mib','readback_reserved_mib','readback_mib','gc_total_kib') {
         $delta[$name] = $null
-        if ($s.memory.Count -ge 2) {
-            $a = Number $s.memory[0].fields[$name]; $b = Number $s.memory[$s.memory.Count - 1].fields[$name]
-            if ($null -ne $a -and $null -ne $b) { $delta[$name] = [Math]::Round($b - $a, 3) }
+        if ($memorySamples.Count -ge 2) {
+            $a = Number $memorySamples[0].fields[$name]; $b = Number $memorySamples[$memorySamples.Count - 1].fields[$name]
+            if ($null -ne $a -and $null -ne $b) { $delta[$name] = $b - $a }
         }
     }
     $errorRows = @($s.errors.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { [pscustomobject]@{ template=$_.Key; count=$_.Value } })
@@ -255,7 +320,7 @@ $results = foreach ($s in $selected) {
         runtime_sha256=$s.runtime_sha256; host=$s.host; start=$s.start.ToString('o')
         end=if ($s.end) { $s.end.ToString('o') } else { $null }; end_inferred=$s.end_inferred; exit_code=$s.exit_code
         panic_count=$s.panic_count; panic_without_timestamp=$unknownPanics; ambiguous_lines=$s.ambiguous_lines
-        memory=@($s.memory); memory_delta=$delta
+        memory=$memorySamples; memory_delta=$delta
         slow_count=$s.slow.Count; slow_max_ms=$max; slow_top10=@($s.slow | Sort-Object total -Descending | Select-Object -First 10)
         error_count=$errorCount; error_templates=$errorRows
     }
@@ -276,7 +341,7 @@ if ($Json) { ConvertTo-Json -InputObject @($results) -Depth 12 } else {
 
 function Invoke-MhLocalBuild {
 [CmdletBinding()]
-param([switch]$KeepOld, [switch]$Force, [switch]$RefreshEnv, [switch]$CheckReuse)
+param([switch]$KeepOld, [switch]$Force, [switch]$RefreshEnv, [switch]$CheckReuse, [switch]$Profile)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -290,7 +355,9 @@ $dirty = [bool](@(& git.exe -C $repo status --porcelain --untracked-files=normal
 if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect source status.' }
 $rustc = (& rustc.exe --version | Select-Object -First 1)
 if ($LASTEXITCODE -ne 0 -or -not $rustc) { throw 'Cannot identify rustc version.' }
-$buildFingerprint = Get-MhBuildFingerprint
+$cargoFeatures = @()
+if ($Profile) { $cargoFeatures += 'tracy_avm' }
+$buildFingerprint = Get-MhBuildFingerprint -Profile:$Profile -CargoFeatures $cargoFeatures
 $runtimeRoot = Join-Path $repo 'runtime/native'
 $runtimeDir = Join-Path $runtimeRoot "local-$short"
 $reused = !$Force -and (Test-MhRuntimeReuse -RuntimeDir $runtimeDir -Commit $commit -Dirty $dirty -Rustc $rustc -BuildFingerprint $buildFingerprint)
@@ -312,7 +379,9 @@ if ($reused) {
 }
 Push-Location -LiteralPath $repo
 try {
-    & cargo.exe build --locked --release --manifest-path Cargo.toml --package ruffle_desktop --bin ruffle_desktop --target x86_64-pc-windows-msvc
+    $cargoArgs = @('build', '--locked', '--release', '--manifest-path', 'Cargo.toml', '--package', 'ruffle_desktop', '--bin', 'ruffle_desktop', '--target', 'x86_64-pc-windows-msvc')
+    if ($cargoFeatures.Count) { $cargoArgs += '--features', ($cargoFeatures -join ',') }
+    & cargo.exe @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed: $LASTEXITCODE" }
 } finally { Pop-Location }
 $built = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/ruffle_desktop.exe'
@@ -326,6 +395,7 @@ $sha = Get-MhSha256 $runtime
 $bytes = (Get-Item -LiteralPath $runtime).Length
 $provenance = [ordered]@{
     source_mode = 'direct-local'; recipe_commit = $commit; source_dirty = $dirty
+    profile = [bool]$Profile; cargo_features = @($cargoFeatures)
     rustc_version = $rustc; build_fingerprint = $buildFingerprint; runtime_sha256 = $sha; built_at_utc = [DateTime]::UtcNow.ToString('o')
 }
 $provenance | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runtimeDir 'provenance.json') -Encoding utf8NoBOM
@@ -432,6 +502,7 @@ param(
     [string]$RuntimeDir = '',
     [string]$ClientDir = 'D:\new-molehero\Client',
     [switch]$LocalBuild,
+    [switch]$Profile,
     [switch]$RunTests,
     [switch]$SkipTests, # Compatibility: tests are skipped by default.
     [switch]$VerifyGameInputs,
@@ -442,6 +513,7 @@ $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $rtRoot = Join-Path $repo 'runtime/native'
 
+if ($Profile -and !$LocalBuild) { throw '-Profile requires -LocalBuild.' }
 if (!$DeliverName -and $LocalBuild) {
     $head = (& git.exe -C $repo rev-parse --verify HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { throw 'Cannot identify recipe commit.' }
@@ -455,7 +527,7 @@ if ($DeliverName) {
 if ($LocalBuild -and ($RunId -or $Commit -or $RuntimeDir)) { throw 'LocalBuild cannot be combined with RunId, Commit or RuntimeDir.' }
 if ($RunId -and $RuntimeDir) { throw 'Use either -RunId or -RuntimeDir.' }
 if ($LocalBuild) {
-    $p = @{}; if ($KeepOldRuntimes) { $p.KeepOld = $true }
+    $p = @{}; if ($KeepOldRuntimes) { $p.KeepOld = $true }; if ($Profile) { $p.Profile = $true }
     $inst = Invoke-MhLocalBuild @p
     $Commit = $inst.RecipeCommit; $RuntimeDir = $inst.RuntimeDir
 } elseif ($RunId) {

@@ -545,7 +545,7 @@ impl<'a> ShapeConverter<'a> {
             if path.segments.is_empty() {
                 continue;
             }
-            let style = unsafe { self.fill_styles.get_unchecked(i) };
+            let style = &self.fill_styles[i];
             self.commands.push(DrawPath::Fill {
                 style,
                 commands: path.to_draw_commands().collect(),
@@ -559,7 +559,7 @@ impl<'a> ShapeConverter<'a> {
         // a separate draw command.
         for (i, path) in self.strokes.iter_mut().enumerate() {
             debug_assert!(i < self.line_styles.len());
-            let style = unsafe { self.line_styles.get_unchecked(i) };
+            let style = &self.line_styles[i];
             for segment in &path.segments {
                 if segment.is_empty() {
                     continue;
@@ -1425,6 +1425,33 @@ mod tests {
             winding_rule: FillRule::EvenOdd,
         }];
         assert_eq!(commands, expected);
+    }
+
+    #[test]
+    fn new_style_layer_and_invalid_style_keep_order() {
+        let blue = FillStyle::Color(swf::Color { r: 0, g: 0, b: 255, a: 255 });
+        let shape = build_shape(vec![
+            ShapeRecord::StyleChange(Box::new(swf::StyleChangeData {
+                move_to: None, fill_style_0: None, fill_style_1: Some(1),
+                line_style: None, new_styles: None,
+            })),
+            ShapeRecord::StraightEdge { delta: PointDelta::from_pixels(10.0, 0.0) },
+            ShapeRecord::StyleChange(Box::new(swf::StyleChangeData {
+                move_to: None, fill_style_0: None, fill_style_1: Some(1),
+                line_style: None,
+                new_styles: Some(swf::ShapeStyles { fill_styles: vec![blue.clone()], line_styles: vec![] }),
+            })),
+            ShapeRecord::StraightEdge { delta: PointDelta::from_pixels(0.0, 10.0) },
+            ShapeRecord::StyleChange(Box::new(swf::StyleChangeData {
+                move_to: None, fill_style_0: None, fill_style_1: Some(99),
+                line_style: None, new_styles: None,
+            })),
+            ShapeRecord::StraightEdge { delta: PointDelta::from_pixels(1.0, 0.0) },
+        ]);
+        let paths = ShapeConverter::from_shape(&shape).into_commands();
+        assert_eq!(paths.len(), 2);
+        assert!(matches!(&paths[0], DrawPath::Fill { style, .. } if **style == FILL_STYLES[0]));
+        assert!(matches!(&paths[1], DrawPath::Fill { style, .. } if **style == blue));
     }
 
     /// A solid square with one edge flipped (fillstyle0 instead of fillstyle1).

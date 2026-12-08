@@ -13,7 +13,7 @@ use rfd::{
 use ruffle_core::backend::ui::{
     DialogResultFuture, FileDialogResult, FileDialogSelection, FileFilter, FontDefinition,
     FullscreenError, LanguageIdentifier, MouseCursor, MultiDialogResultFuture,
-    MultiFileDialogResult, UiBackend,
+    MultiFileDialogResult, ProcessMemoryStats, UiBackend,
 };
 use ruffle_core::font::{FontAtlases, FontFileData, FontQuery};
 use std::fs::File;
@@ -233,6 +233,17 @@ impl DesktopUiBackend {
 }
 
 impl UiBackend for DesktopUiBackend {
+    fn process_memory_stats(&self) -> Option<ProcessMemoryStats> {
+        let (private_bytes, working_set_bytes) = self.process_memory_bytes()?;
+        let (rust_heap_live_bytes, rust_heap_peak_bytes) = crate::rust_heap_stats();
+        Some(ProcessMemoryStats {
+            private_bytes,
+            working_set_bytes,
+            rust_heap_live_bytes: Some(rust_heap_live_bytes),
+            rust_heap_peak_bytes: Some(rust_heap_peak_bytes),
+        })
+    }
+
     #[cfg(windows)]
     fn process_memory_bytes(&self) -> Option<(u64, u64)> {
         use windows_sys::Win32::System::ProcessStatus::{
@@ -386,48 +397,9 @@ impl UiBackend for DesktopUiBackend {
                 ..Default::default()
             };
             self.font_database.query(&query)
-        })
-        // The game's SWFs ask for families that this machine does not have: "HarmonyOS Sans SC
-        // Regular", "HarmonyOS Sans SC Bold" and "Arial Bold" are all requested by name and
-        // none of them resolve, which left those labels with no glyphs at all - the chat
-        // panel, the pet page and the toolbar tooltips rendered as blank boxes. Flash still
-        // draws such text with a face it can use, so fall back here as well.
-        //
-        // The fallback deliberately prefers a CJK face. Resolving to a generic latin
-        // sans-serif instead gives the Latin text a face but leaves Chinese characters
-        // without glyphs, which is why the earlier wording of this patch broke the chat
-        // font. The requested name is kept as the descriptor, so later lookups hit the
-        // cache instead of repeating this search.
-        .or_else(|| {
-            const CJK_FALLBACKS: &[&str] = &[
-                "Microsoft YaHei",
-                "微软雅黑",
-                "SimSun",
-                "宋体",
-                "SimHei",
-                "黑体",
-                "Noto Sans CJK SC",
-                "Source Han Sans SC",
-                "DengXian",
-                "等线",
-            ];
-            for candidate in CJK_FALLBACKS {
-                let query = fontdb::Query {
-                    families: &[Family::Name(candidate)],
-                    weight,
-                    style,
-                    ..Default::default()
-                };
-                if let Some(id) = self.font_database.query(&query) {
-                    tracing::info!(
-                        "Device font \"{name}\" is not installed; using \"{candidate}\" instead"
-                    );
-                    return Some(id);
-                }
-            }
-            tracing::warn!("Device font \"{name}\" and every CJK fallback are unavailable");
-            None
         });
+        // Missing families must remain unresolved so layout can try the next
+        // requested family before selecting its explicit default/CJK fallback.
 
         // It'd be nice if we can get the full list of candidates... Feature request?
         if let Some(id) = id

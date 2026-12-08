@@ -1,5 +1,6 @@
 use crate::avm1::{PropertyMap as Avm1PropertyMap, PropertyMap};
 use crate::avm2::Domain as Avm2Domain;
+use crate::avm2::object::WeakObject;
 use crate::backend::audio::{AudioBackend, SoundHandle};
 use crate::character::Character;
 
@@ -16,8 +17,8 @@ use ruffle_wstr::{WStr, WString};
 use crate::backend::ui::{FontDefinition, UiBackend};
 use crate::font::DefaultFont;
 use fnv::{FnvHashMap, FnvHashSet};
-use std::cell::{Ref, RefCell, RefMut};
-use std::collections::HashMap;
+use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 pub type MovieLibraryGc<'gc> = Gc<'gc, RefLock<MovieLibrary<'gc>>>;
@@ -30,6 +31,10 @@ type OwnedSounds = Rc<RefCell<Vec<SoundHandle>>>;
 pub struct MovieLibrary<'gc> {
     swf: SwfMovie<'gc>,
     characters: HashMap<CharacterId, Character<'gc>>,
+    #[collect(require_static)]
+    cold_resources: Vec<CharacterId>,
+    #[collect(require_static)]
+    resource_frame: Rc<Cell<u64>>,
     export_characters: Avm1PropertyMap<'gc, CharacterId>,
     imported_assets: HashMap<AvmString<'gc>, CharacterId>,
     #[collect(require_static)]
@@ -43,10 +48,12 @@ pub struct MovieLibrary<'gc> {
 }
 
 impl<'gc> MovieLibrary<'gc> {
-    fn new(swf: SwfMovie<'gc>, owned_sounds: OwnedSounds) -> Self {
+    fn new(swf: SwfMovie<'gc>, owned_sounds: OwnedSounds, resource_frame: Rc<Cell<u64>>) -> Self {
         Self {
             swf,
             characters: HashMap::new(),
+            cold_resources: Vec::new(),
+            resource_frame,
             imported_assets: HashMap::new(),
             export_characters: Avm1PropertyMap::new(),
             jpeg_tables: None,
@@ -88,6 +95,9 @@ impl<'gc> MovieLibrary<'gc> {
                     self.imported_movies.push(source);
                 } else if let Character::Sound(sound) = character {
                     self.owned_sounds.borrow_mut().push(sound);
+                }
+                if matches!(character, Character::Graphic(_) | Character::Bitmap(_)) {
+                    self.cold_resources.push(id);
                 }
                 e.insert(character);
                 true
@@ -324,7 +334,8 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
             return None;
         };
 
-        match bitmap.bitmap_handle(backend) {
+        bitmap.mark_shape_fill();
+        match bitmap.bitmap_handle_at(backend, self.library.resource_frame.get()) {
             Ok(handle) => Some(handle),
             Err(e) => {
                 tracing::error!("Failed to register bitmap character {id}: {e}");
@@ -343,10 +354,18 @@ struct MovieLibraryEntry<'gc> {
     owned_sounds: OwnedSounds,
 }
 
+#[derive(Collect)]
+#[collect(no_drop)]
+struct ExternalSoundEntry<'gc> {
+    owner: WeakObject<'gc>,
+    #[collect(require_static)]
+    handle: SoundHandle,
+}
+
 /// The index never keeps a movie or its library alive.
 #[derive(Collect, Default)]
 #[collect(no_drop)]
-struct MovieLibraries<'gc>(Vec<MovieLibraryEntry<'gc>>);
+struct MovieLibraries<'gc>(VecDeque<MovieLibraryEntry<'gc>>);
 
 impl<'gc> MovieLibraries<'gc> {
     fn get(&self, movie: SwfMovie<'gc>, mc: &Mutation<'gc>) -> Option<MovieLibraryGc<'gc>> {
@@ -359,19 +378,63 @@ impl<'gc> MovieLibraries<'gc> {
         })
     }
 
-    fn get_or_insert(&mut self, movie: SwfMovie<'gc>, mc: &Mutation<'gc>) -> MovieLibraryGc<'gc> {
+    fn get_or_insert(&mut self, movie: SwfMovie<'gc>, mc: &Mutation<'gc>, resource_frame: Rc<Cell<u64>>) -> MovieLibraryGc<'gc> {
         if let Some(library) = self.get(movie, mc) {
             return library;
         }
         let owned_sounds = Rc::new(RefCell::new(Vec::new()));
-        let library = Gc::new(mc, RefLock::new(MovieLibrary::new(movie, owned_sounds.clone())));
+        let library = Gc::new(mc, RefLock::new(MovieLibrary::new(movie, owned_sounds.clone(), resource_frame)));
         movie.set_library_anchor(mc, unsize!(library => dyn gc_arena::collect::DynCollect<'gc>));
-        self.0.push(MovieLibraryEntry {
+        self.0.push_back(MovieLibraryEntry {
             movie: movie.downgrade(),
             library: Gc::downgrade(library),
             owned_sounds,
         });
         library
+    }
+}
+
+/// Cumulative outcomes of bitmap eviction scans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvictionRejectStats {
+    pub cooldown: u64,
+    pub shape_fill: u64,
+    pub shared_handle: u64,
+    pub unloaded: u64,
+    pub scans: u64,
+}
+
+impl EvictionRejectStats {
+    fn record(&mut self, outcome: crate::character::BitmapEvictionOutcome) {
+        use crate::character::BitmapEvictionOutcome;
+        self.scans = self.scans.saturating_add(1);
+        let counter = match outcome {
+            BitmapEvictionOutcome::Evicted => None,
+            BitmapEvictionOutcome::Cooldown => Some(&mut self.cooldown),
+            BitmapEvictionOutcome::ShapeFill => Some(&mut self.shape_fill),
+            BitmapEvictionOutcome::SharedHandle => Some(&mut self.shared_handle),
+            BitmapEvictionOutcome::Unloaded => Some(&mut self.unloaded),
+        };
+        if let Some(counter) = counter {
+            *counter = counter.saturating_add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod eviction_reject_stats_tests {
+    use super::EvictionRejectStats;
+    use crate::character::BitmapEvictionOutcome;
+
+    #[test]
+    fn every_scan_records_one_outcome() {
+        let mut stats = EvictionRejectStats::default();
+        for outcome in [BitmapEvictionOutcome::Evicted, BitmapEvictionOutcome::Cooldown,
+            BitmapEvictionOutcome::ShapeFill, BitmapEvictionOutcome::SharedHandle,
+            BitmapEvictionOutcome::Unloaded] {
+            stats.record(outcome);
+        }
+        assert_eq!(stats, EvictionRejectStats { scans: 5, cooldown: 1, shape_fill: 1, shared_handle: 1, unloaded: 1 });
     }
 }
 
@@ -381,6 +444,18 @@ impl<'gc> MovieLibraries<'gc> {
 pub struct Library<'gc> {
     /// All the movie libraries.
     movie_libraries: MovieLibraries<'gc>,
+    #[collect(require_static)]
+    resource_frame: Rc<Cell<u64>>,
+    cold_scan_movie: usize,
+    cold_scan_item: usize,
+    cold_scan_bitmaps: bool,
+    #[collect(require_static)]
+    eviction_reject_stats: EvictionRejectStats,
+
+    /// Sounds registered independently of a movie, owned by AVM2 objects.
+    external_sounds: VecDeque<ExternalSoundEntry<'gc>>,
+    #[collect(require_static)]
+    pending_sound_unloads: VecDeque<SoundHandle>,
 
     /// The player root is retained even before its display objects are created.
     root_library: Option<MovieLibraryGc<'gc>>,
@@ -415,6 +490,13 @@ impl<'gc> Library<'gc> {
     pub fn empty() -> Self {
         Self {
             movie_libraries: MovieLibraries::default(),
+            resource_frame: Rc::new(Cell::new(0)),
+            cold_scan_movie: 0,
+            cold_scan_item: 0,
+            cold_scan_bitmaps: false,
+            eviction_reject_stats: EvictionRejectStats::default(),
+            external_sounds: VecDeque::new(),
+            pending_sound_unloads: VecDeque::new(),
             root_library: None,
             global_font_movies: Vec::new(),
             device_fonts: Default::default(),
@@ -439,37 +521,149 @@ impl<'gc> Library<'gc> {
         movie: SwfMovie<'gc>,
         mc: &Mutation<'gc>,
     ) -> RefMut<'gc, MovieLibrary<'gc>> {
-        self.movie_libraries.get_or_insert(movie, mc).borrow_mut(mc)
+        self.movie_libraries.get_or_insert(movie, mc, Rc::clone(&self.resource_frame)).borrow_mut(mc)
     }
 
     pub fn set_root_movie(&mut self, movie: SwfMovie<'gc>, mc: &Mutation<'gc>) {
-        self.root_library = Some(self.movie_libraries.get_or_insert(movie, mc));
+        self.root_library = Some(self.movie_libraries.get_or_insert(movie, mc, Rc::clone(&self.resource_frame)));
     }
 
     pub fn known_movies(&self, mc: &Mutation<'gc>) -> Vec<SwfMovie<'gc>> {
         self.movie_libraries.0.iter().filter_map(|entry| entry.movie.upgrade(mc)).collect()
     }
 
-    /// Unload sounds only after their owning library is no longer reachable.
+    /// Update before every render so cache hits record the current frame.
+    pub fn set_resource_frame(&self, current_frame: u64) {
+        self.resource_frame.set(current_frame);
+    }
+
+    pub fn resource_frame(&self) -> u64 {
+        self.resource_frame.get()
+    }
+
+    fn advance_cold_movie(&mut self) {
+        self.cold_scan_item = 0;
+        self.cold_scan_movie += 1;
+        if self.cold_scan_movie >= self.movie_libraries.0.len() {
+            self.cold_scan_movie = 0;
+            self.cold_scan_bitmaps = !self.cold_scan_bitmaps;
+        }
+    }
+
+    /// Return cumulative bitmap scan and rejection counts.
+    pub fn eviction_reject_stats(&self) -> EvictionRejectStats {
+        self.eviction_reject_stats
+    }
+
+    /// Inspect at most max_items entries. Shape and bitmap passes alternate.
+    pub fn evict_cold_resources_step(
+        &mut self,
+        mc: &Mutation<'gc>,
+        current_frame: u64,
+        cold_frames: u64,
+        max_items: usize,
+    ) -> (usize, usize) {
+        self.set_resource_frame(current_frame);
+        let min_frame = current_frame.saturating_sub(cold_frames);
+        let mut meshes = 0;
+        let mut bitmaps = 0;
+        for _ in 0..max_items {
+            if self.movie_libraries.0.is_empty() { break; }
+            if self.cold_scan_movie >= self.movie_libraries.0.len() {
+                self.cold_scan_movie = 0;
+                self.cold_scan_item = 0;
+                self.cold_scan_bitmaps = false;
+            }
+            let candidate = self.movie_libraries.0[self.cold_scan_movie].library.upgrade(mc)
+                .map(|library| {
+                    let library = library.borrow();
+                    let count = library.cold_resources.len();
+                    let character = library.cold_resources.get(self.cold_scan_item)
+                        .and_then(|id| library.characters.get(id)).copied();
+                    (count, character)
+                });
+            let Some((count, character)) = candidate else {
+                self.advance_cold_movie();
+                continue;
+            };
+            if let Some(character) = character {
+                match character {
+                    Character::Graphic(graphic) if !self.cold_scan_bitmaps => {
+                        meshes += graphic.evict_cold_shapes(min_frame);
+                    }
+                    Character::Bitmap(bitmap) if self.cold_scan_bitmaps => {
+                        use crate::character::BitmapEvictionOutcome;
+                        let outcome = bitmap.try_evict_if_cold_with_reason(min_frame);
+                        self.eviction_reject_stats.record(outcome);
+                        bitmaps += usize::from(outcome == BitmapEvictionOutcome::Evicted);
+                    }
+                    _ => {}
+                }
+            }
+            self.cold_scan_item += 1;
+            if self.cold_scan_item >= count { self.advance_cold_movie(); }
+        }
+        (meshes, bitmaps)
+    }
+
+    /// Track a sound registered outside a movie library without retaining its owner.
+    pub fn register_external_sound(&mut self, owner: WeakObject<'gc>, handle: SoundHandle) {
+        self.external_sounds.push_back(ExternalSoundEntry { owner, handle });
+    }
+
+    /// Process a bounded number of owners and sound unloads.
+    /// A mutation context is required to upgrade GC weak references safely.
+    pub fn sweep_dead_libraries_step(
+        &mut self,
+        mc: &Mutation<'gc>,
+        audio: &mut dyn AudioBackend,
+        max_libraries: usize,
+        max_external_sounds: usize,
+        max_sound_unloads: usize,
+    ) -> (usize, usize) {
+        let mut movies = 0;
+        for _ in 0..max_libraries.min(self.movie_libraries.0.len()) {
+            let entry = self.movie_libraries.0.pop_front().expect("length checked");
+            if entry.library.upgrade(mc).is_some() {
+                self.movie_libraries.0.push_back(entry);
+            } else {
+                movies += 1;
+                self.pending_sound_unloads.extend(entry.owned_sounds.borrow_mut().drain(..));
+            }
+        }
+        for _ in 0..max_external_sounds.min(self.external_sounds.len()) {
+            let entry = self.external_sounds.pop_front().expect("length checked");
+            if entry.owner.upgrade(mc).is_some() {
+                self.external_sounds.push_back(entry);
+            } else {
+                self.pending_sound_unloads.push_back(entry.handle);
+            }
+        }
+        let mut sounds = 0;
+        for _ in 0..max_sound_unloads {
+            let Some(handle) = self.pending_sound_unloads.pop_front() else { break };
+            audio.unload_sound(handle);
+            sounds += 1;
+        }
+        (movies, sounds)
+    }
+
+    /// Compatibility wrapper that processes all currently tracked owners.
     pub fn sweep_dead_libraries(
         &mut self,
         mc: &Mutation<'gc>,
         audio: &mut dyn AudioBackend,
     ) -> (usize, usize) {
-        let mut movies = 0;
-        let mut sounds = 0;
-        self.movie_libraries.0.retain(|entry| {
-            if entry.library.upgrade(mc).is_some() {
-                return true;
-            }
-            movies += 1;
-            for sound in entry.owned_sounds.borrow_mut().drain(..) {
-                audio.unload_sound(sound);
-                sounds += 1;
-            }
-            false
-        });
-        (movies, sounds)
+        self.sweep_dead_libraries_step(mc, audio, usize::MAX, usize::MAX, usize::MAX)
+    }
+
+    /// Total uncompressed SWF bytes for indexed movies that remain reachable.
+    pub fn estimated_swf_bytes(&self, mc: &Mutation<'gc>) -> u64 {
+        let mut seen = FnvHashSet::default();
+        self.movie_libraries.0.iter().filter_map(|entry| entry.movie.upgrade(mc))
+            .filter(|movie| seen.insert(movie.as_ptr()))
+            .map(|movie| movie.data().len() as u64)
+            .sum()
     }
 
     /// Returns the default Font implementations behind the built in names (ie `_sans`)
@@ -859,10 +1053,11 @@ mod movie_library_lifetime_tests {
         clip: Option<MovieClip<'gc>>,
         class: Option<Class<'gc>>,
         movie: Option<SwfMovie<'gc>>,
+        object: Option<crate::avm2::Object<'gc>>,
     }
 
     fn arena() -> Arena<Rootable![Root<'_>]> {
-        Arena::new(|_| Root { library: Library::empty(), clip: None, class: None, movie: None })
+        Arena::new(|_| Root { library: Library::empty(), clip: None, class: None, movie: None, object: None })
     }
 
     fn sound(audio: &mut NullAudioBackend) -> SoundHandle {
@@ -877,6 +1072,54 @@ mod movie_library_lifetime_tests {
             num_samples: 1,
             data: &[0, 0],
         }).unwrap()
+    }
+
+    #[test]
+    fn bounded_sweep_defers_unloads_and_rotates_libraries() {
+        let mut arena = arena();
+        let mut audio = NullAudioBackend::new();
+        let handles = [sound(&mut audio), sound(&mut audio), sound(&mut audio)];
+        arena.mutate_root(|mc, root| {
+            let live = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            root.library.library_for_movie_mut(live, mc);
+            root.movie = Some(live);
+            let dead = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let mut library = root.library.library_for_movie_mut(dead, mc);
+            for (i, handle) in handles.into_iter().enumerate() {
+                assert!(library.register_character(i as u16, Character::Sound(handle)));
+            }
+        });
+        arena.finish_cycle();
+        assert_eq!(arena.mutate_root(|mc, r| r.library.sweep_dead_libraries_step(mc, &mut audio, 1, 0, 1)), (0, 0));
+        assert_eq!(arena.mutate_root(|mc, r| r.library.sweep_dead_libraries_step(mc, &mut audio, 1, 0, 1)), (1, 1));
+        assert_eq!(audio.registered_sound_count(), Some(2));
+        assert_eq!(arena.mutate_root(|mc, r| r.library.sweep_dead_libraries_step(mc, &mut audio, 0, 0, 1)), (0, 1));
+        assert_eq!(arena.mutate_root(|mc, r| r.library.sweep_dead_libraries_step(mc, &mut audio, 0, 0, 1)), (0, 1));
+        assert_eq!(audio.registered_sound_count(), Some(0));
+    }
+
+    #[test]
+    fn external_sound_follows_weak_owner_and_unload_budget() {
+        use crate::avm2::object::ScriptObject;
+        let mut arena = arena();
+        let mut audio = NullAudioBackend::new();
+        let handle = sound(&mut audio);
+        arena.mutate_root(|mc, root| {
+            let name = QName::new(Namespace::any(), AvmString::new_utf8(mc, "owner"));
+            let class = Class::custom_new(name, None, None, Box::new([]), mc);
+            class.init_empty_vtable(mc);
+            let owner = ScriptObject::custom_object(mc, class, None, class.vtable());
+            root.library.register_external_sound(owner.downgrade(), handle);
+            root.object = Some(owner);
+        });
+        arena.finish_cycle();
+        assert_eq!(arena.mutate_root(|mc, r| r.library.sweep_dead_libraries_step(mc, &mut audio, 0, 1, 1)), (0, 0));
+        arena.mutate_root(|_, r| r.object = None);
+        arena.finish_cycle();
+        assert_eq!(arena.mutate_root(|mc, r| r.library.sweep_dead_libraries_step(mc, &mut audio, 0, 1, 0)), (0, 0));
+        assert_eq!(audio.registered_sound_count(), Some(1));
+        assert_eq!(arena.mutate_root(|mc, r| r.library.sweep_dead_libraries_step(mc, &mut audio, 0, 0, 1)), (0, 1));
+        assert_eq!(audio.registered_sound_count(), Some(0));
     }
 
     #[test]

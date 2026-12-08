@@ -8,7 +8,10 @@ use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::avm2::value::Value;
 use crate::string::AvmString;
 use core::{cell::Cell, fmt};
+use gc_arena::barrier::unlock;
+use gc_arena::lock::RefLock;
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
+use std::collections::{HashSet, VecDeque};
 use ruffle_common::utils::HasPrefixField;
 
 /// A class instance allocator that allocates Dictionary objects.
@@ -24,6 +27,7 @@ pub fn dictionary_allocator<'gc>(
             base,
             weak_keys: Cell::new(false),
             weak_writes: Cell::new(0),
+            weak_pending: RefLock::new(WeakKeyQueue::default()),
         },
     ))
     .into())
@@ -60,12 +64,22 @@ pub struct DictionaryObjectData<'gc> {
     weak_keys: Cell<bool>,
     #[collect(require_static)]
     weak_writes: Cell<u8>,
+    weak_pending: RefLock<WeakKeyQueue<'gc>>,
+}
+
+#[derive(Clone, Collect, Default)]
+#[collect(no_drop)]
+struct WeakKeyQueue<'gc> {
+    order: VecDeque<WeakObjectKey<'gc>>,
+    keys: HashSet<WeakObjectKey<'gc>>,
+    reclaimable: VecDeque<WeakObjectKey<'gc>>,
 }
 
 impl<'gc> DictionaryObject<'gc> {
     pub fn init_weak_keys(self, mc: &Mutation<'gc>) {
         self.0.weak_keys.set(true);
         self.0.weak_writes.set(0);
+        *unlock!(Gc::write(mc, self.0), DictionaryObjectData, weak_pending).borrow_mut() = WeakKeyQueue::default();
         // Flash installs a fresh weak table, including for a subclass that
         // wrote properties before calling its Dictionary constructor.
         *self.base().values_mut(mc) = DynamicMap::new();
@@ -75,12 +89,25 @@ impl<'gc> DictionaryObject<'gc> {
         self.0.weak_keys.get()
     }
 
-    /// Release values of collected keys without changing enumeration indices.
-    pub(crate) fn sweep_dead_weak_keys(self, mc: &Mutation<'gc>) {
-        self.base().values_mut(mc).clear_values_where(
-            |key| matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none()),
-            Value::Undefined,
-        );
+    pub(crate) fn sweep_dead_weak_keys_step(self, mc: &Mutation<'gc>, max_entries: usize) -> usize {
+        let mut pending = unlock!(Gc::write(mc, self.0), DictionaryObjectData, weak_pending).borrow_mut();
+        let base = self.base();
+        let mut values = base.values_mut(mc);
+        let count = max_entries.min(pending.order.len());
+        for _ in 0..count {
+            let key = pending.order.pop_front().expect("bounded by queue length");
+            let dynamic_key = DynamicKey::WeakObject(key);
+            if let Some(property) = values.get_mut(&dynamic_key) {
+                if key.0.upgrade(mc).is_some() {
+                    pending.order.push_back(key);
+                    continue;
+                }
+                property.value = Value::Undefined;
+                pending.reclaimable.push_back(key);
+            }
+            pending.keys.remove(&key);
+        }
+        count
     }
 
     fn object_key(self, name: Object<'gc>) -> DynamicKey<'gc> {
@@ -105,21 +132,38 @@ impl<'gc> DictionaryObject<'gc> {
         let base = self.base();
         let mut values = base.values_mut(mc);
         let key = self.object_key(name);
-        if self.has_weak_keys() {
-            values.insert_with_pruning(key, value, |key| {
-                !matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none())
-            });
-            let writes = self.0.weak_writes.get() + 1;
-            if writes == 64 {
-                self.0.weak_writes.set(0);
-                // Keeping the dead key as a tombstone preserves active enumeration
-                // indices; capacity pruning and enumeration remove it later.
-                values.clear_values_where(
-                    |key| matches!(key, DynamicKey::WeakObject(key) if key.0.upgrade(mc).is_none()),
-                    Value::Undefined,
-                );
+        if let DynamicKey::WeakObject(weak) = key {
+            let mut pending = unlock!(Gc::write(mc, self.0), DictionaryObjectData, weak_pending).borrow_mut();
+            if pending.keys.insert(weak) {
+                pending.order.push_back(weak);
+            }
+            if let Some(property) = values.get_mut(&key) {
+                property.value = value;
             } else {
-                self.0.weak_writes.set(writes);
+                if values.is_full() {
+                    values.reset_enumeration();
+                    for _ in 0..32 {
+                        let Some(dead) = pending.reclaimable.pop_front() else {
+                            break;
+                        };
+                        values.remove(&DynamicKey::WeakObject(dead));
+                    }
+                } else {
+                    for _ in 0..pending.reclaimable.len().min(32) {
+                        let dead = pending.reclaimable.pop_front().expect("bounded by queue length");
+                        if values.contains_key(&DynamicKey::WeakObject(dead)) {
+                            pending.reclaimable.push_back(dead);
+                        }
+                    }
+                }
+                values.insert(key, value);
+            }
+            let writes = self.0.weak_writes.get() + 1;
+            self.0.weak_writes.set(if writes == 64 { 0 } else { writes });
+            drop(pending);
+            drop(values);
+            if writes == 64 {
+                self.sweep_dead_weak_keys_step(mc, 32);
             }
         } else {
             values.insert(key, value);
@@ -211,5 +255,104 @@ impl<'gc> TObject<'gc> for DictionaryObject<'gc> {
             Some((_, property)) => property.value,
             None => Value::Undefined,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avm2::class::Class;
+    use crate::avm2::object::{WeakObject, script_object::ScriptObject};
+    use crate::avm2::vtable::VTable;
+    use crate::avm2::{Namespace, QName};
+    use gc_arena::{Arena, Rootable};
+
+    #[derive(Collect)]
+    #[collect(no_drop)]
+    struct Root<'gc> {
+        dictionary: Option<DictionaryObject<'gc>>,
+        live_keys: Vec<Object<'gc>>,
+        keys: Vec<WeakObject<'gc>>,
+        values: Vec<WeakObject<'gc>>,
+    }
+
+    #[test]
+    fn weak_keys_are_swept_in_bounded_rotating_steps() {
+        let mut arena = Arena::<Rootable![Root<'_>]>::new(|_| Root {
+            dictionary: None, live_keys: Vec::new(), keys: Vec::new(), values: Vec::new(),
+        });
+        arena.mutate_root(|mc, root| {
+            let name = QName::new(Namespace::any(), AvmString::new_utf8(mc, "Test"));
+            let class = Class::custom_new(name, None, None, Box::new([]), mc);
+            let vtable = VTable::empty(mc);
+            let dictionary = DictionaryObject(Gc::new(mc, DictionaryObjectData {
+                base: ScriptObjectData::custom_new(class, None, vtable),
+                weak_keys: Cell::new(false), weak_writes: Cell::new(0),
+                weak_pending: RefLock::new(WeakKeyQueue::default()),
+            }));
+            dictionary.init_weak_keys(mc);
+            for i in 0..130 {
+                let key = ScriptObject::custom_object(mc, class, None, vtable);
+                let value = ScriptObject::custom_object(mc, class, None, vtable);
+                dictionary.set_property_by_object(key, value.into(), mc);
+                if i < 4 { root.live_keys.push(key); }
+                root.keys.push(key.downgrade());
+                root.values.push(value.downgrade());
+            }
+            let key = root.live_keys[0];
+            dictionary.delete_property_by_object(key, mc);
+            dictionary.set_property_by_object(key, Value::Integer(7), mc);
+            assert_eq!(dictionary.0.weak_pending.borrow().order.len(), 130);
+            root.dictionary = Some(dictionary);
+        });
+        arena.finish_cycle();
+        arena.mutate(|mc, root| {
+            let dictionary = root.dictionary.unwrap();
+            assert_eq!(dictionary.sweep_dead_weak_keys_step(mc, 10), 10);
+            let base = dictionary.base();
+            let values = base.values();
+            let cleared = root.keys.iter().filter(|key| {
+                values.get(&DynamicKey::WeakObject(WeakObjectKey(**key)))
+                    .is_some_and(|entry| matches!(entry.value, Value::Undefined))
+            }).count();
+            assert_eq!(cleared, 6);
+        });
+        arena.finish_cycle();
+        arena.mutate(|mc, root| {
+            assert_eq!(root.values.iter().skip(4).filter(|value| value.upgrade(mc).is_none()).count(), 6);
+            let dictionary = root.dictionary.unwrap();
+            for _ in 0..13 { dictionary.sweep_dead_weak_keys_step(mc, 10); }
+            assert_eq!(dictionary.0.weak_pending.borrow().order.len(), 4);
+            let key = root.live_keys[1];
+            dictionary.delete_property_by_object(key, mc);
+            for _ in 0..4 { dictionary.sweep_dead_weak_keys_step(mc, 1); }
+            dictionary.set_property_by_object(key, Value::Integer(9), mc);
+            assert_eq!(dictionary.0.weak_pending.borrow().order.len(), 4);
+            assert!(matches!(dictionary.get_property_by_object(key), Value::Integer(9)));
+        });
+        arena.finish_cycle();
+        arena.mutate(|mc, root| {
+            assert!(root.values.iter().skip(4).all(|value| value.upgrade(mc).is_none()));
+            assert_eq!(root.live_keys.len(), 4);
+        });
+        arena.mutate_root(|mc, root| {
+            let dictionary = root.dictionary.unwrap();
+            let base = dictionary.base();
+            let mut values = base.values_mut(mc);
+            for key in root.keys.iter().skip(4) {
+                values.remove(&DynamicKey::WeakObject(WeakObjectKey(*key)));
+            }
+            drop(values);
+            assert_eq!(dictionary.0.weak_pending.borrow().reclaimable.len(), 126);
+            let name = QName::new(Namespace::any(), AvmString::new_utf8(mc, "Test"));
+            let class = Class::custom_new(name, None, None, Box::new([]), mc);
+            let vtable = VTable::empty(mc);
+            for _ in 0..4 {
+                let key = ScriptObject::custom_object(mc, class, None, vtable);
+                dictionary.set_property_by_object(key, Value::Undefined, mc);
+                root.live_keys.push(key);
+            }
+            assert!(dictionary.0.weak_pending.borrow().reclaimable.is_empty());
+        });
     }
 }

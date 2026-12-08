@@ -4,10 +4,86 @@ use lru::LruCache;
 use std::fmt::{Debug, Formatter};
 use std::num::NonZeroUsize;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+fn disable_cache(enabled: &AtomicBool, reason: &str) {
+    if enabled.swap(false, Ordering::Relaxed) {
+        tracing::error!("Disabling resource cache: {reason}");
+    }
+}
+
+fn lock_cache<'a, T>(lock: &'a Mutex<T>, enabled: &AtomicBool) -> Option<MutexGuard<'a, T>> {
+    if !enabled.load(Ordering::Relaxed) {
+        return None;
+    }
+    match lock.lock() {
+        Ok(guard) => Some(guard),
+        Err(_) => {
+            disable_cache(enabled, "lock poisoned");
+            None
+        }
+    }
+}
+
+fn subtract_charge(value: &mut u64, bytes: u64, enabled: &AtomicBool) -> bool {
+    if let Some(next) = value.checked_sub(bytes) {
+        *value = next;
+        true
+    } else {
+        disable_cache(enabled, "accounting underflow");
+        false
+    }
+}
 
 type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> Type>;
+
+#[derive(Debug, Default)]
+struct ActiveCounters {
+    bytes: AtomicU64,
+    unknown: AtomicU64,
+    requested_bytes: AtomicU64,
+    texture_creates: AtomicU64,
+    upload_bytes: AtomicU64,
+}
+
+struct ActiveCharge {
+    counters: Arc<ActiveCounters>,
+    bytes: Option<u64>,
+}
+
+impl ActiveCounters {
+    fn charge(self: &Arc<Self>, bytes: Option<u64>) -> ActiveCharge {
+        if let Some(bytes) = bytes {
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.requested_bytes.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.unknown.fetch_add(1, Ordering::Relaxed);
+        }
+        ActiveCharge { counters: Arc::clone(self), bytes }
+    }
+}
+
+impl Drop for ActiveCharge {
+    fn drop(&mut self) {
+        let (counter, amount) = match self.bytes {
+            Some(bytes) => (&self.counters.bytes, bytes),
+            None => (&self.counters.unknown, 1),
+        };
+        let mut value = counter.load(Ordering::Relaxed);
+        loop {
+            match counter.compare_exchange_weak(
+                value,
+                value.saturating_sub(amount),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => value = current,
+            }
+        }
+    }
+}
 
 // Bounds idle logical bytes plus reserved idle-cache slots for borrowed textures.
 // This is not a limit on live textures, GPU references, or driver allocation overhead.
@@ -78,23 +154,21 @@ fn evict_idle_textures(
     target_cached: u64,
     evicted: &mut Vec<((wgpu::Texture, wgpu::TextureView), AlwaysCompatible)>,
 ) {
-    let charge = pool
-        .available
-        .budget
-        .as_ref()
-        .expect("Texture pool must have a budget");
-    let mut available = pool.available.available.lock().expect("Pool lock poisoned");
+    let Some(charge) = pool.available.budget.as_ref() else {
+        disable_cache(&pool.available.enabled, "texture pool missing budget");
+        return;
+    };
+    let Some(mut available) = lock_cache(&pool.available.available, &pool.available.enabled) else {
+        return;
+    };
     while shared.cached_bytes > target_cached {
         let Some(idle) = available.pop() else { break };
-        let item = idle.item;
-        let bytes = charge
-            .bytes_for(&item)
-            .expect("Cached texture must have a known size");
-        shared.cached_bytes = shared
-            .cached_bytes
-            .checked_sub(bytes)
-            .expect("Pool charge underflow");
-        evicted.push(item);
+        let bytes = charge.bytes_for(&idle.item);
+        evicted.push(idle.item);
+        if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, &pool.available.enabled)) {
+            disable_cache(&pool.available.enabled, "invalid cached texture charge");
+            break;
+        }
     }
 }
 
@@ -110,6 +184,8 @@ pub struct TexturePool {
     >,
     globals_cache: LruCache<GlobalsKey, Arc<Globals>>,
     budget: Arc<Mutex<TextureCacheBudget>>,
+    enabled: Arc<AtomicBool>,
+    active: Arc<ActiveCounters>,
     streamed_surfaces: u64,
     streamed_segments: u64,
 }
@@ -136,14 +212,30 @@ impl TexturePool {
             ))),
             globals_cache: LruCache::new(NonZeroUsize::new(MAX_GLOBALS_KEYS).unwrap()),
             budget,
+            enabled: Arc::new(AtomicBool::new(true)),
+            active: Arc::new(ActiveCounters::default()),
             streamed_surfaces: 0,
             streamed_segments: 0,
         }
     }
 
     pub(crate) fn memory_stats(&self) -> (u64, u64) {
-        let budget = self.budget.lock().expect("Texture budget lock poisoned");
-        (budget.cached_bytes, budget.reserved_bytes)
+        lock_cache(&self.budget, &self.enabled)
+            .map_or((0, 0), |budget| (budget.cached_bytes, budget.reserved_bytes))
+    }
+
+    pub(crate) fn active_stats(&self) -> (u64, u64) {
+        (self.active.bytes.load(Ordering::Relaxed), self.active.unknown.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn take_activity(&self) -> (u64, u64, u64) {
+        (self.active.requested_bytes.swap(0, Ordering::Relaxed),
+         self.active.texture_creates.swap(0, Ordering::Relaxed),
+         self.active.upload_bytes.swap(0, Ordering::Relaxed))
+    }
+
+    pub(crate) fn note_upload_bytes(&self, bytes: u64) {
+        self.active.upload_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     // Main and offscreen pools belonging to one renderer share this budget.
@@ -152,6 +244,8 @@ impl TexturePool {
             pools: Arc::clone(&self.pools),
             globals_cache: LruCache::new(NonZeroUsize::new(MAX_GLOBALS_KEYS).unwrap()),
             budget: Arc::clone(&self.budget),
+            enabled: Arc::clone(&self.enabled),
+            active: Arc::clone(&self.active),
             streamed_surfaces: 0,
             streamed_segments: 0,
         }
@@ -159,43 +253,51 @@ impl TexturePool {
 
     /// Advance all shared texture buckets once per presented frame.
     pub(crate) fn advance_frame(&mut self) {
+        let pools: Vec<_> = {
+            let guard = match self.pools.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    disable_cache(&self.enabled, "texture pools lock poisoned");
+                    poisoned.into_inner()
+                }
+            };
+            guard.iter().map(|(_, pool)| Arc::clone(pool)).collect()
+        };
         let mut expired = Vec::new();
-        {
-            let pools = self.pools.lock().expect("Texture pools lock poisoned");
-            for (_, pool) in pools.iter() {
-                expired.extend(pool.available.advance_frame());
-            }
-
-            // Compare ages rather than absolute frame counters: each bucket starts
-            // counting when it is created. Hold the budget lock while choosing
-            // and removing entries so concurrent returns cannot invalidate indices.
-            let mut shared = self.budget.lock().expect("Texture budget lock poisoned");
+        for pool in &pools {
+            expired.extend(pool.available.advance_frame());
+        }
+        if let Some(mut shared) = lock_cache(&self.budget, &self.enabled) {
             while shared.cached_bytes > MAX_IDLE_TEXTURE_BYTES {
-                let mut oldest_age = None::<u64>;
-                let mut oldest = None;
-                for (_, pool) in pools.iter() {
+                let mut oldest: Option<(u64, usize, usize)> = None;
+                for (pool_index, pool) in pools.iter().enumerate() {
                     let frame = pool.available.frame.load(Ordering::Relaxed);
-                    let available = pool.available.available.lock().expect("Pool lock poisoned");
+                    let Some(available) = lock_cache(&pool.available.available, &self.enabled) else { break };
                     for (index, idle) in available.iter().enumerate() {
                         let age = frame.wrapping_sub(idle.returned_at);
-                        if oldest_age.is_none_or(|previous| age > previous) {
-                            oldest_age = Some(age);
-                            oldest = Some((pool, index));
+                        if oldest.is_none_or(|(previous, _, _)| age > previous) {
+                            oldest = Some((age, pool_index, index));
                         }
                     }
                 }
-                let Some((pool, index)) = oldest else { break };
-                let mut available = pool.available.available.lock().expect("Pool lock poisoned");
+                if !self.enabled.load(Ordering::Relaxed) { break; }
+                let Some((_, pool_index, index)) = oldest else { break };
+                let pool = &pools[pool_index];
+                let Some(mut available) = lock_cache(&pool.available.available, &self.enabled) else { break };
                 let item = available.remove(index).item;
-                let bytes = pool.available.budget.as_ref()
-                    .expect("Texture pool must have a budget")
-                    .bytes_for(&item)
-                    .expect("Cached texture must have a known size");
-                shared.cached_bytes = shared.cached_bytes.checked_sub(bytes).expect("Pool charge underflow");
+                let bytes = pool.available.budget.as_ref().and_then(|charge| charge.bytes_for(&item));
                 expired.push(item);
+                if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, &self.enabled)) {
+                    disable_cache(&self.enabled, "invalid cached texture charge");
+                    break;
+                }
             }
         }
-        // Drop GPU handles after the pools, budget and entry locks have been released.
+        if !self.enabled.load(Ordering::Relaxed) {
+            for pool in &pools {
+                expired.extend(pool.available.drain_available());
+            }
+        }
         drop(expired);
     }
 
@@ -220,121 +322,99 @@ impl TexturePool {
         format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible> {
-        let key = TextureKey {
-            size,
-            usage,
-            format,
-            sample_count,
-        };
-        let max_bytes = self
-            .budget
-            .lock()
-            .expect("Texture budget lock poisoned")
-            .max_bytes;
-        let Some(bytes) =
-            texture_byte_size(size, format, sample_count).filter(|bytes| *bytes <= max_bytes)
-        else {
-            // Uncacheable textures must not occupy an LRU key or evict useful entries.
-            return PoolEntry {
-                item: Some(create_texture(descriptors, key)),
-                description: AlwaysCompatible,
-                pool: Weak::new(),
-                reservation: None,
-            };
-        };
-
+        let key = TextureKey { size, usage, format, sample_count };
+        let logical_size = texture_byte_size(size, format, sample_count);
         let mut evicted = Vec::new();
         let mut retired = None;
-        let allocation = {
-            let mut pools = self.pools.lock().expect("Texture pools lock poisoned");
-            let cannot_insert = !pools.contains(&key) && {
-                let shared = self.budget.lock().expect("Texture budget lock poisoned");
-                bytes > shared.max_bytes - shared.reserved_bytes
-            };
-            if cannot_insert {
+        let allocation = (|| {
+            let bytes = logical_size?;
+            let mut pools = lock_cache(&self.pools, &self.enabled)?;
+            let mut shared = lock_cache(&self.budget, &self.enabled)?;
+            let capacity = shared.max_bytes.checked_sub(shared.reserved_bytes).or_else(|| {
+                disable_cache(&self.enabled, "reserved bytes exceed cache budget");
                 None
-            } else {
-                if !pools.contains(&key) {
-                    let new_pool = BufferPool::new_budgeted(
-                        Box::new(move |descriptors, _| create_texture(descriptors, key)),
-                        Arc::clone(&self.budget),
-                        Some(bytes),
-                    );
-                    // Keep displaced pools alive until all locks have been released.
-                    retired = pools.push(key, Arc::new(new_pool)).map(|(_, pool)| pool);
+            })?;
+            if bytes > shared.max_bytes || (!pools.contains(&key) && bytes > capacity) {
+                return None;
+            }
+            if !pools.contains(&key) {
+                let active = Arc::clone(&self.active);
+                let new_pool = BufferPool::new_budgeted_with_enabled(
+                    Box::new(move |descriptors, _| {
+                        active.texture_creates.fetch_add(1, Ordering::Relaxed);
+                        create_texture(descriptors, key)
+                    }),
+                    Arc::clone(&self.budget),
+                    Some(bytes),
+                    Arc::clone(&self.enabled),
+                );
+                retired = pools.push(key, Arc::new(new_pool)).map(|(_, pool)| pool);
+            }
+            let pool = Arc::clone(pools.get(&key)?);
+            let reused = {
+                let mut available = lock_cache(&pool.available.available, &self.enabled)?;
+                available.pop().map(|idle| idle.item)
+            };
+            let reserved = if let Some(item) = reused {
+                if !subtract_charge(&mut shared.cached_bytes, bytes, &self.enabled) {
+                    evicted.push(item);
+                    return None;
                 }
-                let pool = Arc::clone(pools.get(&key).expect("Texture pool was just inserted"));
-                let mut shared = self.budget.lock().expect("Texture budget lock poisoned");
-                let reused = pool
-                    .available
-                    .available
-                    .lock()
-                    .expect("Pool lock poisoned")
-                    .pop()
-                    .map(|idle| idle.item);
-                let reserved = if reused.is_some() {
-                    shared.cached_bytes = shared
-                        .cached_bytes
-                        .checked_sub(bytes)
-                        .expect("Pool charge underflow");
-                    true
-                } else if bytes <= shared.max_bytes - shared.reserved_bytes {
-                    let target_cached = shared.max_bytes - shared.reserved_bytes - bytes;
+                Some(item)
+            } else {
+                if bytes <= capacity {
+                    let target_cached = capacity - bytes;
                     if let Some(old_pool) = &retired {
                         evict_idle_textures(old_pool, &mut shared, target_cached, &mut evicted);
                     }
                     for (old_key, old_pool) in pools.iter().rev() {
-                        if shared.cached_bytes <= target_cached {
-                            break;
-                        }
+                        if shared.cached_bytes <= target_cached || !self.enabled.load(Ordering::Relaxed) { break; }
                         if *old_key != key {
                             evict_idle_textures(old_pool, &mut shared, target_cached, &mut evicted);
                         }
                     }
-                    shared.cached_bytes <= target_cached
-                } else {
-                    // The concurrent working set exceeds the cache budget; keep this
-                    // texture temporary rather than evicting without an available slot.
-                    false
-                };
-                if reserved {
-                    shared.reserved_bytes += bytes;
-                    pool.available
-                        .budget
-                        .as_ref()
-                        .expect("Texture pool must have a budget")
-                        .reserved_bytes
-                        .fetch_add(bytes, Ordering::Relaxed);
                 }
-                Some((pool, reused, reserved))
-            }
-        };
-        let Some((pool, reused, reserved)) = allocation else {
-            return PoolEntry {
-                item: Some(create_texture(descriptors, key)),
-                description: AlwaysCompatible,
-                pool: Weak::new(),
-                reservation: None,
+                None
             };
-        };
-        let reservation = reserved.then(|| Reservation {
-            pool: Arc::downgrade(&pool.available),
-            bytes,
-        });
-        // GPU handles and retired pools are dropped only after all locks are released.
+            let can_reserve = self.enabled.load(Ordering::Relaxed)
+                && bytes <= capacity
+                && shared.cached_bytes <= capacity - bytes;
+            if can_reserve {
+                shared.reserved_bytes += bytes;
+                if let Some(charge) = pool.available.budget.as_ref() {
+                    charge.reserved_bytes.fetch_add(bytes, Ordering::Relaxed);
+                } else {
+                    disable_cache(&self.enabled, "texture pool missing budget");
+                    return None;
+                }
+            }
+            Some((pool, reserved, can_reserve))
+        })();
+        // Displaced resources must be released after all pool and budget locks.
         drop(evicted);
         drop(retired);
-        let item = if let Some((texture, _)) = reused {
-            texture
+        let (item, pool, reservation) = if let Some((pool, reused, reserved)) = allocation {
+            let reservation = reserved.then(|| Reservation {
+                pool: Arc::downgrade(&pool.available),
+                bytes: logical_size.unwrap_or(0),
+            });
+            let item = if let Some((texture, _)) = reused {
+                texture
+            } else {
+                (pool.constructor)(descriptors, &AlwaysCompatible)
+            };
+            (item, Arc::downgrade(&pool.available), reservation)
         } else {
-            // The reservation guard releases its charge if creation panics.
-            (pool.constructor)(descriptors, &AlwaysCompatible)
+            self.active.texture_creates.fetch_add(1, Ordering::Relaxed);
+            (create_texture(descriptors, key), Weak::new(), None)
         };
         PoolEntry {
             item: Some(item),
             description: AlwaysCompatible,
-            pool: Arc::downgrade(&pool.available),
+            pool,
             reservation,
+            poisoned: AtomicBool::new(false),
+            _active: Some(self.active.charge(logical_size)),
         }
     }
 
@@ -413,29 +493,42 @@ struct Idle<T> {
 struct PoolInner<T> {
     available: Mutex<Vec<Idle<T>>>,
     frame: AtomicU64,
+    enabled: Arc<AtomicBool>,
     budget: Option<PoolBudget<T>>,
 }
 
 impl<T> PoolInner<T> {
     // All budgeted operations acquire the shared budget before the pool lock.
-    // Unbudgeted buffer pools use only the pool lock.
     fn with_available<R>(
         &self,
         f: impl FnOnce(&mut Vec<Idle<T>>, Option<(&mut TextureCacheBudget, &PoolBudget<T>)>) -> R,
-    ) -> R {
+    ) -> Option<R> {
         if let Some(budget) = &self.budget {
-            let mut shared = budget.shared.lock().expect("Texture budget lock poisoned");
-            let mut available = self.available.lock().expect("Pool lock poisoned");
-            f(&mut available, Some((&mut shared, budget)))
+            let mut shared = lock_cache(&budget.shared, &self.enabled)?;
+            let mut available = lock_cache(&self.available, &self.enabled)?;
+            Some(f(&mut available, Some((&mut shared, budget))))
         } else {
-            let mut available = self.available.lock().expect("Pool lock poisoned");
-            f(&mut available, None)
+            let mut available = lock_cache(&self.available, &self.enabled)?;
+            Some(f(&mut available, None))
         }
+    }
+
+    // A poisoned/invalid cache is never reused. Move its entries out while locked,
+    // then release the GPU handles after releasing the lock.
+    fn drain_available(&self) -> Vec<T> {
+        let entries = {
+            let mut available = match self.available.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *available)
+        };
+        entries.into_iter().map(|entry| entry.item).collect()
     }
 
     fn advance_frame(&self) -> Vec<T> {
         let frame = self.frame.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        self.with_available(|available, mut budget| {
+        let mut expired = self.with_available(|available, mut budget| {
             let mut expired = Vec::new();
             let mut index = 0;
             while index < available.len() {
@@ -444,15 +537,20 @@ impl<T> PoolInner<T> {
                     if let Some((shared, charge)) = budget.as_mut()
                         && let Some(bytes) = charge.bytes_for(&item)
                     {
-                        shared.cached_bytes = shared.cached_bytes.checked_sub(bytes).expect("Pool charge underflow");
+                        subtract_charge(&mut shared.cached_bytes, bytes, &self.enabled);
                     }
                     expired.push(item);
+                    if !self.enabled.load(Ordering::Relaxed) { break; }
                 } else {
                     index += 1;
                 }
             }
             expired
-        })
+        }).unwrap_or_default();
+        if !self.enabled.load(Ordering::Relaxed) {
+            expired.extend(self.drain_available());
+        }
+        expired
     }
 
     #[cfg(test)]
@@ -462,19 +560,14 @@ impl<T> PoolInner<T> {
             if let Some((shared, charge)) = budget
                 && let Some(bytes) = charge.bytes_for(&item)
             {
-                shared.cached_bytes = shared
-                    .cached_bytes
-                    .checked_sub(bytes)
-                    .expect("Pool charge underflow");
+                subtract_charge(&mut shared.cached_bytes, bytes, &self.enabled);
             }
             Some(item)
-        })
+        }).flatten()
     }
 }
 
-// A reservation promises space in the idle cache when a checked-out texture is
-// returned. It is not a GPU allocation limit. Weak ownership preserves the pool's
-// existing ability to disappear while entries remain borrowed.
+// A reservation promises space in the idle cache, not a GPU allocation limit.
 struct Reservation<T> {
     pool: Weak<PoolInner<T>>,
     bytes: u64,
@@ -482,12 +575,10 @@ struct Reservation<T> {
 
 impl<T> Drop for Reservation<T> {
     fn drop(&mut self) {
-        if self.bytes == 0 {
-            return;
-        }
+        if self.bytes == 0 { return; }
         if let Some(pool) = self.pool.upgrade()
             && let Some(charge) = &pool.budget
-            && let Ok(mut shared) = charge.shared.lock()
+            && let Some(mut shared) = lock_cache(&charge.shared, &pool.enabled)
         {
             let held = charge.reserved_bytes.load(Ordering::Relaxed);
             if let (Some(total), Some(local)) = (
@@ -496,8 +587,8 @@ impl<T> Drop for Reservation<T> {
             ) {
                 shared.reserved_bytes = total;
                 charge.reserved_bytes.store(local, Ordering::Relaxed);
-            } else if !std::thread::panicking() {
-                panic!("Pool reservation underflow");
+            } else {
+                disable_cache(&pool.enabled, "reservation underflow");
             }
         }
     }
@@ -506,26 +597,22 @@ impl<T> Drop for Reservation<T> {
 impl<T> Drop for PoolInner<T> {
     fn drop(&mut self) {
         if let Some(budget) = &self.budget {
-            let Ok(mut shared) = budget.shared.lock() else {
-                return;
-            };
-            let Ok(available) = self.available.get_mut() else {
-                return;
+            let Some(mut shared) = lock_cache(&budget.shared, &self.enabled) else { return };
+            let available = match self.available.get_mut() {
+                Ok(available) => available,
+                Err(_) => { disable_cache(&self.enabled, "pool lock poisoned"); return; }
             };
             let reserved = budget.reserved_bytes.load(Ordering::Relaxed);
-            shared.reserved_bytes = shared
-                .reserved_bytes
-                .checked_sub(reserved)
-                .expect("Pool reservation underflow");
-            let bytes = available
-                .iter()
-                .filter_map(|idle| budget.bytes_for(&idle.item))
-                .try_fold(0u64, u64::checked_add)
-                .expect("Pool charge overflow");
-            shared.cached_bytes = shared
-                .cached_bytes
-                .checked_sub(bytes)
-                .expect("Pool charge underflow");
+            let bytes = available.iter().filter_map(|idle| budget.bytes_for(&idle.item))
+                .try_fold(0u64, u64::checked_add);
+            if let Some((reserved, cached)) = bytes.and_then(|bytes| {
+                Some((shared.reserved_bytes.checked_sub(reserved)?, shared.cached_bytes.checked_sub(bytes)?))
+            }) {
+                shared.reserved_bytes = reserved;
+                shared.cached_bytes = cached;
+            } else {
+                disable_cache(&self.enabled, "pool drop accounting invalid");
+            }
         }
     }
 }
@@ -533,6 +620,7 @@ impl<T> Drop for PoolInner<T> {
 pub struct BufferPool<Type, Description: BufferDescription> {
     available: Arc<PoolInner<(Type, Description)>>,
     constructor: Constructor<Type, Description>,
+    active: Option<Arc<ActiveCounters>>,
 }
 
 impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Description> {
@@ -547,21 +635,34 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             available: Arc::new(PoolInner {
                 available: Mutex::new(vec![]),
                 frame: AtomicU64::new(0),
+                enabled: Arc::new(AtomicBool::new(true)),
                 budget: None,
             }),
             constructor,
+            active: None,
         }
     }
 
+    #[cfg(test)]
     fn new_budgeted(
         constructor: Constructor<Type, Description>,
         shared: Arc<Mutex<TextureCacheBudget>>,
         bytes_per_item: Option<u64>,
     ) -> Self {
+        Self::new_budgeted_with_enabled(constructor, shared, bytes_per_item, Arc::new(AtomicBool::new(true)))
+    }
+
+    fn new_budgeted_with_enabled(
+        constructor: Constructor<Type, Description>,
+        shared: Arc<Mutex<TextureCacheBudget>>,
+        bytes_per_item: Option<u64>,
+        enabled: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             available: Arc::new(PoolInner {
                 available: Mutex::new(vec![]),
                 frame: AtomicU64::new(0),
+                enabled,
                 budget: Some(PoolBudget {
                     shared,
                     reserved_bytes: AtomicU64::new(0),
@@ -570,6 +671,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
                 }),
             }),
             constructor,
+            active: None,
         }
     }
 
@@ -583,6 +685,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             available: Arc::new(PoolInner {
                 available: Mutex::new(vec![]),
                 frame: AtomicU64::new(0),
+                enabled: Arc::new(AtomicBool::new(true)),
                 budget: Some(PoolBudget {
                     shared: Arc::new(Mutex::new(TextureCacheBudget {
                         cached_bytes: 0,
@@ -595,12 +698,17 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
                 }),
             }),
             constructor,
+            active: Some(Arc::new(ActiveCounters::default())),
         }
+    }
+
+    pub(crate) fn active_bytes(&self) -> u64 {
+        self.active.as_ref().map_or(0, |active| active.bytes.load(Ordering::Relaxed))
     }
 
     pub(crate) fn advance_frame(&self) {
         let mut expired = self.available.advance_frame();
-        self.available.with_available(|available, budget| {
+        let _ = self.available.with_available(|available, budget| {
             if let Some((shared, charge)) = budget {
                 let frame = self.available.frame.load(Ordering::Relaxed);
                 while shared.cached_bytes > MAX_IDLE_READBACK_BYTES {
@@ -608,20 +716,26 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
                         .max_by_key(|(_, idle)| frame.wrapping_sub(idle.returned_at))
                     else { break };
                     let item = available.remove(index).item;
-                    let bytes = charge.bytes_for(&item).expect("Cached buffer must have a known size");
-                    shared.cached_bytes = shared.cached_bytes.checked_sub(bytes).expect("Pool charge underflow");
+                    let bytes = charge.bytes_for(&item);
                     expired.push(item);
+                    if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, &self.available.enabled)) {
+                        disable_cache(&self.available.enabled, "invalid cached buffer charge");
+                        break;
+                    }
                 }
             }
         });
+        if !self.available.enabled.load(Ordering::Relaxed) {
+            expired.extend(self.available.drain_available());
+        }
         drop(expired);
     }
 
     pub(crate) fn memory_stats(&self) -> (u64, u64) {
-        self.available.budget.as_ref().map_or((0, 0), |budget| {
-            let shared = budget.shared.lock().expect("Buffer budget lock poisoned");
-            (shared.cached_bytes, shared.reserved_bytes)
-        })
+        self.available.budget.as_ref().and_then(|budget| {
+            lock_cache(&budget.shared, &self.available.enabled)
+                .map(|shared| (shared.cached_bytes, shared.reserved_bytes))
+        }).unwrap_or((0, 0))
     }
 
     #[cfg(test)]
@@ -646,90 +760,85 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
         description: Description,
         construct: impl FnOnce(&Description) -> Type,
     ) -> PoolEntry<Type, Description> {
-        let (reused, reservation) = self.available.with_available(|available, budget| {
+        let (mut reused, mut reservation) = self.available.with_available(|available, budget| {
             let mut best: Option<(Description::Cost, usize)> = None;
             for (i, idle) in available.iter().enumerate() {
-                let (_, candidate) = &idle.item;
-                if let Some(cost) = description.cost_to_use(candidate) {
+                if let Some(cost) = description.cost_to_use(&idle.item.1) {
                     if best.as_ref().is_none_or(|(best_cost, _)| &cost < best_cost) {
                         best = Some((cost, i));
                     }
                 }
             }
-            let Some((_, index)) = best else {
-                return (None, None);
-            };
+            let Some((_, index)) = best else { return (None, None) };
             let item = available.swap_remove(index).item;
             let reservation = if let Some((shared, charge)) = budget
                 && let Some(bytes) = charge.bytes_for(&item)
             {
-                shared.cached_bytes = shared
-                    .cached_bytes
-                    .checked_sub(bytes)
-                    .expect("Pool charge underflow");
-                if charge.item_bytes.is_some() {
+                if subtract_charge(&mut shared.cached_bytes, bytes, &self.available.enabled)
+                    && charge.item_bytes.is_some()
+                {
                     shared.reserved_bytes += bytes;
                     charge.reserved_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    Some(Reservation {
-                        pool: Arc::downgrade(&self.available),
-                        bytes,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+                    Some(Reservation { pool: Arc::downgrade(&self.available), bytes })
+                } else { None }
+            } else { None };
             (Some(item), reservation)
-        });
+        }).unwrap_or((None, None));
+        if !self.available.enabled.load(Ordering::Relaxed) {
+            drop(reused.take());
+            drop(reservation.take());
+            drop(self.available.drain_available());
+        }
         let (item, used_description, reservation) = if let Some((item, used_description)) = reused {
             (item, used_description, reservation)
         } else {
-            // The actual size is known only after construction, which stays outside locks.
             let item = (construct(&description), description);
             let mut evicted = Vec::new();
             let reservation = self.available.with_available(|available, budget| {
-                let Some((shared, charge)) = budget else {
-                    return None;
-                };
-                if charge.item_bytes.is_none() {
-                    return None;
-                }
+                let (shared, charge) = budget?;
+                if charge.item_bytes.is_none() { return None; }
                 let bytes = charge.bytes_for(&item)?;
-                if bytes > shared.max_bytes - shared.reserved_bytes {
-                    return None;
-                }
-                let target_cached = shared.max_bytes - shared.reserved_bytes - bytes;
+                let capacity = shared.max_bytes.checked_sub(shared.reserved_bytes).or_else(|| {
+                    disable_cache(&self.available.enabled, "reserved bytes exceed cache budget");
+                    None
+                })?;
+                if bytes > capacity { return None; }
+                let target_cached = capacity - bytes;
                 let frame = self.available.frame.load(Ordering::Relaxed);
                 while shared.cached_bytes > target_cached {
-                    let Some((index, _)) = available
-                        .iter()
-                        .enumerate()
+                    let Some((index, _)) = available.iter().enumerate()
                         .max_by_key(|(_, idle)| frame.wrapping_sub(idle.returned_at))
-                    else {
-                        return None;
-                    };
+                    else { return None };
                     let old = available.remove(index).item;
-                    let old_bytes = charge.bytes_for(&old).expect("Cached buffer must have a known size");
-                    shared.cached_bytes = shared.cached_bytes.checked_sub(old_bytes).expect("Pool charge underflow");
+                    let old_bytes = charge.bytes_for(&old);
                     evicted.push(old);
+                    if !old_bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, &self.available.enabled)) {
+                        disable_cache(&self.available.enabled, "invalid cached buffer charge");
+                        return None;
+                    }
                 }
                 shared.reserved_bytes += bytes;
                 charge.reserved_bytes.fetch_add(bytes, Ordering::Relaxed);
-                Some(Reservation {
-                    pool: Arc::downgrade(&self.available),
-                    bytes,
-                })
-            });
-            // Release GPU handles only after the budget and pool locks are released.
+                Some(Reservation { pool: Arc::downgrade(&self.available), bytes })
+            }).flatten();
             drop(evicted);
             (item.0, item.1, reservation)
         };
+        if !self.available.enabled.load(Ordering::Relaxed) {
+            drop(self.available.drain_available());
+        }
+        let item = (item, used_description);
+        let active = self.active.as_ref().map(|active| {
+            let bytes = self.available.budget.as_ref().and_then(|budget| budget.bytes_for(&item));
+            active.charge(bytes)
+        });
         PoolEntry {
-            item: Some(item),
-            description: used_description,
+            item: Some(item.0),
+            description: item.1,
             pool: Arc::downgrade(&self.available),
             reservation,
+            poisoned: AtomicBool::new(false),
+            _active: active,
         }
     }
 }
@@ -739,6 +848,8 @@ pub struct PoolEntry<Type, Description: BufferDescription> {
     description: Description,
     pool: Weak<PoolInner<(Type, Description)>>,
     reservation: Option<Reservation<(Type, Description)>>,
+    poisoned: AtomicBool,
+    _active: Option<ActiveCharge>,
 }
 
 impl<Type: PartialEq, Description: BufferDescription> PartialEq for PoolEntry<Type, Description> {
@@ -758,51 +869,65 @@ where
 
 impl<Type, Description: BufferDescription> Drop for PoolEntry<Type, Description> {
     fn drop(&mut self) {
-        // A failed mapping may leave a buffer pending; do not recycle during unwind.
-        if std::thread::panicking() {
+        if std::thread::panicking() || self.poisoned.load(Ordering::Relaxed) {
             return;
         }
-
         if let Some(item) = self.item.take()
             && let Some(pool) = self.pool.upgrade()
         {
             let mut returned = Some((item, self.description.clone()));
-            pool.with_available(|available, budget| {
+            let _ = pool.with_available(|available, budget| {
                 let cache = match budget {
                     Some((budget, charge)) => {
+                        let mut valid = true;
                         if let Some(reservation) = &mut self.reservation {
-                            budget.reserved_bytes = budget
-                                .reserved_bytes
-                                .checked_sub(reservation.bytes)
-                                .expect("Pool reservation underflow");
-                            charge
-                                .reserved_bytes
-                                .fetch_sub(reservation.bytes, Ordering::Relaxed);
+                            let held = charge.reserved_bytes.load(Ordering::Relaxed);
+                            if let (Some(total), Some(local)) = (
+                                budget.reserved_bytes.checked_sub(reservation.bytes),
+                                held.checked_sub(reservation.bytes),
+                            ) {
+                                budget.reserved_bytes = total;
+                                charge.reserved_bytes.store(local, Ordering::Relaxed);
+                            } else {
+                                disable_cache(&pool.enabled, "reservation underflow on return");
+                                valid = false;
+                            }
                             reservation.bytes = 0;
                         }
-                        if let Some(bytes) =
-                            charge.bytes_for(returned.as_ref().expect("Returned item exists"))
-                            && bytes
-                                <= budget.max_bytes - budget.cached_bytes - budget.reserved_bytes
-                        {
-                            budget.cached_bytes += bytes;
-                            true
+                        let bytes = returned.as_ref().and_then(|item| charge.bytes_for(item));
+                        let capacity = budget.max_bytes.checked_sub(budget.cached_bytes)
+                            .and_then(|remaining| remaining.checked_sub(budget.reserved_bytes));
+                        if valid && let (Some(bytes), Some(capacity)) = (bytes, capacity) {
+                            if bytes <= capacity {
+                                budget.cached_bytes += bytes;
+                                true
+                            } else { false }
                         } else {
+                            if capacity.is_none() { disable_cache(&pool.enabled, "invalid cache budget on return"); }
                             false
                         }
                     }
                     None => true,
                 };
-                if cache {
-                    available.push(Idle {
-                        item: returned.take().expect("Returned item exists"),
-                        returned_at: pool.frame.load(Ordering::Relaxed),
-                    });
+                if cache && let Some(item) = returned.take() {
+                    available.push(Idle { item, returned_at: pool.frame.load(Ordering::Relaxed) });
                 }
             });
-            // A rejected resource is dropped only after both locks are released.
             drop(returned);
+            if !pool.enabled.load(Ordering::Relaxed) {
+                drop(pool.drain_available());
+            }
         }
+    }
+}
+
+impl<Type, Description: BufferDescription> PoolEntry<Type, Description> {
+    pub fn discard(mut self) {
+        drop(self.item.take());
+    }
+
+    pub fn poison(&self) {
+        self.poisoned.store(true, Ordering::Relaxed);
     }
 }
 
@@ -862,6 +987,101 @@ mod tests {
     }
 
     #[test]
+    fn active_bytes_include_unreserved_discard_and_outlive_pool() {
+        let pool = BufferPool::new_bounded(Box::new(|_, _| 0u64), 10, |(bytes, _): &(u64, AlwaysCompatible)| *bytes);
+        let counters = Arc::clone(pool.active.as_ref().unwrap());
+        let reserved = pool.take_with(AlwaysCompatible, |_| 8);
+        let oversized = pool.take_with(AlwaysCompatible, |_| 12);
+        assert_eq!(pool.active_bytes(), 20);
+        reserved.discard();
+        assert_eq!(pool.active_bytes(), 12);
+        drop(pool);
+        assert_eq!(counters.bytes.load(Ordering::Relaxed), 12);
+        drop(oversized);
+        assert_eq!(counters.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn texture_counters_are_shared_and_track_unknown_items() {
+        let first = TexturePool::new();
+        let second = first.with_shared_budget();
+        assert!(Arc::ptr_eq(&first.active, &second.active));
+        let known = first.active.charge(Some(42));
+        let unknown = second.active.charge(None);
+        assert_eq!(first.active_stats(), (42, 1));
+        drop(known);
+        drop(first);
+        assert_eq!(second.active_stats(), (0, 1));
+        drop(unknown);
+        assert_eq!(second.active_stats(), (0, 0));
+    }
+
+    #[test]
+    fn poisoned_budget_disables_cache_and_drops_without_panicking() {
+        let pool = readback_pool();
+        let entry = pool.take_with(AlwaysCompatible, |_| 8);
+        let shared = Arc::clone(&pool.available.budget.as_ref().unwrap().shared);
+        let _ = thread::spawn(move || {
+            let _guard = shared.lock().unwrap();
+            panic!("poison budget");
+        }).join();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(entry))).is_ok());
+        assert!(!pool.available.enabled.load(Ordering::Relaxed));
+        assert_eq!(pool.active_bytes(), 0);
+        let fresh = pool.take_with(AlwaysCompatible, |_| 9);
+        assert_eq!(pool.active_bytes(), 9);
+        drop(fresh);
+        assert_eq!(pool.active_bytes(), 0);
+    }
+
+    #[test]
+    fn invalid_reservation_during_unwind_disables_cache_without_double_panic() {
+        let pool = readback_pool();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _entry = pool.take_with(AlwaysCompatible, |_| 8);
+            pool.available.budget.as_ref().unwrap().shared.lock().unwrap().reserved_bytes = 0;
+            panic!("simulate failure while borrowed");
+        }));
+        assert!(result.is_err());
+        assert!(!pool.available.enabled.load(Ordering::Relaxed));
+        assert_eq!(pool.active_bytes(), 0);
+    }
+
+    #[test]
+    fn invalid_cached_charge_does_not_reuse_item() {
+        let pool = readback_pool();
+        drop(pool.take_with(AlwaysCompatible, |_| 8));
+        pool.available.budget.as_ref().unwrap().shared.lock().unwrap().cached_bytes = 0;
+        let entry = pool.take_with(AlwaysCompatible, |_| 9);
+        assert_eq!(*entry, 9);
+        assert_eq!(pool.active_bytes(), 9);
+        assert!(!pool.available.enabled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn invalid_cached_charge_is_safe_when_pool_drops() {
+        let pool = readback_pool();
+        drop(pool.take_with(AlwaysCompatible, |_| 8));
+        let enabled = Arc::clone(&pool.available.enabled);
+        pool.available.budget.as_ref().unwrap().shared.lock().unwrap().cached_bytes = 0;
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pool))).is_ok());
+        assert!(!enabled.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn discarded_entries_release_reservations_without_caching() {
+        let pool = readback_pool();
+        let entry = pool.take_with(AlwaysCompatible, |_| 1024);
+        assert_eq!(pool.memory_stats(), (0, 1024));
+        entry.discard();
+        assert_eq!(pool.memory_stats(), (0, 0));
+        let entry = pool.take_with(AlwaysCompatible, |_| 512);
+        entry.poison();
+        drop(entry);
+        assert_eq!(pool.memory_stats(), (0, 0));
+    }
+
+    #[test]
     fn reservations_become_cache_entries_and_release_on_unwind() {
         let budget = budget(16);
         let pool = pool(&budget, Some(8));
@@ -871,6 +1091,8 @@ mod tests {
             description: AlwaysCompatible,
             pool: Arc::downgrade(&pool.available),
             reservation: Some(reservation),
+            poisoned: AtomicBool::new(false),
+            _active: None,
         };
         assert_eq!(budget.lock().unwrap().reserved_bytes, 8);
         drop(entry);

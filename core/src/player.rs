@@ -78,6 +78,7 @@ use std::ops::{Deref, DerefMut};
 use std::rc::{Rc, Weak as RcWeak};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tracing::instrument;
 use web_time::Instant;
@@ -308,7 +309,7 @@ type GcArena = gc_arena::Arena<Rootable![GcRoot<'_>]>;
 
 /// Pay at most a bounded amount of GC debt per player update. A completed
 /// cycle has processed the pre-existing heap, so its deferred debt is cleared.
-fn collect_gc_incrementally<R>(arena: &mut gc_arena::Arena<R>) -> bool
+fn collect_gc_step<R>(arena: &mut gc_arena::Arena<R>, max_debt: f64) -> (bool, bool)
 where
     R: for<'gc> gc_arena::Rootable<'gc>,
     for<'gc> gc_arena::arena::Root<'gc, R>: Collect<'gc>,
@@ -321,7 +322,12 @@ where
     });
     let was_active = arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping;
     let debt = metrics.allocation_debt();
-    let deferred = (debt - 8_000.0).max(0.0);
+    let before_phase = arena.collection_phase();
+    let before_objects = metrics.total_gc_count();
+    if debt <= 0.0 && !(before_objects == 0 && before_phase == gc_arena::arena::CollectionPhase::Sweeping) {
+        return (false, false);
+    }
+    let deferred = (debt - max_debt).max(0.0);
     metrics.adjust_debt(-deferred);
     arena.cycle_debt();
     // gc-arena reports zero debt as soon as the final allocation is freed,
@@ -336,14 +342,387 @@ where
     if !finished {
         metrics.adjust_debt(deferred);
     }
-    finished
+    let progressed = finished || arena.collection_phase() != before_phase
+        || metrics.total_gc_count() != before_objects || metrics.allocation_debt() != debt;
+    (finished, progressed)
+}
+
+// Retain the original deterministic pacing test's 8,000-unit step.
+#[cfg(test)]
+fn collect_gc_incrementally<R>(arena: &mut gc_arena::Arena<R>) -> bool
+where
+    R: for<'gc> gc_arena::Rootable<'gc>,
+    for<'gc> gc_arena::arena::Root<'gc, R>: Collect<'gc>,
+{
+    collect_gc_step(arena, 8_000.0).0
+}
+
+/// Timings accumulated during ticks until the next render. Categories can overlap.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(crate) struct SlowFrameBreakdown {
+    ticks: u64,
+    preload_us: u64,
+    avm2_us: u64,
+    run_actions_us: u64,
+    drag_pick_us: u64,
+    gc_us: u64,
+    gc_steps: u64,
+    maint_us: u64,
+    socket_us: u64,
+    net_conn_us: u64,
+    worker_us: u64,
+    timer_us: u64,
+    stream_us: u64,
+    audio_us: u64,
+}
+
+fn elapsed_us(start: Instant) -> u64 {
+    start.elapsed().as_micros().min(u64::MAX as u128) as u64
+}
+
+fn next_profile_window(counter: &mut u64, window: u64) -> bool {
+    *counter += 1;
+    if *counter >= window {
+        *counter = 0;
+        true
+    } else {
+        false
+    }
+}
+
+struct MemoryMib(Option<u64>);
+
+impl fmt::Display for MemoryMib {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(bytes) => write!(f, "{:.1}", bytes as f64 / (1024.0 * 1024.0)),
+            None => f.write_str("unavailable"),
+        }
+    }
+}
+
+struct MemoryBytes(Option<u64>);
+
+impl fmt::Display for MemoryBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(bytes) => write!(f, "{bytes}"),
+            None => f.write_str("unavailable"),
+        }
+    }
+}
+
+struct MemoryLedger {
+    movies: usize,
+    audio_sounds: Option<usize>,
+    gc_objects: usize,
+    gc_cycles: u64,
+    movies_swept: u64,
+    sounds_unloaded: u64,
+    process: Option<crate::backend::ui::ProcessMemoryStats>,
+    swf_bytes: u64,
+    bitmap_cpu_bytes: u64,
+    render: Option<ruffle_render::backend::RenderMemoryStats>,
+    audio_bytes: Option<u64>,
+    evicted_shapes: u64,
+    evicted_bitmaps: u64,
+    rejects: crate::library::EvictionRejectStats,
+}
+
+impl fmt::Display for MemoryLedger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let process = self.process;
+        let stats = self.render;
+        let rejects = self.rejects;
+        write!(f,
+            "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable swf_bytes={} bitmap_cpu_bytes={} active_bitmap_bytes={} active_shape_bytes={} audio_bytes={} evicted_shapes={} evicted_bitmaps={} pool_cached_mib={} pool_reserved_mib={} pool_active_mib={} readback_cached_mib={} readback_reserved_mib={} readback_mib={} rust_heap_mib={} rust_heap_peak_mib={} evict_rej_cool={} evict_rej_shape={} evict_rej_shared={} evict_rej_unloaded={} evict_scans={} pool_active_unknown_items={}",
+            self.movies, self.audio_sounds, self.gc_objects, self.gc_cycles, self.movies_swept, self.sounds_unloaded,
+            MemoryMib(process.map(|s| s.private_bytes)), MemoryMib(process.map(|s| s.working_set_bytes)),
+            self.swf_bytes, self.bitmap_cpu_bytes,
+            MemoryBytes(stats.and_then(|s| s.active_bitmap_bytes)), MemoryBytes(stats.and_then(|s| s.active_shape_bytes)),
+            MemoryBytes(self.audio_bytes), self.evicted_shapes, self.evicted_bitmaps,
+            MemoryMib(stats.map(|s| s.texture_cached_bytes)), MemoryMib(stats.map(|s| s.texture_reserved_bytes)),
+            MemoryMib(stats.and_then(|s| s.pool_active_bytes)),
+            MemoryMib(stats.map(|s| s.readback_cached_bytes)), MemoryMib(stats.map(|s| s.readback_reserved_bytes)),
+            MemoryMib(stats.and_then(|s| s.readback_active_bytes)),
+            MemoryMib(process.and_then(|s| s.rust_heap_live_bytes)), MemoryMib(process.and_then(|s| s.rust_heap_peak_bytes)),
+            rejects.cooldown, rejects.shape_fill, rejects.shared_handle, rejects.unloaded, rejects.scans,
+            MemoryBytes(stats.map(|s| s.pool_active_unknown_items)),
+        )
+    }
+}
+
+const DIAGNOSTIC_WINDOW: usize = 300;
+const DIAGNOSTIC_STAGES: [&str; 7] = [
+    "avm2_frame", "gc_step", "weak_sweep", "library_sweep",
+    "render_record", "wgpu_submit", "render_total",
+];
+static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct DiagnosticWindow {
+    samples: [f64; DIAGNOSTIC_WINDOW],
+    next: usize,
+    len: usize,
+    discarded: u64,
+}
+
+impl Default for DiagnosticWindow {
+    fn default() -> Self {
+        Self { samples: [0.0; DIAGNOSTIC_WINDOW], next: 0, len: 0, discarded: 0 }
+    }
+}
+
+impl DiagnosticWindow {
+    fn record(&mut self, player_id: u64, stage: &str, value: f64) -> Option<String> {
+        if !value.is_finite() || value < 0.0 {
+            self.discarded = self.discarded.saturating_add(1);
+            return None;
+        }
+        self.samples[self.next] = value;
+        self.next = (self.next + 1) % DIAGNOSTIC_WINDOW;
+        self.len += 1;
+        if self.len < DIAGNOSTIC_WINDOW { return None; }
+        let mut sorted = self.samples;
+        sorted.sort_unstable_by(f64::total_cmp);
+        let n = self.len;
+        let max = sorted[n - 1];
+        let mean = (sorted.iter().sum::<f64>() / n as f64).min(max);
+        let p95 = sorted[(n * 95).div_ceil(100) - 1];
+        let p99 = sorted[(n * 99).div_ceil(100) - 1];
+        let line = format!("frame diagnostics: CPU player_id={} stage=\"{}\" n={} mean_ms={:.3} p95_ms={:.3} max_ms={:.3} discarded={} p99_ms={:.3}",
+            player_id, stage, n, mean, p95, max, self.discarded, p99);
+        self.len = 0;
+        self.discarded = 0;
+        Some(line)
+    }
+}
+
+struct FrameDiagnostics {
+    player_id: u64,
+    windows: [DiagnosticWindow; 7],
+}
+
+impl FrameDiagnostics {
+    fn new() -> Self {
+        Self { player_id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed), windows: std::array::from_fn(|_| DiagnosticWindow::default()) }
+    }
+    fn record(&mut self, stage: usize, duration: Duration) {
+        if let Some(line) = self.windows[stage].record(self.player_id, DIAGNOSTIC_STAGES[stage], duration.as_secs_f64() * 1000.0) {
+            tracing::info!("{}", line);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GcPressure { #[default] Normal, Medium, High }
+
+impl GcPressure {
+    fn update(self, objects: usize, private_bytes: Option<u64>) -> Self {
+        let bytes = private_bytes.unwrap_or(0);
+        if objects >= 1_000_000 || bytes >= 1024 * 1024 * 1024
+            || (self == Self::High && (objects >= 800_000 || bytes >= 800 * 1024 * 1024)) {
+            Self::High
+        } else if objects >= 500_000 || bytes >= 512 * 1024 * 1024
+            || (self != Self::Normal && (objects >= 400_000 || bytes >= 400 * 1024 * 1024)) {
+            Self::Medium
+        } else { Self::Normal }
+    }
+    fn multiplier(self) -> f64 {
+        match self { Self::Normal => 1.0, Self::Medium => 2.0, Self::High => 4.0 }
+    }
+}
+
+struct MaintenanceBudget {
+    cycle_start: Instant,
+    in_tick: bool,
+    gc_used: Duration,
+    maintenance_used: Duration,
+    gc_steps: u32,
+    gc_limit: Duration,
+}
+
+impl MaintenanceBudget {
+    fn new(gc_limit: Duration) -> Self {
+        Self { cycle_start: Instant::now(), in_tick: false, gc_used: Duration::ZERO,
+            maintenance_used: Duration::ZERO, gc_steps: 0, gc_limit }
+    }
+    fn reset(&mut self) {
+        self.cycle_start = Instant::now();
+        self.gc_used = Duration::ZERO;
+        self.maintenance_used = Duration::ZERO;
+        self.gc_steps = 0;
+    }
+    fn begin_tick(&mut self) { self.reset(); self.in_tick = true; }
+    fn end_tick(&mut self) { self.in_tick = false; }
+    fn refresh_idle(&mut self) {
+        if !self.in_tick && self.cycle_start.elapsed() >= Duration::from_millis(100) { self.reset(); }
+    }
+    fn can_gc(&self) -> bool { self.gc_used < self.gc_limit && self.gc_steps < 64 }
+    fn can_maintain(&self) -> bool { self.maintenance_used < Duration::from_millis(1) }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn player_env(name: &str) -> Option<String> { std::env::var(name).ok() }
+#[cfg(target_family = "wasm")]
+fn player_env(_name: &str) -> Option<String> { None }
+
+fn gc_budget_from_env() -> Duration {
+    let ms = player_env("MOLEHERO_GC_BUDGET_MS").and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && (0.5..=10.0).contains(v)).unwrap_or(2.0);
+    Duration::from_secs_f64(ms / 1000.0)
+}
+
+fn positive_u64_env(name: &str, default: u64) -> u64 {
+    player_env(name).and_then(|s| s.parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(default)
 }
 
 #[cfg(test)]
 mod gc_pacing_tests {
-    use super::collect_gc_incrementally;
+    use super::{collect_gc_incrementally, next_profile_window, DiagnosticWindow, GcPressure, MemoryLedger, PlayerBuilder, SlowFrameBreakdown};
+    use crate::backend::ui::ProcessMemoryStats;
+    use crate::library::EvictionRejectStats;
+    use ruffle_render::backend::RenderMemoryStats;
+    use std::collections::HashMap;
     use gc_arena::{Arena, Gc, Rootable, Static};
     use std::rc::Rc;
+    use std::time::Duration;
+
+    #[test]
+    fn pressure_has_hysteresis_for_objects_and_process_memory() {
+        let mut pressure = GcPressure::Normal;
+        pressure = pressure.update(500_000, None);
+        assert_eq!(pressure, GcPressure::Medium);
+        pressure = pressure.update(450_000, None);
+        assert_eq!(pressure, GcPressure::Medium);
+        pressure = pressure.update(1_000_000, None);
+        assert_eq!(pressure, GcPressure::High);
+        pressure = pressure.update(850_000, None);
+        assert_eq!(pressure, GcPressure::High);
+        pressure = pressure.update(450_000, None);
+        assert_eq!(pressure, GcPressure::Medium);
+        pressure = pressure.update(1, None);
+        assert_eq!(pressure, GcPressure::Normal);
+        assert_eq!(pressure.update(1, Some(1024 * 1024 * 1024)), GcPressure::High);
+    }
+
+    #[test]
+    fn multiple_updates_share_the_tick_gc_budget() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        player.maintenance.begin_tick();
+        player.maintenance.gc_limit = Duration::from_millis(2);
+        player.maintenance.gc_used = Duration::from_millis(2);
+        player.maintenance.gc_steps = 7;
+        player.update(|_| ());
+        player.update(|_| ());
+        assert_eq!(player.maintenance.gc_steps, 7);
+        assert_eq!(player.maintenance.gc_used, Duration::from_millis(2));
+        player.maintenance.begin_tick();
+        assert!(player.maintenance.can_gc());
+        assert_eq!(player.maintenance.gc_steps, 0);
+        player.maintenance.end_tick();
+    }
+
+    #[test]
+    fn tick_timings_accumulate_until_render() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        player.accumulate_tick_timing(Duration::from_millis(7), 1);
+        player.accumulate_tick_timing(Duration::from_millis(11), 2);
+        assert_eq!(player.frame_update_elapsed, Duration::from_millis(18));
+        assert_eq!(player.frame_update_count, 3);
+    }
+
+    #[test]
+    fn slow_frame_breakdown_accumulates_and_resets_at_render() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        player.accumulate_tick_timing(Duration::from_millis(7), 1);
+        player.frame_breakdown.preload_us += 1200;
+        player.frame_breakdown.gc_us += 700;
+        player.frame_breakdown.gc_steps += 1;
+        player.accumulate_tick_timing(Duration::from_millis(11), 0);
+        player.frame_breakdown.preload_us += 300;
+        player.frame_breakdown.gc_us += 400;
+        player.frame_breakdown.gc_steps += 1;
+        assert_eq!(player.frame_breakdown.ticks, 2);
+        assert_eq!(player.frame_breakdown.preload_us, 1500);
+        assert_eq!(player.frame_breakdown.gc_us, 1100);
+        assert_eq!(player.frame_breakdown.gc_steps, 2);
+        player.render_no_draw();
+        assert_eq!(player.frame_breakdown, SlowFrameBreakdown::default());
+        assert_eq!(player.frame_update_elapsed, Duration::ZERO);
+        assert_eq!(player.frame_update_count, 0);
+        assert_eq!(player.render_sequence, 1);
+    }
+
+    #[test]
+    fn memory_ledger_formats_present_and_missing_fields() {
+        let mut ledger = MemoryLedger {
+            movies: 2, audio_sounds: Some(3), gc_objects: 4, gc_cycles: 5,
+            movies_swept: 6, sounds_unloaded: 7,
+            process: Some(ProcessMemoryStats {
+                private_bytes: 2 * 1024 * 1024,
+                working_set_bytes: 3 * 1024 * 1024,
+                rust_heap_live_bytes: Some(1536 * 1024),
+                rust_heap_peak_bytes: None,
+            }),
+            swf_bytes: 8, bitmap_cpu_bytes: 9,
+            render: Some(RenderMemoryStats {
+                pool_active_bytes: Some(4 * 1024 * 1024),
+                readback_active_bytes: Some(512 * 1024),
+                pool_active_unknown_items: 3,
+                ..Default::default()
+            }),
+            audio_bytes: None, evicted_shapes: 10, evicted_bitmaps: 11,
+            rejects: EvictionRejectStats { cooldown: 12, shape_fill: 13, shared_handle: 14, ..Default::default() },
+        };
+        let line = ledger.to_string();
+        let fields: HashMap<_, _> = line.split_whitespace().filter_map(|part| part.split_once('=')).collect();
+        for (key, value) in [
+            ("proc_private_mib", "2.0"), ("proc_ws_mib", "3.0"),
+            ("rust_heap_mib", "1.5"), ("rust_heap_peak_mib", "unavailable"),
+            ("pool_active_mib", "4.0"), ("readback_mib", "0.5"),
+            ("pool_active_unknown_items", "3"), ("audio_bytes", "unavailable"),
+            ("gc_total_kib", "unavailable"), ("evict_rej_cool", "12"),
+            ("evict_rej_shape", "13"), ("evict_rej_shared", "14"),
+        ] {
+            assert_eq!(fields.get(key), Some(&value), "{key}");
+        }
+        ledger.render = None;
+        ledger.process = None;
+        let missing = ledger.to_string();
+        let fields: HashMap<_, _> = missing.split_whitespace().filter_map(|part| part.split_once('=')).collect();
+        for key in ["pool_active_mib", "readback_mib", "rust_heap_mib", "proc_private_mib", "pool_active_unknown_items"] {
+            assert_eq!(fields.get(key), Some(&"unavailable"), "{key}");
+        }
+    }
+
+    #[test]
+    fn profiler_window_steps_independently_and_restarts() {
+        let mut count = 0;
+        assert!(!next_profile_window(&mut count, 3));
+        assert!(!next_profile_window(&mut count, 3));
+        assert!(next_profile_window(&mut count, 3));
+        assert_eq!(count, 0);
+        assert!(!next_profile_window(&mut count, 3));
+        assert!(next_profile_window(&mut count, 1));
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn diagnostic_window_formats_quantiles_and_discarded() {
+        let mut window = DiagnosticWindow::default();
+        assert!(window.record(42, "gc_step", f64::NAN).is_none());
+        assert!(window.record(42, "gc_step", -1.0).is_none());
+        for i in 0..299 {
+            assert!(window.record(42, "gc_step", i as f64).is_none());
+        }
+        let line = window.record(42, "gc_step", 299.0).unwrap();
+        assert_eq!(line, "frame diagnostics: CPU player_id=42 stage=\"gc_step\" n=300 mean_ms=149.500 p95_ms=284.000 max_ms=299.000 discarded=2 p99_ms=296.000");
+        assert_eq!(window.len, 0);
+        assert_eq!(window.discarded, 0);
+    }
 
     #[test]
     fn large_gc_debt_is_paid_incrementally_and_finishes() {
@@ -432,7 +811,24 @@ pub struct Player {
     recent_run_frame_timings: VecDeque<f64>,
     frame_update_elapsed: Duration,
     frame_update_count: u32,
-    weak_dictionary_cleanup_counter: u8,
+    frame_breakdown: SlowFrameBreakdown,
+    render_sequence: u64,
+    profile_frame_counter: u64,
+    diagnostics: FrameDiagnostics,
+    maintenance: MaintenanceBudget,
+    gc_pressure: GcPressure,
+    pressure_sample_time: Instant,
+    pressure_last_objects: usize,
+    pressure_last_private: Option<u64>,
+    pressure_sampled: bool,
+    last_pressure_gc: Option<Instant>,
+    maintenance_next: u8,
+    library_sweep_requested: bool,
+    resource_frame: u64,
+    bitmap_budget_bytes: u64,
+    cold_resource_frames: u64,
+    evicted_shapes: u64,
+    evicted_bitmaps: u64,
     memory_stats_frame_counter: u16,
     gc_cycles: u64,
     movies_swept: u64,
@@ -623,7 +1019,9 @@ impl Player {
     }
 
     pub fn tick(&mut self, dt: FloatDuration) {
+        self.maintenance.begin_tick();
         if !self.is_playing() {
+            self.maintenance.end_tick();
             return;
         }
         let frame_timer = Instant::now();
@@ -676,23 +1074,43 @@ impl Player {
 
         // Adjust playback speed for next frame to stay in sync with timeline audio tracks ("stream" sounds).
         let cur_frame_offset = self.frame_accumulator.as_millis();
+        let audio_started = Instant::now();
         let audio_skew = self.mutate_with_update_context(|context| {
             context
                 .audio_manager
                 .audio_skew_time(context.audio, cur_frame_offset)
         });
         self.frame_accumulator += FloatDuration::from_secs(audio_skew);
+        self.frame_breakdown.audio_us += elapsed_us(audio_started);
 
+        let started = Instant::now();
         self.update_sockets();
+        self.frame_breakdown.socket_us += elapsed_us(started);
+        let started = Instant::now();
         self.update_net_connections();
+        self.frame_breakdown.net_conn_us += elapsed_us(started);
+        let started = Instant::now();
         self.update_workers();
+        self.frame_breakdown.worker_us += elapsed_us(started);
+        let started = Instant::now();
         self.update_timers(dt);
+        self.frame_breakdown.timer_us += elapsed_us(started);
+        let started = Instant::now();
         self.update(|context| {
             StreamManager::tick(context, dt);
         });
+        self.frame_breakdown.stream_us += elapsed_us(started);
+        let started = Instant::now();
         self.audio.tick();
-        self.frame_update_elapsed = frame_timer.elapsed();
-        self.frame_update_count = frame;
+        self.frame_breakdown.audio_us += elapsed_us(started);
+        self.accumulate_tick_timing(frame_timer.elapsed(), frame);
+        self.maintenance.end_tick();
+    }
+
+    fn accumulate_tick_timing(&mut self, elapsed: Duration, frames: u32) {
+        self.frame_update_elapsed += elapsed;
+        self.frame_update_count = self.frame_update_count.saturating_add(frames);
+        self.frame_breakdown.ticks = self.frame_breakdown.ticks.saturating_add(1);
     }
 
     pub fn time_til_next_timer(&self) -> Option<f64> {
@@ -2109,17 +2527,31 @@ impl Player {
             ),
             LoadBehavior::Blocking => (ExecutionLimit::none(), false),
         };
+        let started = Instant::now();
         let preload_finished = self.preload(&mut execution_limit);
+        if self.maintenance.in_tick {
+            self.frame_breakdown.preload_us += elapsed_us(started);
+        }
 
         if !preload_finished && !may_execute_while_streaming {
             return;
         }
 
+        self.resource_frame = self.resource_frame.saturating_add(1);
+        let resource_frame = self.resource_frame;
+        self.enter_arena(|_, root, _| root.library.set_resource_frame(resource_frame));
+        let mut avm2_elapsed = Duration::ZERO;
         self.update(|context| {
             // TODO: Is this order correct?
+            let avm2_started = Instant::now();
             run_all_phases_avm2(context);
+            avm2_elapsed = avm2_started.elapsed();
             Avm1::run_frame(context);
+            let audio_started = Instant::now();
             AudioManager::update_sounds(context);
+            if context.frame_timings_enabled {
+                context.frame_timings.audio_us += elapsed_us(audio_started);
+            }
             LocalConnections::update_connections(context);
 
             // Only run the current list of callbacks - any callbacks added during callback execution
@@ -2128,39 +2560,49 @@ impl Player {
                 (cb.callback)(context, cb.data);
             }
         });
+        self.diagnostics.record(0, avm2_elapsed);
+        if self.maintenance.in_tick {
+            self.frame_breakdown.avm2_us += avm2_elapsed.as_micros().min(u64::MAX as u128) as u64;
+        }
         self.needs_render = true;
         self.memory_stats_frame_counter += 1;
         if self.memory_stats_frame_counter == 1800 {
             self.memory_stats_frame_counter = 0;
-            self.sweep_dead_libraries();
+            self.library_sweep_requested = true;
             if tracing::enabled!(tracing::Level::INFO) {
-                let (movies, gc_objects) = {
+                let (movies, gc_objects, swf_bytes, rejects) = {
                     let arena = self.gc_arena.borrow();
-                    let movies = arena.mutate(|mc, root| root.data.borrow().library.known_movies(mc).len());
-                    (movies, arena.metrics().total_gc_count())
+                    let (movies, swf_bytes, rejects) = arena.mutate(|mc, root| {
+                        let root = root.data.borrow();
+                        (root.library.known_movies(mc).len(), root.library.estimated_swf_bytes(mc),
+                         root.library.eviction_reject_stats())
+                    });
+                    (movies, arena.metrics().total_gc_count(), swf_bytes, rejects)
                 };
-                let audio_sounds = self.audio.registered_sound_count();
-                const MIB: f64 = 1024.0 * 1024.0;
-                let (proc_private_mib, proc_ws_mib) = self.ui.process_memory_bytes()
-                    .map(|(private, working_set)| {
-                        (format!("{:.1}", private as f64 / MIB), format!("{:.1}", working_set as f64 / MIB))
-                    })
-                    .unwrap_or_else(|| ("unavailable".into(), "unavailable".into()));
-                if let Some(stats) = self.renderer.memory_stats() {
-                    tracing::info!(
-                        "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable pool_cached_mib={:.1} pool_reserved_mib={:.1} pool_active_mib=unavailable readback_cached_mib={:.1} readback_reserved_mib={:.1} readback_mib=unavailable",
-                        movies, audio_sounds, gc_objects, self.gc_cycles, self.movies_swept, self.sounds_unloaded, proc_private_mib, proc_ws_mib,
-                        stats.texture_cached_bytes as f64 / MIB,
-                        stats.texture_reserved_bytes as f64 / MIB,
-                        stats.readback_cached_bytes as f64 / MIB,
-                        stats.readback_reserved_bytes as f64 / MIB,
-                    );
-                } else {
-                    tracing::info!(
-                        "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable pool=unavailable",
-                        movies, audio_sounds, gc_objects, self.gc_cycles, self.movies_swept, self.sounds_unloaded, proc_private_mib, proc_ws_mib,
-                    );
-                }
+                let ledger = MemoryLedger {
+                    movies,
+                    audio_sounds: self.audio.registered_sound_count(),
+                    gc_objects,
+                    gc_cycles: self.gc_cycles,
+                    movies_swept: self.movies_swept,
+                    sounds_unloaded: self.sounds_unloaded,
+                    process: self.ui.process_memory_stats(),
+                    swf_bytes,
+                    bitmap_cpu_bytes: crate::bitmap::bitmap_data::live_cpu_bitmap_bytes(),
+                    render: self.renderer.memory_stats(),
+                    audio_bytes: self.audio.memory_bytes(),
+                    evicted_shapes: self.evicted_shapes,
+                    evicted_bitmaps: self.evicted_bitmaps,
+                    rejects,
+                };
+                tracing::info!("{}", ledger);
+            }
+        }
+        if crate::avm2::profiler::is_enabled()
+            && next_profile_window(&mut self.profile_frame_counter, crate::avm2::profiler::profile_window_frames())
+        {
+            if let Some(summary) = crate::avm2::profiler::take_top_hotspots_summary_for_player(self.diagnostics.player_id, 20) {
+                tracing::info!("AVM2 hotspots: {}", summary);
             }
         }
     }
@@ -2176,16 +2618,24 @@ impl Player {
 
     fn render_internal<const DRAW_FRAME: bool>(&mut self) {
         let render_timer = Instant::now();
-        let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
+        let resource_frame = self.resource_frame;
+        let invalidated = self.enter_arena(|_, gc_root, _| {
+            gc_root.library.set_resource_frame(resource_frame);
+            gc_root.stage.invalidated()
+        });
 
+        let render_event_started = Instant::now();
         if invalidated {
             self.update(|context| {
                 let stage = context.stage;
                 stage.broadcast_render(context);
             });
         }
+        let render_event_us = elapsed_us(render_event_started);
 
         let mut background_color = Color::WHITE;
+        let mut render_record = Duration::ZERO;
+        let mut font_sweep_us = 0;
 
         let (cache_draws, commands) = self.enter_arena_mut(|gc_context, gc_root, this| {
             let stage = gc_root.stage;
@@ -2204,7 +2654,9 @@ impl Player {
                 stage,
             };
 
+            let record_started = Instant::now();
             stage.render_viewport(&mut render_context);
+            render_record = record_started.elapsed();
 
             #[cfg(feature = "egui")]
             {
@@ -2222,26 +2674,49 @@ impl Player {
 
             let commands = render_context.commands;
 
+            let font_sweep_started = Instant::now();
             gc_root.library.sweep_font_caches();
+            font_sweep_us = elapsed_us(font_sweep_started);
 
             (cache_draws, commands)
         });
 
-        if DRAW_FRAME {
+        self.diagnostics.record(4, render_record);
+        let submitted = if DRAW_FRAME {
             self.renderer.submit_frame(background_color, commands, cache_draws);
+            true
         } else if !cache_draws.is_empty() {
             self.renderer.submit_frame(background_color, CommandList::new(), cache_draws);
+            true
+        } else { false };
+        // The backend counters cover activity since their previous read.
+        let render_breakdown = self.renderer.take_frame_breakdown();
+        let submit_us = self.renderer.take_submit_cpu_us();
+        if submitted {
+            self.diagnostics.record(5, Duration::from_micros(submit_us));
         }
 
         self.needs_render = false;
         let update = std::mem::take(&mut self.frame_update_elapsed);
         let frames = std::mem::take(&mut self.frame_update_count);
+        let breakdown = std::mem::take(&mut self.frame_breakdown);
+        self.render_sequence = self.render_sequence.saturating_add(1);
         let render = render_timer.elapsed();
+        self.diagnostics.record(6, render);
         let total = update + render;
         if total > Duration::from_millis(100) {
-            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms frames={}",
+            let ms = |us: u64| us as f64 / 1000.0;
+            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms frames={} player_id={} seq={} ticks={} upd(preload={:.1} avm2={:.1} act={:.1} pick={:.1} gc={:.1}/{} maint={:.1} sock={:.1} net={:.1} wrk={:.1} tmr={:.1} strm={:.1} aud={:.1}) rnd(ev={:.1} rec={:.1} font={:.1} draw={:.1} sub={:.1} pool={:.1} poll={:.1} tex={} up_kib={}) transient_kib={}",
                 total.as_secs_f64() * 1000.0, update.as_secs_f64() * 1000.0,
-                render.as_secs_f64() * 1000.0, frames);
+                render.as_secs_f64() * 1000.0, frames, self.diagnostics.player_id, self.render_sequence, breakdown.ticks,
+                ms(breakdown.preload_us), ms(breakdown.avm2_us), ms(breakdown.run_actions_us),
+                ms(breakdown.drag_pick_us), ms(breakdown.gc_us), breakdown.gc_steps, ms(breakdown.maint_us),
+                ms(breakdown.socket_us), ms(breakdown.net_conn_us), ms(breakdown.worker_us),
+                ms(breakdown.timer_us), ms(breakdown.stream_us), ms(breakdown.audio_us),
+                ms(render_event_us), render_record.as_secs_f64() * 1000.0, ms(font_sweep_us),
+                ms(render_breakdown.draw_commands_us), ms(submit_us), ms(render_breakdown.pool_maint_us),
+                ms(render_breakdown.device_poll_us), render_breakdown.texture_creates,
+                render_breakdown.upload_bytes / 1024, render_breakdown.transient_bytes / 1024);
         }
     }
 
@@ -2303,6 +2778,7 @@ impl Player {
     }
 
     pub fn run_actions(context: &mut UpdateContext<'_>) {
+        let started = context.frame_timings_enabled.then(Instant::now);
         // Note that actions can queue further actions, so a while loop is necessary here.
         while let Some(action) = context.action_queue.pop_action() {
             // We don't run frame actions if the clip was removed (or scheduled to be removed) after it queued the action.
@@ -2380,6 +2856,9 @@ impl Player {
                     Avm1::notify_system_listeners(action.clip, listener, method, &args, context);
                 }
             }
+        }
+        if let Some(started) = started {
+            context.frame_timings.run_actions_us += elapsed_us(started);
         }
     }
 
@@ -2477,6 +2956,8 @@ impl Player {
                 notification_sender: this.notification_sender.as_ref(),
                 frame_script_cleanup_queue: VecDeque::new(),
                 frame_work: Default::default(),
+                frame_timings: &mut this.frame_breakdown,
+                frame_timings_enabled: this.maintenance.in_tick,
             };
 
             let prev_frame_rate = *update_context.frame_rate;
@@ -2537,33 +3018,118 @@ impl Player {
         });
 
         // Update mouse state (check for new hovered button, etc.)
+        let started = Instant::now();
         self.mutate_with_update_context(|context| {
             Self::update_drag(context);
         });
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
+        if self.maintenance.in_tick {
+            self.frame_breakdown.drag_pick_us += elapsed_us(started);
+        }
 
-        let completed_gc = collect_gc_incrementally(&mut self.gc_arena.borrow_mut());
-        if completed_gc {
-            self.gc_cycles += 1;
-            self.sweep_dead_libraries();
-        }
-        self.weak_dictionary_cleanup_counter += 1;
-        if self.weak_dictionary_cleanup_counter == 120 {
-            self.weak_dictionary_cleanup_counter = 0;
-            self.mutate_with_update_context(|context| {
-                context.avm2.sweep_weak_dictionaries(context.gc_context);
-            });
-        }
+        self.maintenance.refresh_idle();
+        self.run_incremental_gc();
+        self.run_maintenance_step();
 
         rval
     }
 
-    fn sweep_dead_libraries(&mut self) {
-        let (movies, sounds) = self.enter_arena_mut(|mc, root, player| {
-            root.library.sweep_dead_libraries(mc, player.audio.as_mut())
-        });
-        self.movies_swept += movies as u64;
-        self.sounds_unloaded += sounds as u64;
+    fn sample_gc_pressure(&mut self) {
+        if self.pressure_sample_time.elapsed() < Duration::from_secs(1) { return; }
+        self.pressure_sample_time = Instant::now();
+        let objects = self.gc_arena.borrow().metrics().total_gc_count();
+        let private = self.ui.process_memory_stats().map(|stats| stats.private_bytes);
+        let growing = self.pressure_sampled && (objects > self.pressure_last_objects
+            || matches!((private, self.pressure_last_private), (Some(now), Some(before)) if now > before));
+        self.gc_pressure = self.gc_pressure.update(objects, private);
+        self.pressure_last_objects = objects;
+        self.pressure_last_private = private;
+        self.pressure_sampled = true;
+        if self.gc_pressure == GcPressure::High && growing
+            && self.last_pressure_gc.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
+            let arena = self.gc_arena.borrow();
+            if arena.collection_phase() == gc_arena::arena::CollectionPhase::Sleeping {
+                let metrics = arena.metrics();
+                let target = objects.max(256) as f64 * 2.0;
+                metrics.adjust_debt((target - metrics.allocation_debt()).max(0.0));
+                self.last_pressure_gc = Some(Instant::now());
+            }
+        }
+    }
+
+    fn run_incremental_gc(&mut self) {
+        self.sample_gc_pressure();
+        while self.maintenance.can_gc() {
+            let has_work = {
+                let arena = self.gc_arena.borrow();
+                arena.metrics().allocation_debt() > 0.0
+                    || (arena.metrics().total_gc_count() == 0
+                        && arena.collection_phase() == gc_arena::arena::CollectionPhase::Sweeping)
+            };
+            if !has_work { break; }
+            let started = Instant::now();
+            let (finished, progressed) = collect_gc_step(
+                &mut self.gc_arena.borrow_mut(), 512.0 * self.gc_pressure.multiplier(),
+            );
+            let elapsed = started.elapsed();
+            self.maintenance.gc_used += elapsed;
+            self.maintenance.gc_steps += 1;
+            if self.maintenance.in_tick {
+                self.frame_breakdown.gc_us += elapsed.as_micros().min(u64::MAX as u128) as u64;
+                self.frame_breakdown.gc_steps += 1;
+            }
+            self.diagnostics.record(1, elapsed);
+            if finished {
+                self.gc_cycles = self.gc_cycles.saturating_add(1);
+                self.library_sweep_requested = true;
+            }
+            if finished || !progressed { break; }
+        }
+    }
+
+    fn run_maintenance_step(&mut self) {
+        if !self.maintenance.can_maintain() { return; }
+        // Rotate even when an earlier slice overshoots its soft budget.
+        let stage = self.maintenance_next;
+        self.maintenance_next = (self.maintenance_next + 1) % 3;
+        let started = Instant::now();
+        let diagnostic_stage = match stage {
+            0 => {
+                self.mutate_with_update_context(|context| {
+                    context.avm2.sweep_weak_dictionaries_step(context.gc_context, 1, 32);
+                });
+                2
+            }
+            1 => {
+                let max_libraries = if self.library_sweep_requested { 8 } else { 4 };
+                let (movies, sounds) = self.enter_arena_mut(|mc, root, player| {
+                    root.library.sweep_dead_libraries_step(mc, player.audio.as_mut(), max_libraries, 8, 8)
+                });
+                self.movies_swept = self.movies_swept.saturating_add(movies as u64);
+                self.sounds_unloaded = self.sounds_unloaded.saturating_add(sounds as u64);
+                self.library_sweep_requested = false;
+                3
+            }
+            _ => {
+                let over_budget = self.renderer.memory_stats().is_some_and(|stats| {
+                    stats.active_bitmap_bytes.unwrap_or(0).saturating_add(stats.active_shape_bytes.unwrap_or(0)) > self.bitmap_budget_bytes
+                });
+                let cold_frames = if over_budget { self.cold_resource_frames.min(600) } else { self.cold_resource_frames };
+                let frame = self.resource_frame;
+                let (shapes, bitmaps) = self.enter_arena_mut(|mc, root, _| {
+                    root.library.evict_cold_resources_step(mc, frame, cold_frames, 16)
+                });
+                self.evicted_shapes = self.evicted_shapes.saturating_add(shapes as u64);
+                self.evicted_bitmaps = self.evicted_bitmaps.saturating_add(bitmaps as u64);
+                3
+            }
+        };
+        let elapsed = started.elapsed();
+        self.maintenance.maintenance_used += elapsed;
+        if self.maintenance.in_tick {
+            self.frame_breakdown.maint_us += elapsed.as_micros().min(u64::MAX as u128) as u64;
+        }
+        self.diagnostics.record(diagnostic_stage, elapsed);
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -3229,7 +3795,24 @@ impl PlayerBuilder {
                 recent_run_frame_timings: VecDeque::with_capacity(10),
                 frame_update_elapsed: Duration::ZERO,
                 frame_update_count: 0,
-                weak_dictionary_cleanup_counter: 0,
+                frame_breakdown: SlowFrameBreakdown::default(),
+                render_sequence: 0,
+                profile_frame_counter: 0,
+                diagnostics: FrameDiagnostics::new(),
+                maintenance: MaintenanceBudget::new(gc_budget_from_env()),
+                gc_pressure: GcPressure::Normal,
+                pressure_sample_time: Instant::now(),
+                pressure_last_objects: 0,
+                pressure_last_private: None,
+                pressure_sampled: false,
+                last_pressure_gc: None,
+                maintenance_next: 0,
+                library_sweep_requested: false,
+                resource_frame: 0,
+                bitmap_budget_bytes: positive_u64_env("MOLEHERO_BITMAP_BUDGET_MB", 192).saturating_mul(1024 * 1024),
+                cold_resource_frames: positive_u64_env("MOLEHERO_COLD_RESOURCE_FRAMES", 1800),
+                evicted_shapes: 0,
+                evicted_bitmaps: 0,
                 memory_stats_frame_counter: 0,
                 gc_cycles: 0,
                 movies_swept: 0,

@@ -77,6 +77,11 @@ async fn run() {
     let source_view = current.create_view(&Default::default());
     let output_view = output.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let blend_rect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("blend rectangle"),
+        contents: bytemuck::cast_slice(&[0.0_f32, 0.0, 1.0, 1.0]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("source and destination"),
         layout: &pipeline.get_bind_group_layout(2),
@@ -84,6 +89,7 @@ async fn run() {
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&parent_view) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&source_view) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: blend_rect.as_entire_binding() },
         ],
     });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {

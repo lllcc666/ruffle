@@ -28,6 +28,7 @@ use fnv::FnvHashMap;
 use gc_arena::lock::GcRefLock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_wstr::WStr;
+use std::collections::VecDeque;
 use swf::DoAbc2Flag;
 use swf::avm2::read::Reader;
 use swf::error::AbcParseError;
@@ -58,6 +59,7 @@ pub mod object;
 mod op;
 mod optimizer;
 mod parameters;
+pub mod profiler;
 pub mod property;
 mod property_map;
 mod qname;
@@ -173,9 +175,11 @@ pub struct Avm2<'gc> {
     /// constructed objects in order of their creation, whether or not they are
     /// currently present on the display list. This list keeps track of that.
     broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
+    // A pre-scan result is valid only until a broadcast list is modified.
+    broadcast_precheck: Option<(AvmString<'gc>, Class<'gc>, usize)>,
 
     /// Weak-key dictionaries which need periodic removal of dead-key values.
-    weak_dictionaries: Vec<WeakObject<'gc>>,
+    weak_dictionaries: VecDeque<WeakObject<'gc>>,
 
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
@@ -233,7 +237,8 @@ impl<'gc> Avm2<'gc> {
             native_custom_constructor_table: Default::default(),
             native_fast_call_list: Default::default(),
             broadcast_list: Default::default(),
-            weak_dictionaries: Vec::new(),
+            broadcast_precheck: None,
+            weak_dictionaries: VecDeque::new(),
 
             alias_to_class_map: Default::default(),
             class_to_alias_map: Default::default(),
@@ -382,20 +387,26 @@ impl<'gc> Avm2<'gc> {
     }
 
     pub(crate) fn register_weak_dictionary(&mut self, object: Object<'gc>) {
-        self.weak_dictionaries.push(object.downgrade());
+        self.weak_dictionaries.push_back(object.downgrade());
     }
 
-    pub(crate) fn sweep_weak_dictionaries(&mut self, mc: &Mutation<'gc>) {
-        self.weak_dictionaries.retain(|weak| {
+    pub fn sweep_weak_dictionaries_step(
+        &mut self,
+        mc: &Mutation<'gc>,
+        max_dicts: usize,
+        max_entries_per_dict: usize,
+    ) -> usize {
+        let count = max_dicts.min(self.weak_dictionaries.len());
+        for _ in 0..count {
+            let weak = self.weak_dictionaries.pop_front().expect("bounded by queue length");
             if let Some(object) = weak.upgrade(mc) {
                 if let Some(dictionary) = object.as_dictionary_object() {
-                    dictionary.sweep_dead_weak_keys(mc);
+                    dictionary.sweep_dead_weak_keys_step(mc, max_entries_per_dict);
                 }
-                true
-            } else {
-                false
+                self.weak_dictionaries.push_back(weak);
             }
-        });
+        }
+        count
     }
 
     /// Add an object to the broadcast list.
@@ -416,6 +427,7 @@ impl<'gc> Avm2<'gc> {
             return;
         }
 
+        context.avm2.broadcast_precheck = None;
         let bucket = context.avm2.broadcast_list.entry(event_name).or_default();
 
         for entry in bucket.iter() {
@@ -444,11 +456,28 @@ impl<'gc> Avm2<'gc> {
         event_name: &str,
         on_type: ClassObject<'gc>,
     ) -> bool {
+        let first = Self::first_broadcast_listener(context, event_name, on_type);
+        let precheck = first.and_then(|index| {
+            let name = WStr::from_units(event_name.as_bytes());
+            context.avm2.broadcast_list.get_key_value(name)
+                .map(|(name, _)| (*name, on_type.inner_class_definition(), index))
+        });
+        context.avm2.broadcast_precheck = precheck;
+        first.is_some()
+    }
+
+    /// Remove dead entries and return the first eligible index in the retained list.
+    /// Use this index immediately, before any code can mutate the broadcast list.
+    pub fn first_broadcast_listener(
+        context: &mut UpdateContext<'gc>,
+        event_name: &str,
+        on_type: ClassObject<'gc>,
+    ) -> Option<usize> {
+        // Retaining dead entries can shift a previously cached index.
+        context.avm2.broadcast_precheck = None;
         let name = WStr::from_units(event_name.as_bytes());
         let gc = context.gc_context;
-        let Some(listeners) = context.avm2.broadcast_list.get_mut(name) else {
-            return false;
-        };
+        let listeners = context.avm2.broadcast_list.get_mut(name)?;
         retain_live_listeners(
             listeners,
             |listener| listener.upgrade(gc),
@@ -473,6 +502,24 @@ impl<'gc> Avm2<'gc> {
         on_type: ClassObject<'gc>,
     ) {
         let event_name = event.event().event_type();
+        let start = take_prechecked_broadcast(
+            &mut context.avm2.broadcast_precheck,
+            event_name,
+            on_type.inner_class_definition(),
+        );
+        Self::broadcast_event_from(context, event, on_type, start);
+    }
+
+    /// Broadcast from an index returned by an immediately preceding pre-scan.
+    pub fn broadcast_event_from(
+        context: &mut UpdateContext<'gc>,
+        event: EventObject<'gc>,
+        on_type: ClassObject<'gc>,
+        start: usize,
+    ) {
+        // Dispatch and its final cleanup may mutate the list, including during reentry.
+        context.avm2.broadcast_precheck = None;
+        let event_name = event.event().event_type();
 
         if !BROADCAST_WHITELIST.iter().any(|x| *x == &event_name) {
             return;
@@ -483,7 +530,7 @@ impl<'gc> Avm2<'gc> {
         };
         if el_length == 0 { return; }
 
-        for i in 0..el_length {
+        for i in start..el_length {
             let object = context
                 .avm2
                 .broadcast_list
@@ -500,6 +547,8 @@ impl<'gc> Avm2<'gc> {
                 events::broadcast_event(&mut activation, object, event);
             }
         }
+        // Callbacks may have performed a pre-scan; cleanup below can shift its index.
+        context.avm2.broadcast_precheck = None;
         // Once we're done iterating, remove dead weak references from the list.
         context
             .avm2
@@ -670,6 +719,15 @@ impl<'gc> Avm2<'gc> {
             .load_script(0, &mut activation)
             .expect("Script should load");
         init_native_system_classes(&mut activation);
+
+        // The native-class initialization resolves DisplayObject as a class
+        // definition, but its SystemClasses entry must also reference the
+        // actual class object for frame broadcasts.
+        let display_class = activation.avm2().class_defs().display_object;
+        let display_object = display_class
+            .class_object()
+            .expect("DisplayObject class object should be initialized");
+        activation.avm2().system_classes.as_mut().unwrap().display_object = display_object;
     }
 
     pub fn stage_domain(&self) -> Domain<'gc> {
@@ -743,29 +801,86 @@ impl<'gc> Avm2<'gc> {
     }
 }
 
+// A pre-scan is consumed once and only applies to the same event and class.
+fn take_prechecked_broadcast<K: PartialEq, C: PartialEq>(
+    cached: &mut Option<(K, C, usize)>,
+    name: K,
+    class: C,
+) -> usize {
+    match cached.take() {
+        Some((cached_name, cached_class, index)) if cached_name == name && cached_class == class => index,
+        _ => 0,
+    }
+}
+
 // Upgrade every weak reference once, while stopping the type check after a match.
 fn retain_live_listeners<T, U>(
     listeners: &mut Vec<T>,
     mut upgrade: impl FnMut(&T) -> Option<U>,
     mut eligible: impl FnMut(U) -> bool,
-) -> bool {
-    let mut found = false;
+) -> Option<usize> {
+    let mut first = None;
+    let mut retained = 0;
     listeners.retain(|listener| {
         if let Some(object) = upgrade(listener) {
-            if !found {
-                found = eligible(object);
+            if first.is_none() && eligible(object) {
+                first = Some(retained);
             }
+            retained += 1;
             true
         } else {
             false
         }
     });
-    found
+    first
 }
 
 #[cfg(test)]
 mod broadcast_listener_tests {
-    use super::retain_live_listeners;
+    use super::{retain_live_listeners, take_prechecked_broadcast, Activation, Avm2};
+    use crate::avm2::object::TObject;
+    use crate::player::PlayerBuilder;
+    use crate::string::AvmString;
+
+    #[test]
+    fn precheck_is_single_use_and_requires_matching_event_and_class() {
+        let mut cached = Some(("enterFrame", 7, 3));
+        assert_eq!(take_prechecked_broadcast(&mut cached, "enterFrame", 7), 3);
+        assert_eq!(take_prechecked_broadcast(&mut cached, "enterFrame", 7), 0);
+        cached = Some(("enterFrame", 7, 3));
+        assert_eq!(take_prechecked_broadcast(&mut cached, "exitFrame", 7), 0);
+        cached = Some(("enterFrame", 7, 3));
+        assert_eq!(take_prechecked_broadcast(&mut cached, "enterFrame", 8), 0);
+        assert!(cached.is_none());
+    }
+
+    #[test]
+    fn registering_a_listener_invalidates_the_precheck() {
+        let player = PlayerBuilder::new().build();
+        player.lock().unwrap().mutate_with_update_context(|context| {
+            let domain = context.avm2.playerglobals_domain();
+            let mut activation = Activation::from_domain(context, domain);
+            let display_class = activation.avm2().classes().display_object;
+            assert_eq!(Avm2::first_broadcast_listener(activation.context, "enterFrame", display_class), None);
+            let dispatcher = activation.avm2().classes().eventdispatcher;
+            let sprite = activation.avm2().classes().sprite;
+            let other = dispatcher.construct(&mut activation, &[]).unwrap().as_object().unwrap();
+            let first = sprite.construct(&mut activation, &[]).unwrap().as_object().unwrap();
+            let next = sprite.construct(&mut activation, &[]).unwrap().as_object().unwrap();
+            let display_type = display_class.inner_class_definition();
+            assert!(display_type == activation.avm2().class_defs().display_object);
+            assert!(!other.is_of_type(display_type));
+            assert!(first.is_of_type(display_type));
+            let name = AvmString::new_utf8(activation.gc(), "enterFrame");
+            Avm2::register_broadcast_listener(activation.context, other, name);
+            Avm2::register_broadcast_listener(activation.context, first, name);
+            assert_eq!(Avm2::first_broadcast_listener(activation.context, "enterFrame", display_class), Some(1));
+            assert!(Avm2::has_broadcast_listener(activation.context, "enterFrame", display_class));
+            assert_eq!(activation.context.avm2.broadcast_precheck.as_ref().map(|entry| entry.2), Some(1));
+            Avm2::register_broadcast_listener(activation.context, next, name);
+            assert!(activation.context.avm2.broadcast_precheck.is_none());
+        });
+    }
 
     #[test]
     fn upgrades_once_and_prunes_dead_after_a_match() {
@@ -777,14 +892,16 @@ mod broadcast_listener_tests {
             |listener| { upgrades += 1; *listener },
             |eligible| { type_checks += 1; eligible },
         );
-        assert!(found);
+        assert_eq!(found, Some(1));
         assert_eq!(upgrades, 5);
         assert_eq!(type_checks, 2);
         assert_eq!(listeners, vec![Some(false), Some(true), Some(true)]);
 
         let mut listeners = vec![None, Some(false)];
-        assert!(!retain_live_listeners(&mut listeners, |listener| *listener, |v| v));
+        assert_eq!(retain_live_listeners(&mut listeners, |listener| *listener, |v| v), None);
         assert_eq!(listeners, vec![Some(false)]);
+        let mut empty: Vec<Option<bool>> = Vec::new();
+        assert_eq!(retain_live_listeners(&mut empty, |listener| *listener, |v| v), None);
     }
 }
 

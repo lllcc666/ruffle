@@ -1,4 +1,6 @@
-use std::cell::OnceCell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use crate::backend::audio::SoundHandle;
 use crate::binary_data::BinaryData;
@@ -32,6 +34,15 @@ pub enum Character<'gc> {
     BinaryData(Gc<'gc, BinaryData>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BitmapEvictionOutcome {
+    Evicted,
+    Cooldown,
+    ShapeFill,
+    SharedHandle,
+    Unloaded,
+}
+
 #[derive(Collect, Debug)]
 #[collect(no_drop)]
 pub struct BitmapCharacter<'gc> {
@@ -39,7 +50,11 @@ pub struct BitmapCharacter<'gc> {
     compressed: CompressedBitmap,
     /// A lazily constructed GPU handle, used when performing fills with this bitmap
     #[collect(require_static)]
-    handle: OnceCell<BitmapHandle>,
+    handle: RefCell<Option<BitmapHandle>>,
+    #[collect(require_static)]
+    last_used_frame: Cell<u64>,
+    #[collect(require_static)]
+    referenced_by_shape_fill: Cell<bool>,
     /// The bitmap class set by `SymbolClass` - this is used when we instantaite
     /// a `Bitmap` displayobject.
     avm2_class: Lock<BitmapClass<'gc>>,
@@ -49,7 +64,9 @@ impl<'gc> BitmapCharacter<'gc> {
     pub fn new(compressed: CompressedBitmap) -> Self {
         Self {
             compressed,
-            handle: OnceCell::default(),
+            handle: RefCell::new(None),
+            last_used_frame: Cell::new(0),
+            referenced_by_shape_fill: Cell::new(false),
             avm2_class: Lock::new(BitmapClass::NoSubclass),
         }
     }
@@ -70,15 +87,51 @@ impl<'gc> BitmapCharacter<'gc> {
         &self,
         backend: &mut dyn RenderBackend,
     ) -> Result<BitmapHandle, RenderError> {
-        // FIXME - use `OnceCell::get_or_try_init` when stabilized.
-        if let Some(handle) = self.handle.get() {
+        self.bitmap_handle_at(backend, self.last_used_frame.get())
+    }
+
+    pub(crate) fn bitmap_handle_at(
+        &self,
+        backend: &mut dyn RenderBackend,
+        frame: u64,
+    ) -> Result<BitmapHandle, RenderError> {
+        self.last_used_frame.set(frame);
+        if let Some(handle) = self.handle.borrow().as_ref() {
             return Ok(handle.clone());
         }
         let decoded = self.compressed.decode()?;
-        let new_handle = backend.register_bitmap(decoded)?;
-        // FIXME - do we ever want to release this handle, to avoid taking up GPU memory?
-        self.handle.set(new_handle.clone()).unwrap();
-        Ok(new_handle)
+        let handle = backend.register_bitmap(decoded)?;
+        *self.handle.borrow_mut() = Some(handle.clone());
+        Ok(handle)
+    }
+
+    /// A shape mesh may retain a raw GPU texture without retaining BitmapHandle.
+    pub(crate) fn mark_shape_fill(&self) {
+        self.referenced_by_shape_fill.set(true);
+    }
+
+    /// Release only a cold handle proven to have no other known owners.
+    pub fn try_evict_if_cold(&self, min_frame: u64) -> bool {
+        self.try_evict_if_cold_with_reason(min_frame) == BitmapEvictionOutcome::Evicted
+    }
+
+    pub(crate) fn try_evict_if_cold_with_reason(&self, min_frame: u64) -> BitmapEvictionOutcome {
+        // Count exactly one reason per scan: unloaded, shape fill, cooldown, then shared.
+        let mut slot = self.handle.borrow_mut();
+        let Some(handle) = slot.as_ref() else {
+            return BitmapEvictionOutcome::Unloaded;
+        };
+        if self.referenced_by_shape_fill.get() {
+            return BitmapEvictionOutcome::ShapeFill;
+        }
+        if self.last_used_frame.get() >= min_frame {
+            return BitmapEvictionOutcome::Cooldown;
+        }
+        if Arc::strong_count(&handle.0) != 1 {
+            return BitmapEvictionOutcome::SharedHandle;
+        }
+        *slot = None;
+        BitmapEvictionOutcome::Evicted
     }
 }
 
@@ -95,7 +148,50 @@ pub enum CompressedBitmap {
         width: u32,
         height: u32,
     },
-    Lossless(DefineBitsLossless<'static>),
+    Lossless {
+        id: u16,
+        format: swf::BitmapFormat,
+        width: u16,
+        height: u16,
+        version: u8,
+        data: SwfSlice,
+    },
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+    use crate::tag_utils::SwfMovieData;
+    use gc_arena::{Arena, Rootable};
+    use ruffle_render::bitmap::BitmapHandleImpl;
+    #[derive(Debug)]
+    struct TestHandle;
+    impl BitmapHandleImpl for TestHandle {}
+
+    #[test]
+    fn bitmap_eviction_requires_cold_unique_and_never_used_by_shape() {
+        let arena = Arena::<Rootable![()]>::new(|_| ());
+        arena.mutate(|mc, _| {
+            let movie = crate::tag_utils::SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let bitmap = BitmapCharacter::new(CompressedBitmap::Jpeg {
+                data: SwfSlice::empty(movie), alpha: None, jpeg_tables: None, width: 1, height: 1,
+            });
+            bitmap.mark_shape_fill();
+            assert_eq!(bitmap.try_evict_if_cold_with_reason(0), BitmapEvictionOutcome::Unloaded);
+            bitmap.referenced_by_shape_fill.set(false);
+            let handle = BitmapHandle(Arc::new(TestHandle));
+            *bitmap.handle.borrow_mut() = Some(handle.clone());
+            bitmap.last_used_frame.set(5);
+            assert_eq!(bitmap.try_evict_if_cold_with_reason(5), BitmapEvictionOutcome::Cooldown);
+            assert_eq!(bitmap.try_evict_if_cold_with_reason(6), BitmapEvictionOutcome::SharedHandle);
+            drop(handle);
+            bitmap.mark_shape_fill();
+            assert_eq!(bitmap.try_evict_if_cold_with_reason(6), BitmapEvictionOutcome::ShapeFill);
+            bitmap.referenced_by_shape_fill.set(false);
+            assert!(bitmap.try_evict_if_cold(6));
+            assert_eq!(bitmap.try_evict_if_cold_with_reason(6), BitmapEvictionOutcome::Unloaded);
+        });
+    }
 }
 
 impl CompressedBitmap {
@@ -105,9 +201,9 @@ impl CompressedBitmap {
                 width: *width,
                 height: *height,
             },
-            CompressedBitmap::Lossless(define_bits_lossless) => BitmapSize {
-                width: define_bits_lossless.width.into(),
-                height: define_bits_lossless.height.into(),
+            CompressedBitmap::Lossless { width, height, .. } => BitmapSize {
+                width: (*width).into(),
+                height: (*height).into(),
             },
         }
     }
@@ -129,8 +225,16 @@ impl CompressedBitmap {
                     alpha.as_ref().map(|alpha| alpha.as_ref()),
                 )
             }
-            CompressedBitmap::Lossless(define_bits_lossless) => {
-                ruffle_render::utils::decode_define_bits_lossless(define_bits_lossless)
+            CompressedBitmap::Lossless { id, format, width, height, version, data } => {
+                let tag = DefineBitsLossless {
+                    id: *id,
+                    format: *format,
+                    width: *width,
+                    height: *height,
+                    version: *version,
+                    data: Cow::Borrowed(data.as_ref()),
+                };
+                ruffle_render::utils::decode_define_bits_lossless(&tag)
             }
         }
     }

@@ -39,11 +39,11 @@ pub fn add_event_listener<'gc>(
     let use_capture = args.get_bool(2);
     let priority = args.get_i32(3);
 
-    //TODO: If we ever get weak GC references, we should respect `useWeakReference`.
+    let use_weak_reference = args.get_bool(4);
     dispatch_list
         .as_dispatch_mut(activation.gc())
         .expect("Internal properties should have what I put in them")
-        .add_event_listener(event_type, priority, listener, use_capture);
+        .add_event_listener(event_type, priority, listener, use_capture, use_weak_reference, activation.gc());
 
     Avm2::register_broadcast_listener(activation.context, this, event_type);
 
@@ -66,7 +66,7 @@ pub fn remove_event_listener<'gc>(
     dispatch_list
         .as_dispatch_mut(activation.gc())
         .expect("Internal properties should have what I put in them")
-        .remove_event_listener(event_type, listener, use_capture);
+        .remove_event_listener(event_type, listener, use_capture, activation.gc());
 
     Ok(Value::Undefined)
 }
@@ -85,7 +85,7 @@ pub fn has_event_listener<'gc>(
     let does_have = dispatch_list
         .as_dispatch()
         .expect("Internal properties should have what I put in them")
-        .has_event_listener(event_type)
+        .has_event_listener(event_type, activation.gc())
         .into();
 
     Ok(does_have)
@@ -105,7 +105,7 @@ pub fn will_trigger<'gc>(
     if dispatch_list
         .as_dispatch()
         .expect("Internal properties should have what I put in them")
-        .has_event_listener(event_type)
+        .has_event_listener(event_type, activation.gc())
     {
         return Ok(true.into());
     }

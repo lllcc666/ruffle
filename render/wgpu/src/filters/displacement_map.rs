@@ -194,6 +194,7 @@ impl DisplacementMapFilter {
         let map_handle = filter.map_bitmap.clone()?;
         let map_texture = as_texture(&map_handle);
         let map_view = map_texture.texture.create_view(&Default::default());
+        texture_pool.note_upload_bytes(self.uniform_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.uniform_buffer, 0, self.uniform_size)
             .copy_from_slice(bytemuck::cast_slice(&[DisplacementMapUniform {
@@ -221,6 +222,7 @@ impl DisplacementMapFilter {
                 viewscale_x: filter.viewscale_x,
                 viewscale_y: filter.viewscale_y,
             }]));
+        texture_pool.note_upload_bytes(self.vertices_size.get());
         staging_belt
             .write_buffer(draw_encoder, &self.vertex_buffer, 0, self.vertices_size)
             .copy_from_slice(bytemuck::cast_slice(&[source.vertices()]));

@@ -17,11 +17,53 @@ use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex}
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use swf::GradientSpread;
 pub use wgpu;
 pub use wgpu_profiler;
 
 type Error = Box<dyn std::error::Error>;
+
+#[derive(Debug)]
+struct MemoryCharge {
+    bytes: u64,
+    counter: Arc<AtomicU64>,
+}
+
+impl MemoryCharge {
+    fn new(counter: &Arc<AtomicU64>, bytes: u64) -> Self {
+        counter.fetch_add(bytes, Ordering::Relaxed);
+        Self { bytes, counter: Arc::clone(counter) }
+    }
+}
+
+impl Drop for MemoryCharge {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn timed_submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+    queue: &wgpu::Queue,
+    command_buffers: I,
+    counter: &AtomicU64,
+) -> wgpu::SubmissionIndex {
+    #[cfg(not(target_family = "wasm"))]
+    let start = std::time::Instant::now();
+    #[cfg(target_family = "wasm")]
+    let start = web_sys::window().and_then(|window| window.performance()).map(|p| p.now());
+    let index = queue.submit(command_buffers);
+    #[cfg(not(target_family = "wasm"))]
+    let elapsed = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    #[cfg(target_family = "wasm")]
+    let elapsed = start.and_then(|start| web_sys::window().and_then(|w| w.performance()).map(|p| ((p.now() - start) * 1000.0).max(0.0) as u64)).unwrap_or(0);
+    counter.fetch_add(elapsed, Ordering::Relaxed);
+    index
+}
+
+fn take_submit_cpu_us(counter: &AtomicU64) -> u64 {
+    counter.swap(0, Ordering::Relaxed)
+}
 
 #[macro_use]
 pub mod utils;
@@ -179,20 +221,20 @@ impl QueueSyncHandle {
         self,
         with_rgba: F,
         frame: &mut ActiveFrame,
-    ) -> R {
+    ) -> Result<R, ruffle_render::error::Error> {
         match self {
             QueueSyncHandle::AlreadyCopied {
                 index,
                 buffer,
                 copy_dimensions,
                 descriptors,
-            } => capture_image(
-                &descriptors.device,
-                &buffer,
-                &copy_dimensions,
-                index,
-                with_rgba,
-            ),
+            } => {
+                let result = capture_image(
+                    &descriptors.device, &buffer, &copy_dimensions, index, with_rgba,
+                );
+                if result.is_err() { buffer.discard(); }
+                result
+            },
             QueueSyncHandle::NotCopied {
                 handle,
                 copy_area,
@@ -245,9 +287,11 @@ impl QueueSyncHandle {
 
                 // After we've read pixels from a texture enough times, we'll store this buffer so that
                 // future reads will be faster (it'll copy as part of the draw process instead)
-                texture
-                    .copy_count
-                    .set(texture.copy_count.get().saturating_add(1));
+                if image.is_ok() {
+                    texture.copy_count.set(texture.copy_count.get().saturating_add(1));
+                } else {
+                    buffer.discard();
+                }
 
                 image
             }
@@ -264,6 +308,31 @@ pub struct Texture {
     clamped_linear: OnceCell<BitmapBinds>,
     clamped_nearest: OnceCell<BitmapBinds>,
     copy_count: Cell<u8>,
+    _memory_charge: Option<MemoryCharge>,
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+
+    #[test]
+    fn charge_tracks_shared_wrapper_lifetime() {
+        let counter = Arc::new(AtomicU64::new(0));
+        let charge = Arc::new(MemoryCharge::new(&counter, 128));
+        let second = Arc::clone(&charge);
+        assert_eq!(counter.load(Ordering::Relaxed), 128);
+        drop(charge);
+        assert_eq!(counter.load(Ordering::Relaxed), 128);
+        drop(second);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn submit_counter_is_taken_once() {
+        let counter = AtomicU64::new(37);
+        assert_eq!(take_submit_cpu_us(&counter), 37);
+        assert_eq!(take_submit_cpu_us(&counter), 0);
+    }
 }
 
 impl Texture {

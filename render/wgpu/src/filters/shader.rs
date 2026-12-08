@@ -27,6 +27,7 @@ impl ShaderFilter {
         descriptors: &Descriptors,
         texture_pool: &mut TexturePool,
         draw_encoder: &mut wgpu::CommandEncoder,
+        staging_belt: &mut wgpu::util::StagingBelt,
         source: &FilterSource<'a>,
         mut filter: ShaderFilterArgs<'a>,
     ) -> CommandTarget {
@@ -62,6 +63,7 @@ impl ShaderFilter {
             &filter.shader_args,
             target.color_texture(),
             draw_encoder,
+            staging_belt,
             target.color_attachments(),
             target.sample_count(),
             source,
