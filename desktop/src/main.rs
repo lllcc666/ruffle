@@ -91,11 +91,13 @@ struct TrackingAllocator<A> {
 }
 
 impl<A> TrackingAllocator<A> {
+    #[cfg(test)]
     const fn new(inner: A) -> Self {
         Self::with_gate(inner, Self::default_gate())
     }
 
     /// Unit tests always track; the shipped binary follows `MOLEHERO_HEAP_STATS`.
+    #[cfg(test)]
     const fn default_gate() -> &'static TrackingGate {
         #[cfg(test)]
         {

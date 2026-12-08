@@ -1,0 +1,320 @@
+{
+  "version": 1,
+  "commit": "7366c41ca89c050f4a50cc06086971700df12dba76dc4bba6ce73ebf790582cd",
+  "start": "2026-12-08T23:32:24.0000000+08:00",
+  "end": "2026-12-08T23:38:55.0000000+08:00",
+  "duration_seconds": 391.0,
+  "exit_code": 0,
+  "panic_count": 0,
+  "slow_count": 29,
+  "align_seconds": 71,
+  "stages_full": {
+    "avm2_frame": {
+      "windows": 37,
+      "samples": 11100,
+      "mean_ms": 2.735,
+      "p95_ms": 3.074,
+      "p99_ms": 4.904,
+      "max_ms": 182.41
+    },
+    "gc_step": {
+      "windows": 84,
+      "samples": 25200,
+      "mean_ms": 0.387,
+      "p95_ms": 1.684,
+      "p99_ms": 2.367,
+      "max_ms": 11.226
+    },
+    "library_sweep": {
+      "windows": 176,
+      "samples": 52800,
+      "mean_ms": 0.007,
+      "p95_ms": 0.017,
+      "p99_ms": 0.022,
+      "max_ms": 0.407
+    },
+    "render_record": {
+      "windows": 39,
+      "samples": 11700,
+      "mean_ms": 1.235,
+      "p95_ms": 1.59,
+      "p99_ms": 1.984,
+      "max_ms": 87.047
+    },
+    "render_total": {
+      "windows": 39,
+      "samples": 11700,
+      "mean_ms": 3.898,
+      "p95_ms": 4.204,
+      "p99_ms": 7.467,
+      "max_ms": 130.805
+    },
+    "weak_sweep": {
+      "windows": 87,
+      "samples": 26100,
+      "mean_ms": 0.003,
+      "p95_ms": 0.004,
+      "p99_ms": 0.005,
+      "max_ms": 43.73
+    },
+    "wgpu_submit": {
+      "windows": 39,
+      "samples": 11700,
+      "mean_ms": 0.322,
+      "p95_ms": 0.37,
+      "p99_ms": 0.595,
+      "max_ms": 5.169
+    }
+  },
+  "stages_align": {
+    "avm2_frame": {
+      "windows": 5,
+      "samples": 1500,
+      "mean_ms": 3.417,
+      "p95_ms": 5.353,
+      "p99_ms": 8.821,
+      "max_ms": 33.509
+    },
+    "gc_step": {
+      "windows": 20,
+      "samples": 6000,
+      "mean_ms": 0.349,
+      "p95_ms": 1.386,
+      "p99_ms": 2.238,
+      "max_ms": 9.314
+    },
+    "library_sweep": {
+      "windows": 38,
+      "samples": 11400,
+      "mean_ms": 0.006,
+      "p95_ms": 0.018,
+      "p99_ms": 0.021,
+      "max_ms": 0.407
+    },
+    "render_record": {
+      "windows": 5,
+      "samples": 1500,
+      "mean_ms": 1.184,
+      "p95_ms": 1.853,
+      "p99_ms": 2.477,
+      "max_ms": 33.188
+    },
+    "render_total": {
+      "windows": 5,
+      "samples": 1500,
+      "mean_ms": 4.186,
+      "p95_ms": 14.186,
+      "p99_ms": 18.348,
+      "max_ms": 130.805
+    },
+    "weak_sweep": {
+      "windows": 18,
+      "samples": 5400,
+      "mean_ms": 0.001,
+      "p95_ms": 0.004,
+      "p99_ms": 0.005,
+      "max_ms": 0.016
+    },
+    "wgpu_submit": {
+      "windows": 5,
+      "samples": 1500,
+      "mean_ms": 0.35,
+      "p95_ms": 0.968,
+      "p99_ms": 1.253,
+      "max_ms": 5.169
+    }
+  },
+  "memory": {
+    "samples": 6,
+    "start_private_mib": 2396.5,
+    "end_private_mib": 2481.9,
+    "delta_private_mib": 85.4,
+    "slope_mib_per_s": 0.2837,
+    "start_ws_mib": 1463.7,
+    "end_ws_mib": 1611.9,
+    "last_shape_cpu_bytes": 73501192.0,
+    "last_active_shape_bytes": 51400472.0
+  },
+  "private_vm": "priv=2454.5MiB(regs=5850) mapped=241.8MiB img=214.9MiB [<1M=741.2 1-16M=277.0 16-64M=604.3 >=64M=832.0 top=64.0MiB]",
+  "slow_totals": {
+    "total": {
+      "sum": 4510.9,
+      "max": 400.1,
+      "nonzero": 29
+    },
+    "update": {
+      "sum": 3367.5,
+      "max": 354.8,
+      "nonzero": 29
+    },
+    "render": {
+      "sum": 1143.9,
+      "max": 140.3,
+      "nonzero": 29
+    },
+    "sock": {
+      "sum": 1493.5,
+      "max": 321.7,
+      "nonzero": 17
+    },
+    "avm2": {
+      "sum": 652.3,
+      "max": 184.3,
+      "nonzero": 28
+    },
+    "pick": {
+      "sum": 526.4,
+      "max": 86.8,
+      "nonzero": 26
+    },
+    "rec": {
+      "sum": 598.3,
+      "max": 87.0,
+      "nonzero": 29
+    },
+    "draw": {
+      "sum": 357.4,
+      "max": 54.8,
+      "nonzero": 29
+    },
+    "sub": {
+      "sum": 45.0,
+      "max": 5.2,
+      "nonzero": 29
+    },
+    "pool": {
+      "sum": 17.1,
+      "max": 2.3,
+      "nonzero": 28
+    },
+    "poll": {
+      "sum": 2.1,
+      "max": 0.8,
+      "nonzero": 6
+    },
+    "tex": {
+      "sum": 3382.0,
+      "max": 375.0,
+      "nonzero": 21
+    },
+    "up_kib": {
+      "sum": 451939.0,
+      "max": 63066.0,
+      "nonzero": 29
+    },
+    "tb": {
+      "sum": 182.0,
+      "max": 36.0,
+      "nonzero": 20
+    },
+    "te": {
+      "sum": 312.0,
+      "max": 47.0,
+      "nonzero": 13
+    },
+    "eh": {
+      "sum": 36.0,
+      "max": 22.0,
+      "nonzero": 5
+    },
+    "tp": {
+      "sum": 2888.0,
+      "max": 330.0,
+      "nonzero": 21
+    },
+    "eo": {
+      "sum": 14.0,
+      "max": 4.0,
+      "nonzero": 7
+    },
+    "ub": {
+      "sum": 449240.0,
+      "max": 62879.0,
+      "nonzero": 20
+    },
+    "uu": {
+      "sum": 0.0,
+      "max": 0.0,
+      "nonzero": 0
+    },
+    "ug": {
+      "sum": 2694.0,
+      "max": 187.0,
+      "nonzero": 29
+    }
+  },
+  "slow_frame_per_second": 0.0742,
+  "slow_ms_per_second": 11.54,
+  "hotspots": [
+    {
+      "name": "flash.display::MovieClip/gotoAndStop()",
+      "self_ms": 6129.8,
+      "calls": 42389,
+      "windows": 9,
+      "max_self_ms": 1383.9
+    },
+    {
+      "name": "flash.display::BitmapData/draw()",
+      "self_ms": 1736.4,
+      "calls": 284,
+      "windows": 6,
+      "max_self_ms": 748.0
+    },
+    {
+      "name": "flash.display::Loader/loadBytes()",
+      "self_ms": 621.7,
+      "calls": 328,
+      "windows": 7,
+      "max_self_ms": 195.1
+    },
+    {
+      "name": "utils::DllLoader$/doDec()",
+      "self_ms": 565.6,
+      "calls": 46,
+      "windows": 1,
+      "max_self_ms": 565.6
+    },
+    {
+      "name": "com.taomee.plugins.bitmapController.display::BitmapPlayer/bitmapDataUpdate()",
+      "self_ms": 292.6,
+      "calls": 114591,
+      "windows": 19,
+      "max_self_ms": 17.5
+    },
+    {
+      "name": "com.mole2.core.config.xml::ClothXMLInfo$/getClothXML()",
+      "self_ms": 288.0,
+      "calls": 442,
+      "windows": 8,
+      "max_self_ms": 134.7
+    },
+    {
+      "name": "flash.display::BitmapData/getPixel32()",
+      "self_ms": 218.3,
+      "calls": 236566,
+      "windows": 6,
+      "max_self_ms": 133.4
+    },
+    {
+      "name": "flash.display::BitmapData/init()",
+      "self_ms": 204.6,
+      "calls": 646,
+      "windows": 6,
+      "max_self_ms": 94.1
+    },
+    {
+      "name": "XML/init()",
+      "self_ms": 187.7,
+      "calls": 6301,
+      "windows": 2,
+      "max_self_ms": 182.1
+    },
+    {
+      "name": "Date()",
+      "self_ms": 144.8,
+      "calls": 19016,
+      "windows": 18,
+      "max_self_ms": 21.9
+    }
+  ]
+}

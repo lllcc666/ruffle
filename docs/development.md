@@ -1,31 +1,117 @@
 # 开发与工作流
 
-本机为 Windows + PowerShell 7、VS 2022 C++ x64、JDK、Rust 和 WebView2 SDK。Ruffle 源码直接位于仓库根目录；稀疏检出排除上游测试资源 `tests/tests/swfs/`。边界和缓存见 [AGENTS.md](../AGENTS.md)。
+本机为 Windows + PowerShell 7、VS 2022 C++ x64、JDK、Rust 与 WebView2 SDK。Ruffle 源码直接位于仓库根目录；稀疏检出排除上游测试资源 `tests/tests/swfs/`。红线与边界见 [AGENTS.md](../AGENTS.md)，轮次与指标见 [轮次台账](ROUNDS.md)。
 
 ## 统一入口
 
 ```powershell
+pwsh -NoProfile -File tools/mh.ps1 report [-Session N] [-Baseline <名>] [-Json]
 pwsh -NoProfile -File tools/mh.ps1 logs [-Session 1] [-AllSessions] [-Json]
 pwsh -NoProfile -File tools/mh.ps1 env [-Refresh]
 pwsh -NoProfile -File tools/mh.ps1 doctor
+pwsh -NoProfile -File tools/mh.ps1 test -Changed
 pwsh -NoProfile -File tools/mh.ps1 test -Scripts
 pwsh -NoProfile -File tools/mh.ps1 test -Core -Audio -Wgpu -Dx12 -Host
 pwsh -NoProfile -File tools/mh.ps1 build [-KeepOld] [-Force] [-RefreshEnv] [-CheckReuse]
-pwsh -NoProfile -File tools/mh.ps1 deliver -LocalBuild -DeliverName '<独立文件名>.exe'
+pwsh -NoProfile -File tools/mh.ps1 deliver -LocalBuild -DeliverName '<独立文件名>.exe' [-KeepExes]
 pwsh -NoProfile -File tools/mh.ps1 install -RunId '<Actions运行ID>'
+pwsh -NoProfile -File tools/mh.ps1 verify ...
+pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 ```
 
-`logs` 按 host 记录的北京时间会话边界过滤 UTC 日志，输出 SHA、退出码、全部内存样本、慢帧 Top 10、错误模板和可定时的 panic；默认最近会话，`-Session 4` 为倒数第四个。重叠会话、缺少结束记录及无时间戳 panic 不可可靠归属；只有一个内存样本时增量为空。URL 的 `mm=` 被脱敏，分享前仍须核对其他敏感信息。
+模块拆分在 `tools/mh/`：`env.ps1`、`logs.ps1`、`report.ps1`、`test.ps1`、`build.ps1`、`deliver.ps1`、`gc.ps1`，由 `tools/mh.psm1` 聚合加载并保留为兼容入口。**子文件统一使用 `.ps1` 扩展名**：Windows PowerShell 对 `.psm1` 的 dot-source 会回落到文件关联并弹出记事本，禁止把子模块改回 `.psm1`。
 
-`test` 可组合 `-Core`、`-Audio`、`-Wgpu`、`-Dx12`、`-Host`、`-Scripts`、`-All`；Core 覆盖音频时不重复运行该子集，Dx12 选择标为 ignored 的 `gpu_` 测试。前四组调用离线 Cargo 测试；宿主夹具可能编译测试程序；脚本组运行三个 PowerShell 测试脚本。根据任务授权选择，未改 Rust 时无需运行 Cargo；各 Cargo 和宿主分组在本次脚本改造中未运行。
+### report —— 一键跨轮回归
 
-`env` 将 VS x64 环境、JDK 与固定 Rust/Cargo 路径注入当前进程；调用子进程不会改变父 PowerShell 环境，需要当前会话使用时先 `Import-Module ./tools/mh.psm1; Import-MhDevEnv`。缓存保存到 `build/.env-cache.json`，校验 vcvars64、java、rustup 的路径及时间戳；`-Refresh` 强制重建。删除缓存可强制冷加载；捕获临时 CMD 在正常完成或失败时清理。
+读取最近会话，按阶段汇总并与已保存基线做同名阶段差异；基线位于 `tools/perf/baselines/<轮次>-<提交前8位>.json`，当前权威基线为 `r6-08e828b9.json`。免去此前多次手跑 `summarize`/`compare` 才能对齐的工作。未指定 `-Baseline` 时自动使用最近一次交付的基线。
 
-本次离线实测：日志单会话 349.39 ms、26 会话 162.50 ms（后者为同进程第二次调用）。PE 资源校验首次 169.51 ms、重复 62.87 ms；对照输入来自 EXE 内的测试夹具，未与原始输入文件比对。为检测 VS 实例切换，环境缓存命中仍需查询 vswhere。
+### logs —— 会话级解析
 
-`build` 可复用已有直接本机构建：工作树无未提交项、提交、Rust 版本、MSVC/JDK 等工具路径、大小与时间戳及构建环境变量指纹相同，来源声明为干净且实际运行时 SHA 匹配。任一条件不满足则构建；`-Force` 禁用跳过，`-CheckReuse` 只报告判定且不编译。旧来源没有构建环境指纹时不复用；该指纹覆盖记录的工具和变量，不能证明全部依赖或工具链文件未发生变化。
+按 host 记录的北京时间会话边界过滤 UTC 日志，输出 SHA、退出码、全部内存样本、慢帧 Top 10、错误模板与可定时的 panic；默认最近会话，`-Session 4` 为倒数第四个。重叠会话、缺少结束记录及无时间戳 panic 不可可靠归属；只有一个内存样本时增量为空。URL 的 `mm=` 被脱敏，分享前仍须核对其他敏感信息。
 
-`deliver` 对显式目标先拒绝覆盖；CMake 缓存的运行时路径、SHA、SDK、源目录和生成器均匹配且未指定 `-Clean` 时跳过显式 configure。仍执行构建与 5 项 PE 资源核验；最终复制使用不覆盖语义。默认清理旧运行时，`-KeepOldRuntimes` 保留。未授权交付时不要执行此命令。
+### test —— 分组与增量
+
+可组合 `-Core`、`-Audio`、`-Wgpu`、`-Dx12`、`-Host`、`-Scripts`、`-All`，以及 `-Changed`。
+
+- `-Core` 覆盖音频时不重复运行该子集；`-Dx12` 选择标为 ignored 的 `gpu_` 测试。
+- 前四组调用离线 Cargo 测试；`-Host` 运行 `launcher/client/tests/` 的两个夹具；`-Scripts` 依次运行 `tools/tests/` 下三个脚本。
+- `-Changed` 依据改动文件自动选择分组（例如只改 `launcher/client/` 时不跑 Cargo），避免"全量兜底"式浪费。
+- `test -Scripts` 固定运行 `tools/tests/` 下的 `test-mh.ps1`、`test-frame-diagnostics.ps1`、`test-client-resources.ps1`，任一组失败即中止。
+
+### env —— 环境注入
+
+将 VS x64 环境、JDK 与固定 Rust/Cargo 路径注入当前进程；调用子进程不会改变父 PowerShell 环境，需要当前会话使用时先 `Import-Module ./tools/mh.psm1; Import-MhDevEnv`。缓存保存到 `build/.env-cache.json`，校验 vcvars64、java、rustup 的路径与时间戳；`-Refresh` 强制重建。为检测 VS 实例切换，缓存命中仍需查询 vswhere。
+
+### build —— 复用判定
+
+可复用已有直接本机构建：工作树无未提交项、提交、Rust 版本、MSVC/JDK 等工具路径、大小与时间戳及构建环境变量指纹相同，来源声明为干净且实际运行时 SHA 匹配。任一条件不满足则构建；`-Force` 禁用跳过，`-CheckReuse` 只报告判定且不编译。旧来源没有构建环境指纹时不复用；该指纹覆盖记录的工具和变量，不能证明全部依赖或工具链文件未发生变化。
+
+### deliver —— 交付
+
+对显式目标先拒绝覆盖；CMake 缓存的运行时路径、SHA、SDK、源目录和生成器均匹配且未指定 `-Clean` 时跳过显式 configure。仍执行构建与 5 项 PE 资源核验；最终复制使用不覆盖语义。默认清理旧运行时，`-KeepOldRuntimes` 保留。客户端目录中的历史交付 EXE 默认按保留策略轮转（策略见下方 `gc` 的 `-Keep` / `-PinExe`），`-KeepExes` 保留全部。**未授权交付时不要执行此命令。**
+
+### gc —— 安全清理
+
+清理一次性日志与临时产物，并轮转 `ruffle.log`/`host.log` 的旋转文件。交付产物的保留语义：
+
+- `-Keep <N>`：保留最新 **N** 个**未钉选**的 `molehero-opt-*.exe`（默认 2）。
+- `-PinExe <文件名>`：额外钉选指定 EXE，**不占** `-Keep` 名额，可重复指定。例如 `-Keep 1 -PinExe molehero-opt-r3-20261208.exe` 保留最新的 R6 与钉选的 R3，其余删除。
+- `-KeepExes`：保留全部交付 EXE，不执行轮转。
+- `-WhatIf`：只列出将删除的路径与体积，不实际删除。
+
+`gc` 只看 `molehero-opt-*.exe`，**绝不触碰**原版游戏文件（`Client.exe`、`Client.swf`、`MultiClients.exe`、`flashplayer_sa.exe`、`pepflashplayer64_*.dll`、`客户端启动器.exe` 等）。**`%TEMP%\ruffle-pool-UJ6wZSZ6` 属于共享 Rust 缓存，任何情况下都不在清理范围内。**
+
+## 环境变量参考
+
+运行时变量（由宿主或用户设置；未设置时使用默认值）：
+
+| 变量 | 默认值 | 位置 | 作用 |
+|---|---|---|---|
+| `MOLEHERO_PARENT_HWND` | 未设置 → 独立窗口 | `desktop/src/app.rs`、`desktop/src/main.rs` | 父窗口句柄；设置后以子窗口嵌入宿主并启用内嵌 panic 记录 |
+| `MOLEHERO_PANIC_LOG` | 未设置 → stderr | `desktop/src/main.rs` | panic 记录追加写入的文件路径（宿主指向 `…\cache\log\runtime-panic.log`） |
+| `MOLEHERO_HEAP_STATS` | 关闭 | `desktop/src/main.rs` | 仅 `1` 或大小写不敏感 `true` 开启分配器分桶统计；其它值一律不启用，避免原子竞争污染热路径 |
+| `MOLEHERO_MAX_LOG_BYTES` | `16 MiB`（`0` 关闭轮转） | `desktop/src/log.rs` | 日志超过阈值时重命名为 `.1` |
+| `MOLEHERO_AVM2_PROFILE` | 关闭 | `core/src/avm2/profiler.rs` | `1` 或 `true` 开启 AVM2 方法级采样 |
+| `MOLEHERO_AVM2_PROFILE_FRAMES` | `1800` | `core/src/avm2/profiler.rs` | 采样窗口帧数；非法或 0 回落到 1800 |
+| `MOLEHERO_GC_BUDGET_MS` | `2.0`（有效区间 0.5–10，超出回落 2.0） | `core/src/player.rs` | 每帧维护性 GC 的时间预算 |
+| `MOLEHERO_BITMAP_BUDGET_MB` | `192` | `core/src/player.rs` | 位图缓存预算（MiB），内部换算为字节 |
+| `MOLEHERO_COLD_RESOURCE_FRAMES` | `1800` | `core/src/player.rs` | 冷资源老化帧数，超过后进入逐出候选 |
+| `MOLEHERO_SOCKET_BUDGET_MS` | `2.5`（约 7% 帧预算） | `core/src/socket.rs` | 单帧 socket 排空时间预算 |
+| `MOLEHERO_SOCKET_MAX_ACTIONS` | `32` | `core/src/socket.rs` | 单帧 socket 排空动作上限 |
+| `MOLEHERO_WGPU_BLOCK_MIB` | 未设置 → `MemoryHints::MemoryUsage`（驱动调优） | `render/wgpu/src/backend.rs` | 显式启用 Manual 子分配块；取值夹在 4–64，块区间为 `max(4, N/2) MiB .. N MiB` |
+| `RUST_LOG` | 宿主固定为 `warn,ruffle=info,avm_trace=off` | `launcher/client/molehero_client.cpp` | 子进程日志级别；宿主启动时会覆盖父进程同名变量 |
+
+构建期变量（CMake 缓存，非运行时）：
+
+| 变量 | 位置 | 作用 |
+|---|---|---|
+| `MOLEHERO_RUFFLE_EXE` | `launcher/client/CMakeLists.txt` | 待内嵌的已验证运行时 EXE 路径 |
+| `MOLEHERO_RUFFLE_SHA` | 同上 | 期望运行时 SHA-256；配置期校验不一致即失败 |
+| `MOLEHERO_WEBVIEW2_SDK` | 同上 | WebView2 SDK 目录（`tools/dependencies/`） |
+
+> 新增任何环境变量必须同时更新本表与 `docs/ROUNDS.md` 对应说明；未在表中登记的行为视为未定型。
+
+## 交付命名规范
+
+- 格式：`molehero-opt-r<N>-<YYYYMMDD>.exe`（`N` 为轮次，日期为交付当天，不含时分）。
+- **绝不覆盖**已有 EXE；同日多轮递增 `N`，不要用 `-1`/`-final` 之类的后缀。
+- 交付后立即在 [docs/ROUNDS.md](ROUNDS.md) 登记提交、字节数、EXE SHA 与运行时 SHA；缺失字段写 `— 未留存`。
+- 客户端目录与 `artifacts/MoleHeroDesktop.exe` 保持一致；轮转由 `mh.ps1 gc` 负责，不手工删。
+
+## 缓存契约
+
+固定路径，不得创建平行缓存或源码副本：
+
+| 变量 / 路径 | 值 |
+|---|---|
+| `RUSTUP_HOME` | `$env:TEMP/ruffle-pool-UJ6wZSZ6/rustup`（**共享缓存，永久保留**） |
+| `CARGO_HOME` | `build/ruffle-cargo-home` |
+| `CARGO_TARGET_DIR` | `build/ruffle-final-fresh-check` |
+| Rust 工具链 | `D:/Rust/.cargo/bin` |
+| 桌面 CMake 目录 | `build/desktop-de2bf33f` |
+| 环境缓存 | `build/.env-cache.json` |
+
+`build/` 为编译目录，**不做遍历、不做大小统计式排查**；需要诊断时用 `mh.ps1 doctor`。
 
 ## 原入口与参数
 
@@ -33,8 +119,8 @@ pwsh -NoProfile -File tools/mh.ps1 install -RunId '<Actions运行ID>'
 |---|---|
 | `build-local-runtime.ps1` | `-KeepOld -Force -RefreshEnv -CheckReuse`；默认均为 false。 |
 | `build-ruffle-native.ps1` | 无参数；限授权 GitHub-hosted Windows x64 工作流 |
-| `deliver-desktop.ps1` | `-RunId -Commit -DeliverName -RuntimeDir` 默认为空；`-ClientDir` 默认为 `D:\new-molehero\Client`；`-LocalBuild -RunTests -SkipTests -VerifyGameInputs -Clean -KeepOldRuntimes` 默认均为 false。 |
-| `install-actions-build.ps1` | `-Kind Native`；`-Commit -ArtifactPath -RunId` 默认为空；`-Repo lllcc666/ruffle`；`-ArtifactName molehero-ruffle-native-v0.8.0-win64-compile-only`；`-Chunks 12`（1–32）；`-KeepOld` 默认为 false。 |
+| `deliver-desktop.ps1` | `-RunId -Commit -DeliverName -RuntimeDir` 默认为空；`-ClientDir` 默认为客户端目录；`-LocalBuild -RunTests -SkipTests -VerifyGameInputs -Clean -KeepOldRuntimes -KeepExes` 默认均为 false。 |
+| `install-actions-build.ps1` | `-Kind Native`；`-Commit -ArtifactPath -RunId` 默认为空；`-ArtifactName` 默认 native 工件名；`-Chunks 12`（1–32）；`-KeepOld` 默认为 false。 |
 | `verify-embedded-resources.ps1` | `-Exe -RuntimeExe -RuntimeLicense -UiHtml -WebLicense -WebNotice` 必填；`-RuntimeSha256` 可选、须为 64 位十六进制。 |
 
 `mh.ps1 build/deliver/install/verify` 转发对应参数；verify 除可选 SHA 外均需路径。安装器支持 `-Commit <40位SHA> -ArtifactPath <目录或ZIP>`，校验仓库、提交、目标、PE 和来源哈希；`-RunId` 使用 gh 凭据下载。旧版已安装运行时的 `native-build-provenance.txt` 仍由 CMake 接受，JSON 来源优先。
@@ -42,3 +128,14 @@ pwsh -NoProfile -File tools/mh.ps1 install -RunId '<Actions运行ID>'
 ## 备用构建与排障
 
 [Actions 工作流](../.github/workflows/build-ruffle-native.yml) 以锁定依赖直接构建 Windows x64，上传可校验来源；无需复制源码。环境缓存不可用时先执行 `env -Refresh`，再核对 VS 2022、JDK 与固定 Rust 路径。配置不一致时使用 `deliver -Clean`；现有交付文件必须另取名称。日志和离线证据不足以证明游戏性能或稳定性。
+
+## 工具目录分层
+
+| 目录 | 内容 |
+|---|---|
+| `tools/mh.ps1`、`tools/mh/*.psm1` | 统一入口与按职责拆分的模块 |
+| `tools/perf/` | 帧诊断汇总/对比、CPU 与内存采样、`baselines/` 基线 JSON |
+| `tools/tests/` | `test-mh.ps1`、`test-frame-diagnostics.ps1`、`test-client-resources.ps1` |
+| `tools/fixtures/` | 离线回归夹具（`ruffle-currentlabels-identity/`、`ruffle-event-dispatch-mutation/`、`hardlight/`） |
+| `tools/audit/` | 现行校验脚本；`legacy/` 存放已完成当轮全量审计的历史 JS |
+| `tools/dependencies/`、`tools/ffdec/` | 本地依赖与反编译工具，`.gitignore`，不提交 |

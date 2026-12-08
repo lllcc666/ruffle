@@ -34,7 +34,7 @@ Example areas that benefit from fuzzing:
 - **Regular expressions** — Ruffle's regex engine, used by ActionScript's
   `RegExp`, which can be exposed to untrusted patterns and input strings.
 
-Ruffle's fuzz targets and tooling live under [`fuzz/`](../fuzz/README.md).
+Ruffle's fuzz targets and tooling live under [`fuzz/`](../../fuzz/README.md).
 
 ## Finding bugs with fuzz tests
 

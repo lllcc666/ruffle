@@ -44,7 +44,7 @@ try {
         '2026-12-06T10:01:00Z INFO ruffle: frame diagnostics: CPU player_id=3 stage=edge n=10 mean_ms=1 p95_ms=2 max_ms=3 discarded=0'
     )
     [IO.File]::WriteAllLines($edgeLog, $edge, [Text.UTF8Encoding]::new($false))
-    $tool = Join-Path $PSScriptRoot 'summarize-frame-diagnostics.ps1'
+    $tool = Join-Path $PSScriptRoot '../perf/summarize-frame-diagnostics.ps1'
     $result = & $tool -LogPath $log -Start '2026-12-06T18:00:00+08:00' -End '2026-12-06T18:04:00+08:00' -AsJson | ConvertFrom-Json
     if ($result.skipped_first_windows -ne 15 -or $result.skipped_discarded_windows -ne 1 -or $result.discarded_samples -ne 2 -or $result.malformed_rows -ne 1 -or @($result.stages).Count -ne 15) { throw 'Unexpected filtering counts.' }
     $render = @($result.stages | Where-Object { $_.player_id -eq 1 -and $_.stage -eq 'render_total' })
@@ -54,7 +54,7 @@ try {
     $rejected = $false
     try { & $tool -LogPath $log -Start '2026-12-06T18:00:00' -End '2026-12-06T18:04:00+08:00' -AsJson | Out-Null } catch { $rejected = $true }
     if (!$rejected) { throw 'A time without a timezone was accepted.' }
-    $compare = Join-Path $PSScriptRoot 'compare-frame-diagnostics.ps1'
+    $compare = Join-Path $PSScriptRoot '../perf/compare-frame-diagnostics.ps1'
     $comparison = & $compare -BeforeLog $log -BeforeStart '2026-12-06T18:00:00+08:00' -BeforeEnd '2026-12-06T18:04:00+08:00' -BeforePlayerId 1 -AfterLog $log -AfterStart '2026-12-06T18:00:00+08:00' -AfterEnd '2026-12-06T18:04:00+08:00' -AfterPlayerId 2 -AsJson | ConvertFrom-Json
     $compared = @($comparison.stages | Where-Object { $_.stage -eq 'render_total' })
     if ($compared.Count -ne 1 -or $compared[0].before_mean_ms -ne 3 -or $compared[0].after_mean_ms -ne 8 -or [Math]::Abs($compared[0].mean_change_percent - (500.0 / 3)) -gt 0.001) { throw 'Unexpected comparison.' }

@@ -1,18 +1,20 @@
 # 项目维护规范
 
-仓库根目录直接维护 Ruffle v0.8.0 及 MoleHero 改动；非 cone 稀疏检出排除 `tests/tests/swfs/`。桌面端是 `launcher/client/` 的 C++20 WebView2 宿主，运行时、页面和许可证内嵌 EXE。详见 [开发指南](docs/development.md)。
+仓库根目录直接维护 Ruffle v0.8.0 及 MoleHero 改动；非 cone 稀疏检出排除 `tests/tests/swfs/`。桌面端是 `launcher/client/` 的 C++20 WebView2 宿主，运行时、页面和许可证内嵌 EXE。详见 [开发指南](docs/development.md)、[轮次台账](docs/ROUNDS.md) 与 [帧诊断工作流](docs/workflows/frame-diagnostics.md)。
 
 ## 日常入口
 
 ```powershell
+pwsh -NoProfile -File tools/mh.ps1 report
 pwsh -NoProfile -File tools/mh.ps1 logs
-pwsh -NoProfile -File tools/mh.ps1 test -Scripts
-pwsh -NoProfile -File tools/mh.ps1 deliver -LocalBuild -DeliverName '<独立文件名>.exe'
+pwsh -NoProfile -File tools/mh.ps1 test -Changed
+pwsh -NoProfile -File tools/mh.ps1 deliver -LocalBuild -DeliverName 'molehero-opt-r<N>-<YYYYMMDD>.exe'
+pwsh -NoProfile -File tools/mh.ps1 gc -Keep 2
 ```
 
 - 批量修改后统一安排测试；只运行受改动影响的离线测试。用户限制构建或测试时以用户要求为准。
 - 不修改原游戏文件、协议或画质；不启动游戏、Ruffle、连接游戏服务器，不查看 SharedObjects、账号或密码。
-- 交付使用独立文件名，绝不覆盖已有 EXE；输出路径、字节、SHA-256，EXE 落地即完成，不追加无关检查。
+- 交付使用独立文件名，绝不覆盖已有 EXE；输出路径、字节、SHA-256，EXE 落地即完成，不追加无关检查。交付后在 [轮次台账](docs/ROUNDS.md) 登记提交、字节、EXE SHA 与运行时 SHA，缺失字段写 `— 未留存`，不得倒推。
 - 日志先核对 host 运行时 SHA，再核对 panic 和 Ruffle；使用 `mh.ps1 logs`，禁止手写 UTF-16LE 临时解析。日志可能有敏感信息，输出前脱敏。
 - 使用 `mh.ps1 env` 或 `test` 导入开发环境，禁止临时手拼 vcvars64 引号；不得扫描 `build/` 做排查。
 - 固定复用 `RUSTUP_HOME=$env:TEMP/ruffle-pool-UJ6wZSZ6/rustup`、`CARGO_HOME=build/ruffle-cargo-home`、`CARGO_TARGET_DIR=build/ruffle-final-fresh-check`、`D:/Rust/.cargo/bin` 和 `build/desktop-de2bf33f`。

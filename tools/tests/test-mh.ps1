@@ -140,4 +140,84 @@ try {
         if ((Import-MhDevEnv -CacheDirectory $fixture).Cache -ne 'rebuilt') { throw 'Changed tool timestamp did not invalidate the cache.' }
     } finally { [IO.File]::WriteAllText($cachePath, $savedCache) }
     Write-Output 'Workflow reuse, environment and delivery tests passed.'
+
 } finally { if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force } }
+
+# --- Round 6 tooling: report parsing, gc red lines, changed routing ---
+$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+Import-Module (Join-Path $repo 'tools/mh.psm1') -Force
+$sandbox = Join-Path $env:TEMP ('mh-gc-test-' + [guid]::NewGuid().ToString('N'))
+$client = Join-Path $sandbox 'Client'
+$app = Join-Path $sandbox 'App'
+$temp = Join-Path $sandbox 'Temp'
+New-Item -ItemType Directory -Force -Path $client, (Join-Path $app 'saves'), (Join-Path $app 'SharedObjects'), (Join-Path $app 'CustomUI'), (Join-Path $temp 'ruffle-pool-TEST') | Out-Null
+try {
+    Set-Content -LiteralPath (Join-Path $client 'Client.exe') -Value 'keep'
+    Set-Content -LiteralPath (Join-Path $client 'molehero-notes.txt') -Value 'keep'
+    $ages = @{ r1 = 3; r2 = 1; r3 = 2 }
+    foreach ($tag in 'r1', 'r2', 'r3') {
+        $exePath = Join-Path $client ('molehero-opt-' + $tag + '-20261208.exe')
+        Set-Content -LiteralPath $exePath -Value 'x'
+        (Get-Item -LiteralPath $exePath).LastWriteTime = (Get-Date).AddHours(-1 * $ages[$tag])
+    }
+    $plan = @(Get-MhGcPlan -ClientDir $client -MoleHeroRoot $app -TempDir $temp -KeepExes 1 -PinExe 'molehero-opt-r3-20261208.exe')
+    $deletes = @($plan | Where-Object { $_.Action -eq 'Delete' })
+    $exeDeletes = @($deletes | Where-Object { $_.Kind -eq 'Exe' })
+    if ($exeDeletes.Count -ne 1) { throw ('gc planned ' + $exeDeletes.Count + ' EXE deletes, expected 1.') }
+    if ($exeDeletes[0].Path -notmatch 'molehero-opt-r1-') { throw 'gc kept the wrong verification EXE.' }
+    $kept = @($plan | Where-Object { $_.Action -eq 'Keep' } | ForEach-Object { Split-Path -Leaf $_.Path })
+    if ('molehero-opt-r3-20261208.exe' -notin $kept) { throw 'gc did not pin the requested EXE.' }
+    if ('molehero-opt-r2-20261208.exe' -notin $kept) { throw 'gc did not keep the newest EXE.' }
+    if (@($plan | Where-Object { $_.Path -like '*Client.exe' -or $_.Path -like '*molehero-notes.txt' }).Count) { throw 'gc planned a non-verification file.' }
+    if (!(Test-MhGcProtected (Join-Path $temp 'ruffle-pool-TEST') $temp)) { throw 'gc did not protect ruffle-pool-*.' }
+    if (!(Test-MhGcProtected (Join-Path $app 'saves/a.sol') $temp)) { throw 'gc did not protect saves.' }
+    if (!(Test-MhGcProtected (Join-Path $app 'SharedObjects/a.sol') $temp)) { throw 'gc did not protect SharedObjects.' }
+    if (Test-MhGcProtected (Join-Path $client 'molehero-opt-r1-20261208.exe') $temp) { throw 'gc over-protected a normal file.' }
+
+    $mapped = @(Get-MhChangedTestGroups -Paths @('core/src/player.rs', 'render/wgpu/src/lib.rs', 'desktop/src/main.rs', 'tools/mh.ps1'))
+    foreach ($group in 'Core', 'Audio', 'Wgpu', 'Desktop', 'Scripts') { if ($group -notin $mapped) { throw ('changed routing missed ' + $group) } }
+    if (@(Get-MhChangedTestGroups -Paths @('docs/README.md')).Count) { throw 'changed routing mapped a docs-only change.' }
+
+    $fake = Join-Path $sandbox 'LocalAppData'
+    $logDir = Join-Path $fake 'MoleHeroRuffle/Desktop/cache/log'
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $sha = 'a' * 64
+    $hostLines = @(
+        ('[2026-12-08 23:32:24] runtime-sha256=' + $sha + ' host=D:\sandbox\h.exe'),
+        ('[2026-12-08 23:33:35] runtime-sha256=' + $sha + ' host=D:\sandbox\h.exe exit-code-dec=0 exit-code=0x0')
+    )
+    [IO.File]::WriteAllLines((Join-Path $logDir 'host.log'), $hostLines, [Text.Encoding]::Unicode)
+    $logLines = @()
+    foreach ($i in 0..3) {
+        $logLines += ('2026-12-08T15:32:3' + $i + '.000000Z  INFO ruffle_core::player: frame diagnostics: CPU player_id=1 stage="render_total" n=100 mean_ms=4.000 p95_ms=5.000 min_ms=1.000 max_ms=9.000 discarded=0 p99_ms=6.000')
+        $logLines += ('2026-12-08T15:32:3' + $i + '.100000Z  INFO ruffle_core::player: frame diagnostics: CPU player_id=1 stage="avm2_frame" n=100 mean_ms=2.000 p95_ms=3.000 min_ms=1.000 max_ms=7.000 discarded=0 p99_ms=4.000')
+    }
+    $logLines += '2026-12-08T15:32:31.000000Z  INFO ruffle_core::player: Memory stats: proc_private_mib=2000.0 proc_ws_mib=1500.0 shape_cpu_bytes=100 gc_objects=10 active_shape_bytes=5 bitmap_cpu_bytes=6'
+    $logLines += '2026-12-08T15:33:30.000000Z  INFO ruffle_core::player: Memory stats: proc_private_mib=2060.0 proc_ws_mib=1520.0 shape_cpu_bytes=200 gc_objects=20 active_shape_bytes=6 bitmap_cpu_bytes=7'
+    $logLines += '2026-12-08T15:33:00.000000Z  INFO ruffle_core::player: Private VM breakdown: priv=2000.0MiB(regs=100) mapped=10.0MiB img=5.0MiB [<1M=1 1-16M=2 16-64M=3 >=64M=4 top=64.0MiB]'
+    $logLines += '2026-12-08T15:33:10.000000Z  WARN ruffle_core::player: Slow frame: total=120.0ms update=100.0ms render=20.0ms frames=1 player_id=1 seq=1 ticks=1 upd(preload=0.0 avm2=5.0 act=0.0 pick=1.0 gc=0.5/2 maint=0.0 sock=0.0 net=0.0 wrk=0.0 tmr=0.0 strm=0.0 aud=0.0) rnd(ev=0.0 rec=1.0 font=0.0 draw=2.0 sub=1.0 pool=1.0 poll=0.0 tex=3 up_kib=4 tb=1 te=0 eh=0 tp=1 eo=0 ub=2 uu=0 ug=1) transient_kib=10'
+    $logLines += '2026-12-08T15:33:20.000000Z  INFO ruffle_core::player: AVM2 hotspots: player_id=1 AVM2 hotspots (Function::exec and direct native calls; current thread; microseconds):'
+    $logLines += '123 utils::DllLoader$/doDec() calls=4 inclusive_us=5000 self_us=4900'
+    [IO.File]::WriteAllLines((Join-Path $logDir 'ruffle.log'), $logLines, [Text.UTF8Encoding]::new($false))
+
+    $previousLocalAppData = $env:LOCALAPPDATA
+    $env:LOCALAPPDATA = $fake
+    try {
+        $report = Invoke-MhReport -AsJson | ConvertFrom-Json
+        if ([math]::Abs($report.duration_seconds - 71) -gt 1) { throw ('report duration wrong: ' + $report.duration_seconds) }
+        if ($report.stages_full.render_total.mean_ms -ne 4) { throw ('report render_total wrong: ' + $report.stages_full.render_total.mean_ms) }
+        if ($report.slow_totals.total.sum -ne 120) { throw ('report slow total wrong: ' + $report.slow_totals.total.sum) }
+        if ($report.memory.slope_mib_per_s -le 0) { throw 'report memory slope not positive.' }
+        if (@($report.hotspots)[0].name -ne 'utils::DllLoader$/doDec()') { throw 'report hotspot aggregation wrong.' }
+        if ($report.private_vm -notmatch '>=64M=4') { throw 'report private vm not captured.' }
+        $baselinePath = Join-Path $sandbox 'baseline.json'
+        Invoke-MhReport -SaveBaseline $baselinePath | Out-Null
+        if (!(Test-Path -LiteralPath $baselinePath)) { throw 'report did not save a baseline.' }
+        if ((Invoke-MhReport -CompareBaseline $baselinePath | Out-String) -notmatch 'render_total') { throw 'report compare did not emit a stage table.' }
+        if ((Get-Command Invoke-MhGc).Parameters['KeepExes'].Aliases -notcontains 'Keep') { throw 'gc is missing the -Keep alias.' }
+    } finally { $env:LOCALAPPDATA = $previousLocalAppData }
+} finally {
+    Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Output 'Tooling report/gc/changed tests passed.'
+

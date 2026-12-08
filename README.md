@@ -1,49 +1,66 @@
 # MoleHero Ruffle Desktop
 
-基于 **Ruffle Desktop v0.8.0**（`lllcc666/ruffle` `molehero` 分支）与 **C++20 WebView2** 桌面宿主构建的《摩尔勇士》现代单 EXE 启动器。将生成的 `MoleHeroDesktop.exe` 放入原客户端目录即可自动加载同目录 `Client.swf`，支持原生 TCP 联机并复用 `%LOCALAPPDATA%\ruffle\SharedObjects` 既有存档。
+基于 **Ruffle Desktop v0.8.0** 与 **C++20 WebView2** 桌面宿主构建的《摩尔勇士》现代单 EXE 启动器。将 `MoleHeroDesktop.exe` 放入原客户端目录即可自动加载同目录 `Client.swf`，支持原生 TCP 联机并复用既有存档目录。
+
+Ruffle 源码**直接维护在仓库根目录**（稀疏检出排除上游测试资源 `tests/tests/swfs/`），不再维护独立补丁序列或源码副本。
 
 ## 新会话 30 秒速览
 
-1. **直接维护 Ruffle Rust 源码**：在仓库根目录增量开发，使用 `pwsh -File tools/deliver-desktop.ps1 -LocalBuild -DeliverName <独立文件名>.exe` 本机直编并交付；GitHub Actions 保留为备用构建。
-2. **先看版本横幅再看报错**：用户反馈实机问题时，第一时间核对 `%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\host.log` 的 `runtime-sha256` 与当前 [运行时兼容跟踪](docs/runtime-compatibility.md)。
-3. **直接用 GitHub 插件**：根目录已启用 Git Sparse-Checkout（`origin/molehero`），直接调用 `github_repo` / `github_run` / `github_api` / `github_task` 读写远端与追踪 CI。
+1. **动手前先读规则**：[AGENTS.md](AGENTS.md) 是硬约束（不启动游戏/运行时、不碰存档、不扫描 `build/`）。
+2. **一条命令看现状**：`pwsh -NoProfile -File tools/mh.ps1 report` —— 最近会话的分阶段指标会与 [R6 基线](docs/ROUNDS.md) 自动对比。
+3. **先核对版本再谈问题**：实机反馈第一时间比对 `%LOCALAPPDATA%\MoleHeroRuffle\Desktop\cache\log\host.log` 里的 `runtime-sha256` 与 [运行时兼容基线](docs/runtime-compatibility.md)。
 
-## 当前交付（地图与战斗优化）
-
-- **最近已交付桌面包**：`摩尔勇士桌面版-内存与帧优化-f2c86bd1.exe`（对应 [artifacts/MoleHeroDesktop.exe](artifacts/MoleHeroDesktop.exe)，28,169,728 字节；宿主 SHA-256 `f7a1ae0c1b8f1cca5227fb938f09a240341990a1e9dd248dd890ad69a9932622`）。
-- **内嵌原生运行时**：配方 `f2c86bd1` / [Actions 47564808381](https://github.com/lllcc666/ruffle/actions/runs/47564808381)（原 `#01–#24` 补丁），运行时 SHA-256 `e2cb1f60442a6739167dd66ab37705fb5173e6c5a5a59795e684adff023aa74e`；托管编译、五项内嵌资源和 12 项原版输入基线已验证，实机收益待同场景量化。上一版 `bcdf47a5` 保留供对照。
-- **最新待托管编译配方（含原 `#25–#28` 诊断与修复 + 仓库瘦身）**：
-  - 原 28 份历史补丁已按目录域无损等价合并为 **6 份有序子系统补丁**（最终源码目录树哈希 100% 一致，消除跨补丁重复 hunk 冲突），包含透明 `HardLight` 除零修复、`currentLabels` 场景名分配省略，以及慢离屏绘制（`#27`）与慢位图读回（`#28`）分段 CPU 墙钟探针。
-  - 已移除废弃的 WASM WebView2 双重编译工作流、旧版纯 Win32 外壳与 `legacy` 脚本，并为 [build-ruffle-native.yml](.github/workflows/build-ruffle-native.yml) 增加 `workflow_dispatch` 手动触发入口，待远端仓库恢复 GitHub Actions 后即可一键构建新运行时并落地观察日志。
-
-## 上一交付基线（第四版 · 显存与离屏优化）
+## 当前交付基线（R6）
 
 | 项 | 值 |
 |---|---|
-| 历史版本记录 | 对应客户端目录 `摩尔勇士桌面版-显存与离屏优化.exe`（28,157,440 字节，已被上方新版取代） |
-| 宿主 EXE SHA-256 | `a805fa822323890783820b008abfe4e2d29903af22e190768349a9ecd54a7f6d` |
-| 内嵌原生运行时 | `runtime/native/aa5b56dacfa819a7ebbe5394fdb7436fbc5b5500/`（历史已清理，27,661,824 字节） |
-| 运行时 SHA-256 | `c3f243a5945def7bcb08aa513a75d3a649ae9d3c2c724e7a668b8f603c7ff363` |
-| 配方提交 / CI | `aa5b56da` / [Run 47541923946](https://github.com/lllcc666/ruffle/actions/runs/47541923946)（17 份有序补丁） |
-| 验证状态 | 托管编译通过 + PE 内嵌资源（1001–1005）校验通过；待用户实机联机验证 |
+| 提交 | `08e828b908084df841264489d3c0446dfcb5502e` |
+| 客户端目录产物 | `molehero-opt-r6-20261208.exe` |
+| 字节数 | **28,995,584** |
+| EXE SHA-256 | `01842a40a7fac6ed1493cf691f2ea44a92eb1174d58322094888ef0b842f32b6` |
+| 内嵌运行时 SHA-256 | `7366c41ca89c050f4a50cc06086971700df12dba76dc4bba6ce73ebf790582cd` |
+| 实机会话 | 23:32:24–23:38:55，391 s，退出码 0，**0 panic** |
+| 关键结果 | `render_total` 均值 3.898 ms（p99 7.467）、`render_record` 1.235 ms、`wgpu_submit` 0.322 ms、整段慢帧密度 11.5 ms/s（较 R3 降约 48%）、私有内存斜率 0.284 MiB/s |
+| 验证边界 | 托管编译 + 5 项 PE 内嵌资源校验 + 12 项原版输入基线；**实机画质与联机稳定性仍由用户验证** |
 
-## 仓库目录全景
+完整的轮次、提交、SHA 与逐项指标见 **[docs/ROUNDS.md](docs/ROUNDS.md)**（唯一权威台账）。
 
-| 目录 / 文件 | 用途 | Git / 清理说明 |
+## 日常命令
+
+```powershell
+pwsh -NoProfile -File tools/mh.ps1 report              # 一键跨轮回归报告（对比当前基线）
+pwsh -NoProfile -File tools/mh.ps1 logs -AllSessions   # 会话级日志解析
+pwsh -NoProfile -File tools/mh.ps1 test -Changed       # 按改动范围选测试子集
+pwsh -NoProfile -File tools/mh.ps1 deliver -LocalBuild -DeliverName 'molehero-opt-r7-20261209.exe'
+pwsh -NoProfile -File tools/mh.ps1 gc -Keep 2          # 清理缓存并轮转历史交付产物
+```
+
+参数、环境变量与缓存契约见 [开发指南](docs/development.md)。
+
+## 仓库分层
+
+| 目录 / 文件 | 用途 | Git / 清理 |
 |---|---|---|
-| [AGENTS.md](AGENTS.md) | 新会话入口：直接源码工作流、缓存和交付边界 | 规范文档 |
-| [launcher/client/](launcher/client/README.md) | 现行 WebView2 C++20 桌面宿主、HTML UI、`RUFFLE-LICENSE.md` 与离线导航夹具 | 跟踪于 `molehero` |
-| [docs/](docs/runtime-compatibility.md) | 开发指南、桌面说明和兼容跟踪 | 项目文档 |
-| [docs/as3-reference/](docs/as3-reference/README.md) | 原版 SWF 定点反编译证据（28 个类 + AS3 分析报告） | `.gitignore` 本地只读证据 |
-| [docs/audit-data/](docs/audit-data/README.md) | 原版客户端全量静态清单、TSV 统计表（120 份）与输入基线 | `.gitignore` 本地只读数据 |
-| [docs/archive/](docs/archive/README.md) | 历史阶段文档与 2026-12-05 完整兼容流水账 | `.gitignore` 本地历史归档 |
-| [tools/](docs/development.md) | 本机和 Actions 直编脚本、工件安装器及 PE 资源校验脚本 | 跟踪于 `molehero` |
-| [tools/audit/](tools/audit/README.md) | AS3 静态审计脚本、HardLight WGSL/像素校验器与独立回归夹具 | 跟踪于 `molehero` |
-| `runtime/` / `artifacts/` / `build/` | 活跃原生运行时、最新单 EXE、MSVC CMake 编译目录 | `.gitignore` 本地产物 |
+| [AGENTS.md](AGENTS.md) | 硬性规则、红线与日常入口 | 跟踪 |
+| [README.md](README.md) | 项目入口与当前基线 | 跟踪 |
+| [docs/](docs/development.md) | 项目文档：开发、轮次、兼容、宿主、工作流 | 跟踪 |
+| [docs/ROUNDS.md](docs/ROUNDS.md) | **轮次台账**：提交、产物 SHA、实测指标、回退教训、路线图 | 跟踪 |
+| [docs/workflows/](docs/workflows/frame-diagnostics.md) | 可复现流程：帧诊断与跨轮回归 | 跟踪 |
+| [docs/upstream/](docs/upstream/avm2-verifying-optimizing.md) | **上游 Ruffle 原始文档**（AVM2 验证/优化、Fuzzing），非本项目改动 | 跟踪 |
+| [docs/archive/](docs/archive/README.md) | 历史阶段文档与早期流水账，仅作溯源 | `.gitignore` 本地归档 |
+| [docs/as3-reference/](docs/as3-reference/README.md) | 原版 SWF 定点反编译证据 | `.gitignore` 只读证据 |
+| [docs/audit-data/](docs/audit-data/README.md) | 原版客户端静态清单、TSV 统计与输入基线 | `.gitignore` 只读数据 |
+| [launcher/client/](launcher/client/README.md) | WebView2 C++20 宿主、HTML UI 与离线导航夹具 | 跟踪 |
+| [tools/](docs/development.md) | 统一入口 `mh.ps1` 与 `mh/` 模块、perf、tests、fixtures、audit | 跟踪 |
+| `core/` `render/` `desktop/` `swf/` `web/` `scanner/` … | Ruffle 上游 crates（本地直接改动） | 跟踪 |
+| `runtime/` `artifacts/` `build/` | 活跃原生运行时、最新单 EXE、MSVC CMake 编译目录 | `.gitignore` 本地产物，**不扫描、不提交** |
 
 ## 文档导航
 
-- [AGENTS.md](AGENTS.md) — 新会话必读规则与快速分流
-- [docs/development.md](docs/development.md) — 直接源码增量开发、本机交付和 Actions 备用构建
-- [docs/runtime-compatibility.md](docs/runtime-compatibility.md) — 兼容问题总览、28 份补丁冲突矩阵、日志排查法与下一步候选
-- [docs/desktop-webview2-client.md](docs/desktop-webview2-client.md) — WebView2 宿主协议、PE 资源、命令行参数与版本演进
+- [AGENTS.md](AGENTS.md) — 红线规则与日常入口
+- [docs/development.md](docs/development.md) — 命令、环境变量、命名规范、缓存契约
+- [docs/ROUNDS.md](docs/ROUNDS.md) — 轮次台账与下一阶段瓶颈
+- [docs/runtime-compatibility.md](docs/runtime-compatibility.md) — 兼容问题、实机会话与证据边界
+- [docs/desktop-webview2-client.md](docs/desktop-webview2-client.md) — 宿主协议、PE 资源、日志路径
+- [docs/workflows/frame-diagnostics.md](docs/workflows/frame-diagnostics.md) — 帧诊断与跨轮回归流程
+- [docs/engineering-review.md](docs/engineering-review.md) — 工程评审检查表
