@@ -56,6 +56,12 @@ pub struct RenderFrameBreakdown {
     pub texture_creates: u32,
     /// Tracked bitmap, chunk, and filter uploads; excludes other GPU upload paths.
     pub upload_bytes: u64,
+    /// Upload bytes from `register_bitmap`.
+    pub upload_bmp_bytes: u64,
+    /// Upload bytes from `update_texture`.
+    pub upload_upd_bytes: u64,
+    /// Upload bytes from chunk/geometry buffers.
+    pub upload_buf_bytes: u64,
     /// Bitmap textures created by `register_bitmap` and `capture`.
     pub tex_bmp: u32,
     /// Empty textures created because the reuse pool missed.
@@ -80,6 +86,10 @@ mod stats_tests {
         assert_eq!(memory.pool_active_unknown_items, 0);
         let frame = RenderFrameBreakdown::default();
         assert_eq!((frame.draw_commands_us, frame.transient_bytes, frame.upload_bytes), (0, 0, 0));
+        assert_eq!(
+            (frame.upload_bmp_bytes, frame.upload_upd_bytes, frame.upload_buf_bytes),
+            (0, 0, 0)
+        );
         assert_eq!(
             (
                 frame.tex_bmp,

@@ -5,7 +5,7 @@ use crate::avm2::error::{
 };
 use crate::avm2::method::{Method, MethodAssociation, MethodKind, ResolvedParamConfig};
 use crate::avm2::multiname::Multiname;
-use crate::avm2::op::Op;
+use crate::avm2::op::{CallNativeGuardedData, Op};
 use crate::avm2::optimizer::blocks::assemble_blocks;
 use crate::avm2::property::Property;
 use crate::avm2::verify::Exception;
@@ -2193,6 +2193,7 @@ fn abstract_interpret_ops<'gc>(
 
             Op::CallMethod { .. }
             | Op::CallNative { .. }
+            | Op::CallNativeGuarded(_)
             | Op::CoerceSwapPop { .. }
             | Op::CoerceDSwapPop
             | Op::CoerceISwapPop
@@ -2238,21 +2239,22 @@ fn maybe_optimize_static_call<'gc>(
 
     let declared_params = speculated_method.resolved_param_config();
 
-    let is_static_call = receiver.class.is_some_and(|c| {
-        // The speculated method is known to be the right method if either
-        //  - the class of the receiver is final, as final classes cannot have
-        //    subclasses with different methods
-        //  - the class is a parametrized vector class, as parametrized vector
-        //    classes do not have subclasses with different methods
+    // The speculated method is known to be the right method if either
+    //  - the class of the receiver is final, as final classes cannot have
+    //    subclasses with different methods
+    //  - the class is a parametrized vector class, as parametrized vector
+    //    classes do not have subclasses with different methods
+    //
+    // Any other known class can still dispatch to an override through a subclass,
+    // so such calls are emitted as `CallNativeGuarded` and checked against the
+    // runtime receiver instead of skipping the vtable blindly.
+    let receiver_class = receiver.class;
+    let is_static_call = receiver_class.is_some_and(|c| c.is_final() || c.param().is_some());
 
-        c.is_final() || c.param().is_some()
-    });
-
-    if is_static_call
-        && let MethodKind::Native {
-            native_method,
-            fast_call: true,
-        } = speculated_method.method_kind()
+    if let MethodKind::Native {
+        native_method,
+        fast_call: true,
+    } = speculated_method.method_kind()
         && declared_params.len() == passed_args.len()
     {
         let mut all_matches = true;
@@ -2267,11 +2269,32 @@ fn maybe_optimize_static_call<'gc>(
             if crate::avm2::profiler::is_enabled() {
                 crate::avm2::profiler::register_native(*native_method, speculated_method);
             }
-            *result_op = Op::CallNative {
-                method: *native_method,
-                num_args: passed_args.len() as u32,
-                push_return_value,
-            };
+
+            let num_args = passed_args.len() as u32;
+
+            if is_static_call {
+                *result_op = Op::CallNative {
+                    method: *native_method,
+                    num_args,
+                    push_return_value,
+                };
+            } else if let Some(expected_class) = receiver_class
+                && let Op::CallMethod { index, .. } = *result_op
+            {
+                // Non-final class: emit a guarded native call. The interpreter
+                // checks the receiver's class and falls back to the vtable
+                // `disp_id` for subclass instances, so overrides keep working.
+                *result_op = Op::CallNativeGuarded(Gc::new(
+                    activation.gc(),
+                    CallNativeGuardedData {
+                        method: *native_method,
+                        expected_class,
+                        fallback_index: index,
+                        num_args,
+                        push_return_value,
+                    },
+                ));
+            }
         }
     }
 
@@ -2293,15 +2316,23 @@ fn optimize_get_property<'gc>(
     // and the profiler on every iteration. A dedicated op reads the storage length
     // directly.
     //
-    // `ByteArray` is final, so a statically known receiver can never have a
-    // subclass override this at runtime.
+    // `ByteArray` is not final, so the interpreter additionally checks the
+    // receiver's exact class before taking the fast path; a subclass that
+    // overrides `length` falls back to the regular lookup.
+    let bytearray_class = activation
+        .context
+        .avm2
+        .classes()
+        .bytearray
+        .inner_class_definition();
+
     if !multiname.has_lazy_component()
+        && multiname.contains_public_namespace()
         && let Some(name) = multiname.local_name()
         && name == istr!("length")
-        && stack_value.class.is_some_and(|class| {
-            class.is_final()
-                && class == activation.context.avm2.classes().bytearray.inner_class_definition()
-        })
+        && stack_value
+            .class
+            .is_some_and(|class| class == bytearray_class)
     {
         let uint_class = activation.context.avm2.classes().uint.inner_class_definition();
         return Ok(Some((Op::GetByteArrayLength { multiname }, Some(uint_class))));

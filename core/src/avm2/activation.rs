@@ -648,6 +648,13 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     num_args,
                     push_return_value,
                 } => self.op_call_native(*method, *num_args, *push_return_value),
+                Op::CallNativeGuarded(data) => self.op_call_native_guarded(
+                    data.method,
+                    data.expected_class,
+                    data.fallback_index,
+                    data.num_args,
+                    data.push_return_value,
+                ),
                 Op::CallProperty {
                     multiname,
                     num_args,
@@ -1073,6 +1080,36 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
+    /// Calls a native method when the receiver is exactly `expected_class`, and
+    /// otherwise falls back to the vtable-dispatched call through
+    /// `fallback_index`.
+    ///
+    /// The optimizer emits this for native `fast_call` methods on classes that are
+    /// not final: a subclass instance may override the method, so the receiver's
+    /// class has to be checked before skipping the vtable. A mismatching receiver -
+    /// including `null`/`undefined` - takes the original `CallMethod` path, so the
+    /// observable behavior (including TypeError #1009) is unchanged.
+    fn op_call_native_guarded(
+        &mut self,
+        method: NativeMethodImpl,
+        expected_class: Class<'gc>,
+        fallback_index: usize,
+        num_args: u32,
+        push_return_value: bool,
+    ) -> Result<(), Error<'gc>> {
+        // The receiver sits below the arguments: `peek(0)` is the last argument.
+        let receiver_matches = matches!(
+            self.stack.peek(num_args as usize),
+            Value::Object(object) if object.instance_class() == expected_class
+        );
+
+        if receiver_matches {
+            self.op_call_native(method, num_args, push_return_value)
+        } else {
+            self.op_call_method(fallback_index, num_args, push_return_value)
+        }
+    }
+
     fn op_call_property(
         &mut self,
         multiname: Gc<'gc, Multiname<'gc>>,
@@ -1211,7 +1248,13 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     ) -> Result<(), Error<'gc>> {
         // One borrow of the storage: no multiname resolution, no native call, no
         // argument boxing and no profiler bookkeeping.
+        // `ByteArray` is not final, so a subclass may override `length`: only the
+        // exact builtin class takes the zero-dispatch path. Anything else -
+        // including null/undefined - falls back to the regular lookup below, which
+        // keeps the override and the TypeError #1009 behavior intact.
         if let Value::Object(object) = self.stack.peek(0)
+            && object.instance_class()
+                == self.context.avm2.classes().bytearray.inner_class_definition()
             && let Some(bytearray) = object.as_bytearray_object()
         {
             let length = bytearray.storage().len();

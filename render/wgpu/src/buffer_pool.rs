@@ -88,12 +88,14 @@ impl Drop for ActiveCharge {
 // Bounds idle logical bytes plus reserved idle-cache slots for borrowed textures.
 // This is not a limit on live textures, GPU references, or driver allocation overhead.
 pub(crate) const MAX_CACHED_TEXTURE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_IDLE_TEXTURE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_IDLE_TEXTURE_BYTES: u64 = 48 * 1024 * 1024;
 pub(crate) const MAX_CACHED_READBACK_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_IDLE_READBACK_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IDLE_READBACK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TEXTURE_KEYS: usize = 512;
 const MAX_GLOBALS_KEYS: usize = 128;
-const MAX_IDLE_FRAMES: u64 = 90;
+const MAX_IDLE_FRAMES: u64 = 30;
+/// Readback buffers are short-lived; age them out faster than textures.
+pub(crate) const MAX_READBACK_IDLE_FRAMES: u64 = 15;
 
 #[derive(Debug)]
 struct TextureCacheBudget {
@@ -274,7 +276,7 @@ impl TexturePool {
         };
         let mut expired = Vec::new();
         for pool in &pools {
-            for ((texture, _view), _description) in pool.available.advance_frame() {
+            for ((texture, _view), _description) in pool.available.advance_frame(MAX_IDLE_FRAMES) {
                 // These entries left the pool only because they sat idle for at
                 // least MAX_IDLE_FRAMES frames; destroying them is safe and lets
                 // the DX12 allocator return the committed block.
@@ -544,13 +546,13 @@ impl<T> PoolInner<T> {
         entries.into_iter().map(|entry| entry.item).collect()
     }
 
-    fn advance_frame(&self) -> Vec<T> {
+    fn advance_frame(&self, max_idle_frames: u64) -> Vec<T> {
         let frame = self.frame.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let mut expired = self.with_available(|available, mut budget| {
             let mut expired = Vec::new();
             let mut index = 0;
             while index < available.len() {
-                if frame.wrapping_sub(available[index].returned_at) >= MAX_IDLE_FRAMES {
+                if frame.wrapping_sub(available[index].returned_at) >= max_idle_frames {
                     let item = available.swap_remove(index).item;
                     if let Some((shared, charge)) = budget.as_mut()
                         && let Some(bytes) = charge.bytes_for(&item)
@@ -639,6 +641,10 @@ pub struct BufferPool<Type, Description: BufferDescription> {
     available: Arc<PoolInner<(Type, Description)>>,
     constructor: Constructor<Type, Description>,
     active: Option<Arc<ActiveCounters>>,
+    /// Optional explicit destruction hook, used to release GPU buffers eagerly.
+    destroy: Option<fn(&Type)>,
+    /// Frames an idle entry may stay cached before it is destroyed.
+    idle_frames: u64,
 }
 
 impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Description> {
@@ -658,6 +664,8 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             }),
             constructor,
             active: None,
+            destroy: None,
+            idle_frames: MAX_IDLE_FRAMES,
         }
     }
 
@@ -690,6 +698,8 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             }),
             constructor,
             active: None,
+            destroy: None,
+            idle_frames: MAX_IDLE_FRAMES,
         }
     }
 
@@ -717,7 +727,16 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             }),
             constructor,
             active: Some(Arc::new(ActiveCounters::default())),
+            destroy: None,
+            idle_frames: MAX_IDLE_FRAMES,
         }
+    }
+
+    /// Opt into explicit GPU-buffer destruction with a custom idle lifetime.
+    pub fn with_buffer_destroy(mut self, destroy: fn(&Type), idle_frames: u64) -> Self {
+        self.destroy = Some(destroy);
+        self.idle_frames = idle_frames;
+        self
     }
 
     pub(crate) fn active_bytes(&self) -> u64 {
@@ -725,7 +744,14 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
     }
 
     pub(crate) fn advance_frame(&self) {
-        let mut expired = self.available.advance_frame();
+        let mut expired = Vec::new();
+        for item in self.available.advance_frame(self.idle_frames) {
+            if let Some(destroy) = self.destroy {
+                destroy(&item.0);
+            } else {
+                expired.push(item);
+            }
+        }
         let _ = self.available.with_available(|available, budget| {
             if let Some((shared, charge)) = budget {
                 let frame = self.available.frame.load(Ordering::Relaxed);
@@ -733,9 +759,18 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
                     let Some((index, _)) = available.iter().enumerate()
                         .max_by_key(|(_, idle)| frame.wrapping_sub(idle.returned_at))
                     else { break };
+                    let age = frame.wrapping_sub(available[index].returned_at);
                     let item = available.remove(index).item;
                     let bytes = charge.bytes_for(&item);
-                    expired.push(item);
+                    if age >= 2 {
+                        if let Some(destroy) = self.destroy {
+                            destroy(&item.0);
+                        } else {
+                            expired.push(item);
+                        }
+                    } else {
+                        expired.push(item);
+                    }
                     if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, &self.available.enabled)) {
                         disable_cache(&self.available.enabled, "invalid cached buffer charge");
                         break;
@@ -987,6 +1022,7 @@ mod tests {
         BufferPool::new_bounded(
             Box::new(|_, _| 0), MAX_CACHED_READBACK_BYTES, |(bytes, _)| *bytes,
         )
+        .with_buffer_destroy(|_| {}, MAX_READBACK_IDLE_FRAMES)
     }
 
     fn make_reservation(
@@ -1223,20 +1259,22 @@ mod tests {
     }
 
     #[test]
-    fn readback_pool_caps_idle_bytes_and_expires_after_90_frames() {
+    fn readback_pool_caps_idle_bytes_and_expires_idle_frames() {
         assert_eq!(MAX_CACHED_READBACK_BYTES, 32 * 1024 * 1024);
-        assert_eq!(MAX_IDLE_READBACK_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_IDLE_READBACK_BYTES, 4 * 1024 * 1024);
+        assert_eq!(MAX_READBACK_IDLE_FRAMES, 15);
         let pool = readback_pool();
-        let first = pool.take_with(AlwaysCompatible, |_| 12 * 1024 * 1024);
-        let second = pool.take_with(AlwaysCompatible, |_| 8 * 1024 * 1024);
-        drop(first);
+        let oversized_idle = pool.take_with(AlwaysCompatible, |_| 6 * 1024 * 1024);
+        drop(oversized_idle);
+        assert_eq!(pool.cached_bytes(), 6 * 1024 * 1024);
         pool.advance_frame();
-        drop(second);
-        assert_eq!(pool.cached_bytes(), 20 * 1024 * 1024);
-        pool.advance_frame();
-        assert_eq!(pool.cached_bytes(), 8 * 1024 * 1024);
-        for _ in 0..(MAX_IDLE_FRAMES - 2) { pool.advance_frame(); }
-        assert_eq!(pool.cached_bytes(), 8 * 1024 * 1024);
+        assert_eq!(pool.cached_bytes(), 0);
+        let retained = pool.take_with(AlwaysCompatible, |_| 3 * 1024 * 1024);
+        drop(retained);
+        for _ in 0..(MAX_READBACK_IDLE_FRAMES - 1) {
+            pool.advance_frame();
+        }
+        assert_eq!(pool.cached_bytes(), 3 * 1024 * 1024);
         pool.advance_frame();
         assert_eq!(pool.cached_bytes(), 0);
     }
@@ -1317,7 +1355,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.budget, &other_renderer.budget));
         assert!(!Arc::ptr_eq(&first.pools, &other_renderer.pools));
         assert_eq!(first.budget.lock().unwrap().max_bytes, 128 * 1024 * 1024);
-        assert_eq!(MAX_IDLE_TEXTURE_BYTES, 32 * 1024 * 1024);
+        assert_eq!(MAX_IDLE_TEXTURE_BYTES, 48 * 1024 * 1024);
     }
 
     #[test]

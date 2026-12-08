@@ -325,6 +325,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             }),
             MAX_CACHED_READBACK_BYTES,
             |(buffer, _): &(wgpu::Buffer, BufferDimensions)| buffer.size(),
+        )
+        .with_buffer_destroy(
+            |buffer| buffer.destroy(),
+            crate::buffer_pool::MAX_READBACK_IDLE_FRAMES,
         );
 
         let chunk_buffers = ChunkBuffers::new(&descriptors);
@@ -499,9 +503,11 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             .saturating_add(creates.min(u32::MAX as u64) as u32);
         self.active_frame.breakdown.tex_pool_miss = self.active_frame.breakdown.tex_pool_miss
             .saturating_add(creates.min(u32::MAX as u64) as u32);
+        let buffer_uploads = self.chunk_buffers.take_upload_bytes().saturating_add(uploads);
+        self.active_frame.breakdown.upload_buf_bytes = self.active_frame.breakdown.upload_buf_bytes
+            .saturating_add(buffer_uploads);
         self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes
-            .saturating_add(self.chunk_buffers.take_upload_bytes())
-            .saturating_add(uploads);
+            .saturating_add(buffer_uploads);
     }
 
     pub fn descriptors(&self) -> &Arc<Descriptors> {
@@ -930,6 +936,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         self.active_frame.breakdown.tex_bmp = self.active_frame.breakdown.tex_bmp.saturating_add(1);
         if bitmap.data().len() > 64 * 1024 || bitmap_has_nonzero_bytes(bitmap.data()) {
             self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes.saturating_add(bitmap.data().len() as u64);
+            self.active_frame.breakdown.upload_bmp_bytes = self.active_frame.breakdown.upload_bmp_bytes.saturating_add(bitmap.data().len() as u64);
             self.descriptors.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -1001,6 +1008,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             self.active_frame.submit_direct(&self.descriptors);
         }
         self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes
+            .saturating_add(u64::from(extent.width) * u64::from(extent.height) * 4);
+        self.active_frame.breakdown.upload_upd_bytes = self.active_frame.breakdown.upload_upd_bytes
             .saturating_add(u64::from(extent.width) * u64::from(extent.height) * 4);
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -1593,7 +1602,20 @@ async fn request_device(
             label: None,
             required_features: features,
             required_limits: limits,
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: {
+                #[cfg(not(target_family = "wasm"))]
+                let mib = std::env::var("MOLEHERO_WGPU_BLOCK_MIB")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|value| value.clamp(4, 64))
+                    .unwrap_or(8);
+                #[cfg(target_family = "wasm")]
+                let mib = 8u64;
+                wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: ((mib / 2).max(4) * 1024 * 1024)
+                        ..(mib * 1024 * 1024),
+                }
+            },
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })

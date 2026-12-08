@@ -46,6 +46,15 @@ pub enum Op<'gc> {
         num_args: u32,
         push_return_value: bool,
     },
+    /// A `CallNative` guarded by a runtime class check.
+    ///
+    /// Emitted for native `fast_call` methods on classes that are not final: a
+    /// subclass instance may override the method, so the interpreter compares the
+    /// receiver's class with `expected_class` and only then calls `method`
+    /// directly. Anything else falls back to the regular vtable-dispatched call
+    /// through `fallback_index`.
+    /// The payload is out of line so that `Op` keeps its 16-byte size.
+    CallNativeGuarded(Gc<'gc, CallNativeGuardedData<'gc>>),
     CallProperty {
         multiname: Gc<'gc, Multiname<'gc>>,
 
@@ -434,6 +443,19 @@ impl Op<'_> {
 pub struct LookupSwitch {
     pub default_offset: Cell<usize>,
     pub case_offsets: Box<[Cell<usize>]>,
+}
+
+/// Out-of-line payload for `Op::CallNativeGuarded`, so the op stays 16 bytes.
+#[derive(Collect, Debug)]
+#[collect(no_drop)]
+pub struct CallNativeGuardedData<'gc> {
+    #[collect(require_static)]
+    pub method: NativeMethodImpl,
+    pub expected_class: Class<'gc>,
+    /// The vtable `disp_id` of the same method, used for the fallback.
+    pub fallback_index: usize,
+    pub num_args: u32,
+    pub push_return_value: bool,
 }
 
 #[cfg(target_pointer_width = "64")]

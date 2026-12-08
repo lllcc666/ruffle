@@ -2798,7 +2798,7 @@ impl Player {
         let total = update + render;
         if total > Duration::from_millis(100) {
             let ms = |us: u64| us as f64 / 1000.0;
-            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms frames={} player_id={} seq={} ticks={} upd(preload={:.1} avm2={:.1} act={:.1} pick={:.1} gc={:.1}/{} maint={:.1} sock={:.1} net={:.1} wrk={:.1} tmr={:.1} strm={:.1} aud={:.1}) rnd(ev={:.1} rec={:.1} font={:.1} draw={:.1} sub={:.1} pool={:.1} poll={:.1} tex={} up_kib={} tb={} te={} tp={} eh={} eo={}) transient_kib={}",
+            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms frames={} player_id={} seq={} ticks={} upd(preload={:.1} avm2={:.1} act={:.1} pick={:.1} gc={:.1}/{} maint={:.1} sock={:.1} net={:.1} wrk={:.1} tmr={:.1} strm={:.1} aud={:.1}) rnd(ev={:.1} rec={:.1} font={:.1} draw={:.1} sub={:.1} pool={:.1} poll={:.1} tex={} up_kib={} tb={} te={} eh={} tp={} eo={} ub={} uu={} ug={}) transient_kib={}",
                 total.as_secs_f64() * 1000.0, update.as_secs_f64() * 1000.0,
                 render.as_secs_f64() * 1000.0, frames, self.diagnostics.player_id, self.render_sequence, breakdown.ticks,
                 ms(breakdown.preload_us), ms(breakdown.avm2_us), ms(breakdown.run_actions_us),
@@ -2812,6 +2812,9 @@ impl Player {
                 render_breakdown.tex_bmp, render_breakdown.tex_empty_miss,
                 render_breakdown.tex_empty_hit, render_breakdown.tex_pool_miss,
                 render_breakdown.tex_empty_oversize,
+                render_breakdown.upload_bmp_bytes / 1024,
+                render_breakdown.upload_upd_bytes / 1024,
+                render_breakdown.upload_buf_bytes / 1024,
                 render_breakdown.transient_bytes / 1024);
         }
     }
@@ -3211,7 +3214,7 @@ impl Player {
                     stats.active_bitmap_bytes.unwrap_or(0).saturating_add(stats.active_shape_bytes.unwrap_or(0)) > self.bitmap_budget_bytes
                 });
                 let under_pressure = over_budget || self.gc_pressure == GcPressure::High;
-                let cold_frames = if under_pressure { self.cold_resource_frames.min(180) } else { self.cold_resource_frames };
+                let cold_frames = if under_pressure { self.cold_resource_frames.min(600) } else { self.cold_resource_frames };
                 // Under pressure scan four times as many cold resources per step,
                 // and let the library force the bitmap channel so cold bitmaps are
                 // no longer stuck behind the shape pass.
@@ -3911,7 +3914,7 @@ impl PlayerBuilder {
                 library_sweep_requested: false,
                 resource_frame: 0,
                 bitmap_budget_bytes: positive_u64_env("MOLEHERO_BITMAP_BUDGET_MB", 192).saturating_mul(1024 * 1024),
-                cold_resource_frames: positive_u64_env("MOLEHERO_COLD_RESOURCE_FRAMES", 600),
+                cold_resource_frames: positive_u64_env("MOLEHERO_COLD_RESOURCE_FRAMES", 1800),
                 evicted_shapes: 0,
                 evicted_bitmaps: 0,
                 memory_stats_frame_counter: 0,

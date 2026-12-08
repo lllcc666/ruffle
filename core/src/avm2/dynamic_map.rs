@@ -120,6 +120,12 @@ fn push_small<K, V>(entries: &mut Vec<SmallSlot<K, V>>, key: K, value: V) {
             return;
         }
     }
+    if entries.len() == entries.capacity() && entries.len() < SMALL_ENTRY_LIMIT {
+        // Grow exactly one slot at a time. `Vec::push` would reserve four slots
+        // (192 B) on the very first insert, which lands a one-property object in
+        // the 256 B bucket and wastes more memory than the hash table it replaced.
+        entries.reserve_exact(1);
+    }
     entries.push(Some((key, property)));
 }
 
@@ -182,7 +188,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
     fn storage_mut_or_init(&mut self) -> &mut DynamicMapStorage<K, V> {
         self.storage.get_or_insert_with(|| {
             Box::new(DynamicMapStorage {
-                entries: DynamicMapEntries::Small(Vec::new()),
+                entries: DynamicMapEntries::Small(Vec::with_capacity(1)),
                 public_index: Cell::new(0),
                 real_index: Cell::new(0),
             })
@@ -684,6 +690,40 @@ mod tests {
         map.insert(4, 40);
         assert_eq!(map.len(), 1);
         assert_eq!(map.get(&4).map(|property| property.value), Some(40));
+    }
+
+    #[test]
+    fn compact_capacity_grows_one_slot_at_a_time() {
+        fn capacity(map: &DynamicMap<&'static str, i32>) -> usize {
+            let storage = map.storage.as_ref().expect("populated map has storage");
+            let super::DynamicMapEntries::Small(entries) = &storage.entries else {
+                panic!("expected the compact representation");
+            };
+            entries.capacity()
+        }
+
+        let mut map: DynamicMap<&'static str, i32> = DynamicMap::new();
+        map.insert("a", 1);
+        assert_eq!(capacity(&map), 1);
+        map.insert("b", 2);
+        assert_eq!(capacity(&map), 2);
+
+        // A tombstone is reused instead of growing the slot list.
+        assert!(map.remove(&"a").is_some());
+        map.insert("c", 3);
+        assert_eq!(capacity(&map), 2);
+
+        map.insert("d", 4);
+        assert_eq!(capacity(&map), 3);
+        map.insert("e", 5);
+        assert_eq!(capacity(&map), 4);
+
+        // The fifth live entry promotes the map, so the compact list never
+        // grows beyond its own limit.
+        map.insert("f", 6);
+        let storage = map.storage.as_ref().expect("populated map has storage");
+        assert!(matches!(&storage.entries, super::DynamicMapEntries::Table(_)));
+        assert_eq!(map.len(), 5);
     }
 
     #[test]
