@@ -114,6 +114,33 @@ pub struct ProcessMemoryStats {
     /// frontend installs a tracking allocator. Bucket order is
     /// `<=16B, 32B, 64B, ... , 128K, 256K, >256K`.
     pub rust_heap_size_buckets: Option<[u64; 16]>,
+    /// Virtual-memory split of the process, when the frontend can walk the
+    /// address space (currently the Windows `VirtualQuery` path).
+    pub private_vm_breakdown: Option<PrivateVmBreakdown>,
+}
+
+/// Process virtual-address-space accounting, used to explain RSS that never
+/// shows up in the Rust allocation counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrivateVmBreakdown {
+    /// `MEM_COMMIT && MEM_PRIVATE` bytes: the committed private footprint.
+    pub private_commit_bytes: u64,
+    /// `MEM_COMMIT && MEM_MAPPED` bytes.
+    pub mapped_commit_bytes: u64,
+    /// `MEM_COMMIT && MEM_IMAGE` bytes.
+    pub image_commit_bytes: u64,
+    /// Private committed bytes in regions smaller than 1 MiB.
+    pub small_private_bytes: u64,
+    /// Private committed bytes in regions of 1-16 MiB.
+    pub mid_private_bytes: u64,
+    /// Private committed bytes in regions of 16-64 MiB.
+    pub large_private_bytes: u64,
+    /// Private committed bytes in regions of 64 MiB or more.
+    pub huge_private_bytes: u64,
+    /// Largest single committed private region.
+    pub top_private_region_bytes: u64,
+    /// Number of committed private regions.
+    pub private_region_count: u32,
 }
 
 pub trait UiBackend: Any {

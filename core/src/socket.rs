@@ -122,45 +122,39 @@ impl SocketDrainLimits {
     }
 }
 
-/// Collects the next batch of actions to dispatch, honoring the tick budget.
+/// Upper bound on the queued actions, so a long stall cannot buffer an unbounded
+/// number of packets. Anything above this stays in the channel and is picked up by
+/// a later tick, which keeps the order intact.
+const MAX_PENDING_SOCKET_ACTIONS: usize = 512;
+
+/// Moves every already-received action into the pending queue.
 ///
-/// Actions deferred by an earlier tick are dispatched first, so the batch order
-/// matches the order in which the socket threads sent them. At least one action
-/// is always taken when one is available, so a tiny budget can never starve the
-/// queue.
-fn take_socket_batch(
-    pending: &mut VecDeque<SocketAction>,
-    receiver: &Receiver<SocketAction>,
-    limits: SocketDrainLimits,
-    started: Instant,
-) -> Vec<SocketAction> {
-    let mut batch = Vec::new();
-    let mut bytes = 0usize;
-
-    loop {
-        let over_budget = batch.len() >= limits.max_actions
-            || bytes >= limits.max_bytes
-            || (!batch.is_empty() && started.elapsed() >= limits.time);
-        if over_budget {
-            break;
+/// This is a pure queue move, so the dispatch order still matches the order in
+/// which the socket threads sent the actions.
+fn refill_socket_pending(pending: &mut VecDeque<SocketAction>, receiver: &Receiver<SocketAction>) {
+    while pending.len() < MAX_PENDING_SOCKET_ACTIONS {
+        match receiver.try_recv() {
+            Ok(action) => pending.push_back(action),
+            Err(_) => break,
         }
-
-        let action = match pending.pop_front() {
-            Some(action) => action,
-            None => match receiver.try_recv() {
-                Ok(action) => action,
-                Err(_) => break,
-            },
-        };
-
-        if let SocketAction::Data(_, data) = &action {
-            bytes = bytes.saturating_add(data.len());
-        }
-
-        batch.push(action);
     }
+}
 
-    batch
+/// Returns `true` once this tick's socket dispatch budget is spent.
+///
+/// This is checked `after` each dispatch, so the time spent inside the
+/// ActionScript `socketData` handlers is what counts. Measuring only the queue
+/// pop always reported a few microseconds, which let a whole frame's worth of
+/// work - including a synchronous `Loader.loadBytes` - through in one tick.
+fn socket_budget_exhausted(
+    dispatched: usize,
+    data_bytes: usize,
+    limits: SocketDrainLimits,
+    elapsed: Duration,
+) -> bool {
+    dispatched >= limits.max_actions
+        || data_bytes >= limits.max_bytes
+        || elapsed >= limits.time
 }
 
 /// Manages the collection of Sockets.
@@ -314,19 +308,44 @@ impl<'gc> Sockets<'gc> {
         let limits = SocketDrainLimits::from_env();
         let started = Instant::now();
 
-        // Only take what fits in this tick; the rest stays queued (in order) for
-        // the next one instead of stalling this frame.
-        let batch = {
+        // Move everything that has already been received into the queue first. The
+        // queue is then drained one action at a time so that the time spent inside
+        // each ActionScript callback can be charged against this tick's budget.
+        {
             let mut pending = context.sockets.pending.borrow_mut();
-            take_socket_batch(
-                &mut *pending,
-                &context.sockets.receiver,
-                limits,
-                started,
-            )
-        };
+            refill_socket_pending(&mut *pending, &context.sockets.receiver);
+        }
 
-        for action in batch {
+        let mut dispatched = 0usize;
+        let mut data_bytes = 0usize;
+
+        loop {
+            // Checked after the previous dispatch (and after any `continue`), so a
+            // slow callback ends the tick instead of letting the rest of the queue
+            // pile onto the same frame. The first action always runs, so an
+            // exhausted budget can never starve the queue.
+            if dispatched > 0
+                && socket_budget_exhausted(dispatched, data_bytes, limits, started.elapsed())
+            {
+                break;
+            }
+
+            // Only borrow the queue for the pop: a callback can re-enter socket
+            // code (close/write), so the borrow must never be held across dispatch.
+            let action = {
+                let mut pending = context.sockets.pending.borrow_mut();
+                pending.pop_front()
+            };
+
+            let Some(action) = action else {
+                break;
+            };
+
+            if let SocketAction::Data(_, data) = &action {
+                data_bytes = data_bytes.saturating_add(data.len());
+            }
+            dispatched += 1;
+
             match action {
                 SocketAction::Connect(handle, ConnectionState::Connected) => {
                     let target = match context.sockets.sockets.get(handle) {
@@ -541,12 +560,13 @@ fn sanitize_host(host: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        SocketAction, SocketDrainLimits, SocketHandle, sanitize_host, take_socket_batch,
+        SocketAction, SocketDrainLimits, SocketHandle, refill_socket_pending, sanitize_host,
+        socket_budget_exhausted,
     };
     use async_channel::unbounded;
     use slotmap::SlotMap;
     use std::collections::VecDeque;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// An opaque handle for the batches below; they only care about identity.
     fn test_handle() -> SocketHandle {
@@ -554,8 +574,40 @@ mod tests {
         sockets.insert(())
     }
 
-    fn no_timeout() -> SocketDrainLimits {
-        SocketDrainLimits::for_test(Duration::from_secs(60), 32, 1024 * 1024)
+    /// Mirrors the dispatch loop of `Sockets::update_sockets` so that the budget
+    /// behavior can be tested without an `UpdateContext`.
+    fn simulate_tick(
+        pending: &mut VecDeque<SocketAction>,
+        limits: SocketDrainLimits,
+        elapsed: &mut Duration,
+        dispatch_cost: Duration,
+    ) -> Vec<SocketAction> {
+        let mut dispatched = Vec::new();
+        let mut data_bytes = 0usize;
+
+        loop {
+            // Checked after the previous dispatch, exactly like `update_sockets`, so
+            // callback time counts against this tick.
+            if !dispatched.is_empty()
+                && socket_budget_exhausted(dispatched.len(), data_bytes, limits, *elapsed)
+            {
+                break;
+            }
+
+            let Some(action) = pending.pop_front() else {
+                break;
+            };
+
+            if let SocketAction::Data(_, data) = &action {
+                data_bytes = data_bytes.saturating_add(data.len());
+            }
+
+            // Stand-in for dispatching the action to ActionScript.
+            *elapsed += dispatch_cost;
+            dispatched.push(action);
+        }
+
+        dispatched
     }
 
     #[test]
@@ -587,19 +639,54 @@ mod tests {
             .try_send(SocketAction::Data(handle, vec![3]))
             .unwrap();
 
-        let batch = take_socket_batch(&mut pending, &receiver, no_timeout(), Instant::now());
+        refill_socket_pending(&mut pending, &receiver);
 
-        // Deferred actions go first, and nothing is reordered or lost.
+        // Newly received actions are appended behind the deferred ones, and
+        // nothing is reordered or lost.
         assert_eq!(
-            batch,
+            Vec::from(pending),
             vec![
                 SocketAction::Data(handle, vec![1, 2]),
                 SocketAction::Close(handle),
                 SocketAction::Data(handle, vec![3]),
             ]
         );
-        assert!(pending.is_empty());
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn dispatch_time_budget_defers_the_rest_of_the_queue() {
+        let handle = test_handle();
+        let (sender, receiver) = unbounded();
+        let limits = SocketDrainLimits::for_test(Duration::from_millis(2), 32, 1024 * 1024);
+
+        for byte in 0..3u8 {
+            sender
+                .try_send(SocketAction::Data(handle, vec![byte]))
+                .unwrap();
+        }
+
+        let mut pending = VecDeque::new();
+        refill_socket_pending(&mut pending, &receiver);
+
+        // The callbacks are far more expensive than the whole tick's budget, as a
+        // `socketData` handler that synchronously parses a SWF would be.
+        let mut elapsed = Duration::ZERO;
+        let first = simulate_tick(&mut pending, limits, &mut elapsed, Duration::from_millis(50));
+        assert_eq!(first, vec![SocketAction::Data(handle, vec![0])]);
+        assert_eq!(
+            pending.len(),
+            2,
+            "the rest of the queue must wait for a later tick"
+        );
+
+        let mut elapsed = Duration::ZERO;
+        let second = simulate_tick(&mut pending, limits, &mut elapsed, Duration::from_millis(50));
+        assert_eq!(second, vec![SocketAction::Data(handle, vec![1])]);
+        assert_eq!(
+            Vec::from(pending),
+            vec![SocketAction::Data(handle, vec![2])]
+        );
     }
 
     #[test]
@@ -615,18 +702,21 @@ mod tests {
         }
 
         let mut pending = VecDeque::new();
+        refill_socket_pending(&mut pending, &receiver);
+
         let mut dispatched = Vec::new();
+        let mut elapsed = Duration::ZERO;
         loop {
-            let batch = take_socket_batch(&mut pending, &receiver, limits, Instant::now());
-            if batch.is_empty() {
+            let tick = simulate_tick(&mut pending, limits, &mut elapsed, Duration::ZERO);
+            if tick.is_empty() {
                 break;
             }
             assert!(
-                batch.len() <= 3,
+                tick.len() <= 3,
                 "a tick dispatched {} actions, over its budget",
-                batch.len()
+                tick.len()
             );
-            dispatched.extend(batch);
+            dispatched.extend(tick);
         }
 
         assert_eq!(dispatched.len(), 8);
@@ -636,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn byte_budget_stops_the_batch() {
+    fn byte_budget_stops_after_crossing_the_limit() {
         let handle = test_handle();
         let (sender, receiver) = unbounded();
         let limits = SocketDrainLimits::for_test(Duration::from_secs(60), 32, 4);
@@ -648,17 +738,21 @@ mod tests {
         }
 
         let mut pending = VecDeque::new();
-        let first = take_socket_batch(&mut pending, &receiver, limits, Instant::now());
-        // Two 3-byte payloads fit in the 4-byte budget; the third does not.
+        refill_socket_pending(&mut pending, &receiver);
+
+        // Two 3-byte payloads are dispatched (6 bytes) before the 4-byte budget is
+        // noticed; the third waits for the next tick.
+        let mut elapsed = Duration::ZERO;
+        let first = simulate_tick(&mut pending, limits, &mut elapsed, Duration::ZERO);
         assert_eq!(first.len(), 2);
 
-        let second = take_socket_batch(&mut pending, &receiver, limits, Instant::now());
+        let second = simulate_tick(&mut pending, limits, &mut elapsed, Duration::ZERO);
         assert_eq!(second, vec![SocketAction::Data(handle, vec![2; 3])]);
-        assert!(receiver.try_recv().is_err());
+        assert!(pending.is_empty());
     }
 
     #[test]
-    fn at_least_one_action_runs_with_an_exhausted_time_budget() {
+    fn at_least_one_action_runs_when_the_time_budget_is_zero() {
         let handle = test_handle();
         let (sender, receiver) = unbounded();
         let limits = SocketDrainLimits::for_test(Duration::ZERO, 32, 1024 * 1024);
@@ -669,9 +763,13 @@ mod tests {
         }
 
         let mut pending = VecDeque::new();
-        let batch = take_socket_batch(&mut pending, &receiver, limits, Instant::now());
+        refill_socket_pending(&mut pending, &receiver);
+
+        let mut elapsed = Duration::ZERO;
+        let tick = simulate_tick(&mut pending, limits, &mut elapsed, Duration::ZERO);
         // A zero time budget still dispatches one action per tick, so the queue
         // always makes progress.
-        assert_eq!(batch, vec![SocketAction::Data(handle, vec![0])]);
+        assert_eq!(tick, vec![SocketAction::Data(handle, vec![0])]);
+        assert_eq!(pending.len(), 3);
     }
 }

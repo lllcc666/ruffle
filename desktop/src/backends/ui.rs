@@ -232,6 +232,118 @@ impl DesktopUiBackend {
     }
 }
 
+/// Walk the process address space to split committed memory into `MEM_PRIVATE`,
+/// `MEM_MAPPED`, `MEM_IMAGE` and private-region size classes.
+///
+/// Read-only, lock-free and allocation-free: it only calls `VirtualQuery`, which
+/// does not touch any heap lock, and it runs once per 60 s memory sample.
+#[cfg(windows)]
+fn private_vm_breakdown() -> Option<ruffle_core::backend::ui::PrivateVmBreakdown> {
+    use ruffle_core::backend::ui::PrivateVmBreakdown;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_PRIVATE: u32 = 0x2_0000;
+    const MEM_MAPPED: u32 = 0x4_0000;
+    const MEM_IMAGE: u32 = 0x100_0000;
+    const ONE_MIB: usize = 1024 * 1024;
+
+    /// `MEMORY_BASIC_INFORMATION`. The layout (including `PartitionId`) matches
+    /// the current Win32 definition on x64: 8 + 8 + 4 + 2 (+2 pad) + 8 + 4 + 4 + 4.
+    #[repr(C)]
+    struct MemoryBasicInformation {
+        _base_address: *mut std::ffi::c_void,
+        _allocation_base: *mut std::ffi::c_void,
+        _allocation_protect: u32,
+        _partition_id: u16,
+        region_size: usize,
+        state: u32,
+        _protect: u32,
+        region_type: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualQuery(
+            address: *const std::ffi::c_void,
+            buffer: *mut MemoryBasicInformation,
+            length: usize,
+        ) -> usize;
+    }
+
+    let mut breakdown = PrivateVmBreakdown::default();
+    let mut address: usize = 0;
+    loop {
+        let mut info = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
+        // SAFETY: `VirtualQuery` only writes into the buffer handed to it, bounded
+        // by `length`, and never retains the pointer.
+        let written = unsafe {
+            VirtualQuery(
+                address as *const std::ffi::c_void,
+                info.as_mut_ptr(),
+                std::mem::size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if written < std::mem::size_of::<MemoryBasicInformation>() {
+            break;
+        }
+        // SAFETY: a full-size return means the whole structure was written.
+        let info = unsafe { info.assume_init() };
+
+        if info.state == MEM_COMMIT {
+            let size = info.region_size as u64;
+            match info.region_type {
+                MEM_PRIVATE => {
+                    breakdown.private_commit_bytes =
+                        breakdown.private_commit_bytes.saturating_add(size);
+                    breakdown.private_region_count =
+                        breakdown.private_region_count.saturating_add(1);
+                    breakdown.top_private_region_bytes =
+                        breakdown.top_private_region_bytes.max(size);
+                    if info.region_size < ONE_MIB {
+                        breakdown.small_private_bytes =
+                            breakdown.small_private_bytes.saturating_add(size);
+                    } else if info.region_size < 16 * ONE_MIB {
+                        breakdown.mid_private_bytes =
+                            breakdown.mid_private_bytes.saturating_add(size);
+                    } else if info.region_size < 64 * ONE_MIB {
+                        breakdown.large_private_bytes =
+                            breakdown.large_private_bytes.saturating_add(size);
+                    } else {
+                        breakdown.huge_private_bytes =
+                            breakdown.huge_private_bytes.saturating_add(size);
+                    }
+                }
+                MEM_MAPPED => {
+                    breakdown.mapped_commit_bytes =
+                        breakdown.mapped_commit_bytes.saturating_add(size);
+                }
+                MEM_IMAGE => {
+                    breakdown.image_commit_bytes =
+                        breakdown.image_commit_bytes.saturating_add(size);
+                }
+                _ => {}
+            }
+        }
+
+        // Regions never overlap, so stepping by the reported size is monotonic;
+        // a zero size or address overflow ends the walk.
+        let Some(next) = address.checked_add(info.region_size.max(1)) else {
+            break;
+        };
+        if next <= address {
+            break;
+        }
+        address = next;
+    }
+
+    Some(breakdown)
+}
+
+#[cfg(not(windows))]
+fn private_vm_breakdown() -> Option<ruffle_core::backend::ui::PrivateVmBreakdown> {
+    None
+}
+
 impl UiBackend for DesktopUiBackend {
     fn process_memory_stats(&self) -> Option<ProcessMemoryStats> {
         let (private_bytes, working_set_bytes) = self.process_memory_bytes()?;
@@ -242,6 +354,7 @@ impl UiBackend for DesktopUiBackend {
             rust_heap_live_bytes: Some(rust_heap_live_bytes),
             rust_heap_peak_bytes: Some(rust_heap_peak_bytes),
             rust_heap_size_buckets: Some(crate::rust_heap_buckets()),
+            private_vm_breakdown: private_vm_breakdown(),
         })
     }
 
@@ -701,5 +814,27 @@ mod fontconfig {
         }
 
         Ok(font_queries)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod private_vm_tests {
+    /// The breakdown is best-effort, but on Windows it must actually walk the
+    /// address space: an empty result would silently disable the memory
+    /// diagnostics instead of reporting them.
+    #[test]
+    fn private_vm_breakdown_reports_private_commit() {
+        let breakdown = super::private_vm_breakdown().expect("VirtualQuery must succeed");
+
+        assert!(breakdown.private_commit_bytes > 0);
+        assert!(breakdown.private_region_count > 0);
+        // Every private byte is counted in exactly one of the size classes.
+        assert_eq!(
+            breakdown.private_commit_bytes,
+            breakdown.small_private_bytes
+                + breakdown.mid_private_bytes
+                + breakdown.large_private_bytes
+                + breakdown.huge_private_bytes
+        );
     }
 }

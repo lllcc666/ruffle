@@ -497,6 +497,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         self.active_frame.note_transient_bytes(bytes);
         self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates
             .saturating_add(creates.min(u32::MAX as u64) as u32);
+        self.active_frame.breakdown.tex_pool_miss = self.active_frame.breakdown.tex_pool_miss
+            .saturating_add(creates.min(u32::MAX as u64) as u32);
         self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes
             .saturating_add(self.chunk_buffers.take_upload_bytes())
             .saturating_add(uploads);
@@ -925,6 +927,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         // wgpu zero-initializes new textures before use; skip a redundant blank upload.
         // Above 4 MiB, avoid scanning an entire blank image just to skip the upload.
         self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
+        self.active_frame.breakdown.tex_bmp = self.active_frame.breakdown.tex_bmp.saturating_add(1);
         if bitmap.data().len() > 64 * 1024 || bitmap_has_nonzero_bytes(bitmap.data()) {
             self.active_frame.breakdown.upload_bytes = self.active_frame.breakdown.upload_bytes.saturating_add(bitmap.data().len() as u64);
             self.descriptors.queue.write_texture(
@@ -1283,6 +1286,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                             | wgpu::TextureUsages::COPY_SRC,
                     });
                 self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
+                self.active_frame.breakdown.tex_bmp = self.active_frame.breakdown.tex_bmp.saturating_add(1);
                 BitmapHandle(Arc::new(Texture {
                     retire: Some(crate::RetireTarget::destroy_only(Arc::clone(
                         &self.descriptors.deferred_destroys,
@@ -1434,6 +1438,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         let bytes = u64::from(width) * u64::from(height) * 4;
         let reusable = bytes <= crate::MAX_REUSABLE_EMPTY_TEXTURE_BYTES;
+        if !reusable {
+            self.active_frame.breakdown.tex_empty_oversize =
+                self.active_frame.breakdown.tex_empty_oversize.saturating_add(1);
+        }
         let queue = Arc::clone(&self.descriptors.deferred_destroys);
         let retire = if reusable {
             crate::RetireTarget::reusable_empty(queue, width, height, bytes)
@@ -1446,8 +1454,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             .deferred_destroys
             .take_reusable_empty(width, height)
         {
-            Some(texture) => (texture, true),
+            Some(texture) => {
+                self.active_frame.breakdown.tex_empty_hit =
+                    self.active_frame.breakdown.tex_empty_hit.saturating_add(1);
+                (texture, true)
+            }
             None => {
+                self.active_frame.breakdown.tex_empty_miss =
+                    self.active_frame.breakdown.tex_empty_miss.saturating_add(1);
                 let texture_label = create_debug_label!("Bitmap");
                 let texture = self
                     .descriptors

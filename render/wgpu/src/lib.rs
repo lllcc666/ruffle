@@ -46,10 +46,11 @@ struct ReusableEntry<T> {
     pooled_at: u64,
 }
 
-/// Largest single empty texture allowed to enter the reuse pool (4 MiB).
-pub(crate) const MAX_REUSABLE_EMPTY_TEXTURE_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest single empty texture allowed to enter the reuse pool (8 MiB).
+/// A 1920x1080 RGBA surface is 7.9 MiB, so stage-sized blank caches stay eligible.
+pub(crate) const MAX_REUSABLE_EMPTY_TEXTURE_BYTES: u64 = 8 * 1024 * 1024;
 /// Total bytes of idle empty textures kept for reuse.
-const MAX_REUSABLE_EMPTY_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REUSABLE_EMPTY_BYTES: u64 = 24 * 1024 * 1024;
 /// Maximum number of idle empty textures kept for reuse.
 const MAX_REUSABLE_EMPTY_TEXTURES: usize = 64;
 /// Idle empty textures older than this are destroyed instead of reused.
@@ -651,7 +652,7 @@ mod accounting_tests {
     #[test]
     fn reusable_pool_enforces_byte_budget() {
         let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
-        for i in 0..5 {
+        for i in 0..7 {
             queue.retire_reusable(i, 10 + i, 10, 4 * 1024 * 1024);
         }
         queue.advance_frame();
@@ -659,8 +660,18 @@ mod accounting_tests {
         queue.advance_frame();
         let evicted = queue.promote_reusable(DEFERRED_DESTROY_FRAMES);
         assert_eq!(evicted, vec![0]);
-        assert_eq!(queue.reusable_len(), 4);
+        assert_eq!(queue.reusable_len(), 6);
         assert_eq!(queue.reusable_bytes(), MAX_REUSABLE_EMPTY_BYTES);
+    }
+
+    #[test]
+    fn reusable_pool_caps_cover_stage_sized_textures() {
+        assert_eq!(MAX_REUSABLE_EMPTY_TEXTURE_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_REUSABLE_EMPTY_BYTES, 24 * 1024 * 1024);
+        // 1920x1080 RGBA (7.9 MiB) must be eligible.
+        assert!(1920u64 * 1080 * 4 <= MAX_REUSABLE_EMPTY_TEXTURE_BYTES);
+        // 990x560 at 2x RGBA (8.5 MiB) exceeds the single-texture cap.
+        assert!(1980u64 * 1120 * 4 > MAX_REUSABLE_EMPTY_TEXTURE_BYTES);
     }
 
     #[test]

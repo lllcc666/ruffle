@@ -666,6 +666,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     num_args,
                 } => self.op_call_super(*multiname, *num_args),
                 Op::GetPropertyStatic { multiname } => self.op_get_property_static(*multiname),
+                Op::GetByteArrayLength { multiname } => self.op_get_byte_array_length(*multiname),
                 Op::GetPropertyFast { multiname } => self.op_get_property_fast(*multiname),
                 Op::GetPropertySlow { multiname } => self.op_get_property_slow(*multiname),
                 Op::SetPropertyStatic { multiname } => self.op_set_property_static(*multiname),
@@ -1198,6 +1199,33 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         } else {
             Value::Undefined
         }
+    }
+
+    /// Reads `ByteArray.length` without dispatching to the native getter.
+    ///
+    /// Emitted by the optimizer for a statically known `flash.utils.ByteArray`
+    /// receiver; see `Op::GetByteArrayLength`.
+    fn op_get_byte_array_length(
+        &mut self,
+        multiname: Gc<'gc, Multiname<'gc>>,
+    ) -> Result<(), Error<'gc>> {
+        // One borrow of the storage: no multiname resolution, no native call, no
+        // argument boxing and no profiler bookkeeping.
+        if let Value::Object(object) = self.stack.peek(0)
+            && let Some(bytearray) = object.as_bytearray_object()
+        {
+            let length = bytearray.storage().len();
+            let _ = self.pop_stack();
+            self.push_stack(Value::from_usize_lossy(length));
+
+            return Ok(());
+        }
+
+        // The optimizer only emits this when the static type is exactly
+        // `ByteArray`, but a slot can still hold another value (or null/undefined)
+        // at runtime. Fall back to the regular lookup so behavior - including the
+        // TypeError for null/undefined receivers - is identical to before.
+        self.op_get_property_static(multiname)
     }
 
     fn op_get_property_static(

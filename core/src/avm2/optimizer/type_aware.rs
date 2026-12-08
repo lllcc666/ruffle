@@ -13,6 +13,7 @@ use crate::avm2::vtable::VTable;
 use crate::avm2::{Activation, Class, Error};
 
 use gc_arena::Gc;
+use ruffle_macros::istr;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
@@ -1541,6 +1542,16 @@ fn abstract_interpret_ops<'gc>(
                     stack.push_any(activation)?;
                 }
             }
+            Op::GetByteArrayLength { multiname } => {
+                // Emitted by `optimize_get_property` for a statically known
+                // `ByteArray`; the interpreter reads the length directly but still
+                // consumes the receiver off the stack.
+                assert!(!multiname.has_lazy_component());
+
+                let uint_class = activation.context.avm2.classes().uint.inner_class_definition();
+                stack.pop(activation)?;
+                stack.push_class(activation, uint_class)?;
+            }
             Op::GetPropertyFast { multiname } => {
                 // Verifier only emits this op when the multiname is lazy
                 assert!(multiname.has_lazy_name() && !multiname.has_lazy_ns());
@@ -2275,6 +2286,27 @@ fn optimize_get_property<'gc>(
     multiname: Gc<'gc, Multiname<'gc>>,
     stack_value: OptValue<'gc>,
 ) -> Result<Option<(Op<'gc>, Option<Class<'gc>>)>, Error<'gc>> {
+    // `byteArray.length` is read once per byte inside binary-decoding loops, i.e.
+    // millions of times per second. Without this, the `Property::Virtual` arm below
+    // rewrites the read into `CallMethod`, which `maybe_optimize_static_call`
+    // further rewrites into `CallNative` - paying a native call, argument boxing
+    // and the profiler on every iteration. A dedicated op reads the storage length
+    // directly.
+    //
+    // `ByteArray` is final, so a statically known receiver can never have a
+    // subclass override this at runtime.
+    if !multiname.has_lazy_component()
+        && let Some(name) = multiname.local_name()
+        && name == istr!("length")
+        && stack_value.class.is_some_and(|class| {
+            class.is_final()
+                && class == activation.context.avm2.classes().bytearray.inner_class_definition()
+        })
+    {
+        let uint_class = activation.context.avm2.classes().uint.inner_class_definition();
+        return Ok(Some((Op::GetByteArrayLength { multiname }, Some(uint_class))));
+    }
+
     if let Some(vtable) = stack_value.vtable() {
         match vtable.get_trait(&multiname) {
             Some(Property::Slot { slot_id } | Property::ConstSlot { slot_id }) => {

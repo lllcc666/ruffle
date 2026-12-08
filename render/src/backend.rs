@@ -56,6 +56,16 @@ pub struct RenderFrameBreakdown {
     pub texture_creates: u32,
     /// Tracked bitmap, chunk, and filter uploads; excludes other GPU upload paths.
     pub upload_bytes: u64,
+    /// Bitmap textures created by `register_bitmap` and `capture`.
+    pub tex_bmp: u32,
+    /// Empty textures created because the reuse pool missed.
+    pub tex_empty_miss: u32,
+    /// Empty textures taken from the reuse pool.
+    pub tex_empty_hit: u32,
+    /// Offscreen/MSAA textures created because the texture pool missed.
+    pub tex_pool_miss: u32,
+    /// Empty textures too large to be eligible for the reuse pool.
+    pub tex_empty_oversize: u32,
 }
 
 #[cfg(test)]
@@ -70,6 +80,16 @@ mod stats_tests {
         assert_eq!(memory.pool_active_unknown_items, 0);
         let frame = RenderFrameBreakdown::default();
         assert_eq!((frame.draw_commands_us, frame.transient_bytes, frame.upload_bytes), (0, 0, 0));
+        assert_eq!(
+            (
+                frame.tex_bmp,
+                frame.tex_empty_miss,
+                frame.tex_empty_hit,
+                frame.tex_pool_miss,
+                frame.tex_empty_oversize
+            ),
+            (0, 0, 0, 0, 0)
+        );
     }
 }
 

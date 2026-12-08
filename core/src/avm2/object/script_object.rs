@@ -89,7 +89,10 @@ pub struct ScriptObjectData<'gc> {
     /// Keeping a compact sorted list, rather than a `disp_id`-indexed vector,
     /// avoids allocating and permanently retaining a sparse vector with hundreds
     /// of empty slots for every object.
-    bound_methods: RefLock<Vec<ObjectBoundMethod<'gc>>>,
+    ///
+    /// Boxed so an object without bound methods pays for a single pointer rather
+    /// than a full `Vec` header.
+    bound_methods: RefLock<Option<Box<Vec<ObjectBoundMethod<'gc>>>>>,
 
     /// Implicit prototype of this script object.
     proto: Lock<Option<Object<'gc>>>,
@@ -187,7 +190,7 @@ impl<'gc> ScriptObjectData<'gc> {
         ScriptObjectData {
             values: RefLock::new(Default::default()),
             slots,
-            bound_methods: RefLock::new(Vec::new()),
+            bound_methods: RefLock::new(None),
             proto: Lock::new(proto),
             instance_class,
             vtable: Lock::new(vtable),
@@ -211,11 +214,14 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         unlock!(Gc::write(mc, self.0), ScriptObjectData, values).borrow_mut()
     }
 
-    fn bound_methods(&self) -> Ref<'_, Vec<ObjectBoundMethod<'gc>>> {
+    fn bound_methods(&self) -> Ref<'_, Option<Box<Vec<ObjectBoundMethod<'gc>>>>> {
         self.0.bound_methods.borrow()
     }
 
-    fn bound_methods_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, Vec<ObjectBoundMethod<'gc>>> {
+    fn bound_methods_mut(
+        &self,
+        mc: &Mutation<'gc>,
+    ) -> RefMut<'_, Option<Box<Vec<ObjectBoundMethod<'gc>>>>> {
         unlock!(Gc::write(mc, self.0), ScriptObjectData, bound_methods).borrow_mut()
     }
 
@@ -319,10 +325,11 @@ impl<'gc> ScriptObjectWrapper<'gc> {
     pub fn get_bound_method(self, id: usize) -> Option<FunctionObject<'gc>> {
         let key = bound_method_key(id);
         let bound_methods = self.bound_methods();
-        bound_methods
+        let methods = bound_methods.as_ref()?;
+        methods
             .binary_search_by_key(&key, |method| method.disp_id)
             .ok()
-            .map(|index| bound_methods[index].function)
+            .map(|index| methods[index].function)
     }
 
     pub fn has_own_dynamic_property(self, name: &Multiname<'gc>) -> bool {
@@ -388,10 +395,11 @@ impl<'gc> ScriptObjectWrapper<'gc> {
     ) {
         let key = bound_method_key(disp_id);
         let mut bound_methods = self.bound_methods_mut(mc);
+        let methods = bound_methods.get_or_insert_with(|| Box::new(Vec::new()));
 
-        match bound_methods.binary_search_by_key(&key, |method| method.disp_id) {
-            Ok(index) => bound_methods[index].function = function,
-            Err(index) => bound_methods.insert(index, ObjectBoundMethod { disp_id: key, function }),
+        match methods.binary_search_by_key(&key, |method| method.disp_id) {
+            Ok(index) => methods[index].function = function,
+            Err(index) => methods.insert(index, ObjectBoundMethod { disp_id: key, function }),
         }
     }
 

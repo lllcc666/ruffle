@@ -682,6 +682,26 @@ impl<'gc> Library<'gc> {
             .sum()
     }
 
+    /// Estimated CPU bytes retained by decoded vector shape definitions.
+    ///
+    /// `swf::Shape` records are kept for retessellation, so they are counted by
+    /// `Vec` capacity rather than by the compressed SWF size.
+    pub fn estimated_shape_cpu_bytes(&self, mc: &Mutation<'gc>) -> u64 {
+        let mut total = 0u64;
+        for entry in &self.movie_libraries.0 {
+            let Some(library) = entry.library.upgrade(mc) else {
+                continue;
+            };
+            let library = library.borrow();
+            for character in library.characters.values() {
+                if let Character::Graphic(graphic) = character {
+                    total = total.saturating_add(graphic.shape_cpu_bytes() as u64);
+                }
+            }
+        }
+        total
+    }
+
     /// Returns the default Font implementations behind the built in names (ie `_sans`)
     pub fn default_font(
         &mut self,

@@ -427,6 +427,7 @@ struct MemoryLedger {
     evicted_shapes: u64,
     evicted_bitmaps: u64,
     rejects: crate::library::EvictionRejectStats,
+    shape_cpu_bytes: u64,
 }
 
 impl fmt::Display for MemoryLedger {
@@ -435,7 +436,7 @@ impl fmt::Display for MemoryLedger {
         let stats = self.render;
         let rejects = self.rejects;
         write!(f,
-            "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable swf_bytes={} bitmap_cpu_bytes={} active_bitmap_bytes={} active_shape_bytes={} audio_bytes={} evicted_shapes={} evicted_bitmaps={} pool_cached_mib={} pool_reserved_mib={} pool_active_mib={} readback_cached_mib={} readback_reserved_mib={} readback_mib={} rust_heap_mib={} rust_heap_peak_mib={} evict_rej_cool={} evict_rej_shape={} evict_rej_shared={} evict_rej_unloaded={} evict_scans={} pool_active_unknown_items={}",
+            "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable swf_bytes={} bitmap_cpu_bytes={} active_bitmap_bytes={} active_shape_bytes={} audio_bytes={} evicted_shapes={} evicted_bitmaps={} pool_cached_mib={} pool_reserved_mib={} pool_active_mib={} readback_cached_mib={} readback_reserved_mib={} readback_mib={} rust_heap_mib={} rust_heap_peak_mib={} evict_rej_cool={} evict_rej_shape={} evict_rej_shared={} evict_rej_unloaded={} evict_scans={} pool_active_unknown_items={} shape_cpu_bytes={}",
             self.movies, self.audio_sounds, self.gc_objects, self.gc_cycles, self.movies_swept, self.sounds_unloaded,
             MemoryMib(process.map(|s| s.private_bytes)), MemoryMib(process.map(|s| s.working_set_bytes)),
             self.swf_bytes, self.bitmap_cpu_bytes,
@@ -448,6 +449,7 @@ impl fmt::Display for MemoryLedger {
             MemoryMib(process.and_then(|s| s.rust_heap_live_bytes)), MemoryMib(process.and_then(|s| s.rust_heap_peak_bytes)),
             rejects.cooldown, rejects.shape_fill, rejects.shared_handle, rejects.unloaded, rejects.scans,
             MemoryBytes(stats.map(|s| s.pool_active_unknown_items)),
+            self.shape_cpu_bytes,
         )
     }
 }
@@ -478,6 +480,30 @@ impl fmt::Display for HeapSizeBuckets {
             write!(f, " {}={mib:.2}MiB({percent:.1}%)", HEAP_BUCKET_LABELS[index])?;
         }
         write!(f, " total={:.2}MiB", total as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// One extra log line describing the process virtual memory split, so memory
+/// that never appears in the Rust allocation counters can still be attributed.
+struct PrivateVmLine(crate::backend::ui::PrivateVmBreakdown);
+
+impl fmt::Display for PrivateVmLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let vm = self.0;
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        write!(
+            f,
+            "Private VM breakdown: priv={:.1}MiB(regs={}) mapped={:.1}MiB img={:.1}MiB [<1M={:.1} 1-16M={:.1} 16-64M={:.1} >=64M={:.1} top={:.1}MiB]",
+            mib(vm.private_commit_bytes),
+            vm.private_region_count,
+            mib(vm.mapped_commit_bytes),
+            mib(vm.image_commit_bytes),
+            mib(vm.small_private_bytes),
+            mib(vm.mid_private_bytes),
+            mib(vm.large_private_bytes),
+            mib(vm.huge_private_bytes),
+            mib(vm.top_private_region_bytes),
+        )
     }
 }
 
@@ -696,6 +722,7 @@ mod gc_pacing_tests {
                 rust_heap_live_bytes: Some(1536 * 1024),
                 rust_heap_peak_bytes: None,
                 rust_heap_size_buckets: None,
+                private_vm_breakdown: None,
             }),
             swf_bytes: 8, bitmap_cpu_bytes: 9,
             render: Some(RenderMemoryStats {
@@ -706,6 +733,7 @@ mod gc_pacing_tests {
             }),
             audio_bytes: None, evicted_shapes: 10, evicted_bitmaps: 11,
             rejects: EvictionRejectStats { cooldown: 12, shape_fill: 13, shared_handle: 14, ..Default::default() },
+            shape_cpu_bytes: 15,
         };
         let line = ledger.to_string();
         let fields: HashMap<_, _> = line.split_whitespace().filter_map(|part| part.split_once('=')).collect();
@@ -716,6 +744,7 @@ mod gc_pacing_tests {
             ("pool_active_unknown_items", "3"), ("audio_bytes", "unavailable"),
             ("gc_total_kib", "unavailable"), ("evict_rej_cool", "12"),
             ("evict_rej_shape", "13"), ("evict_rej_shared", "14"),
+            ("shape_cpu_bytes", "15"),
         ] {
             assert_eq!(fields.get(key), Some(&value), "{key}");
         }
@@ -2624,14 +2653,15 @@ impl Player {
             self.memory_stats_frame_counter = 0;
             self.library_sweep_requested = true;
             if tracing::enabled!(tracing::Level::INFO) {
-                let (movies, gc_objects, swf_bytes, rejects) = {
+                let (movies, gc_objects, swf_bytes, shape_cpu_bytes, rejects) = {
                     let arena = self.gc_arena.borrow();
-                    let (movies, swf_bytes, rejects) = arena.mutate(|mc, root| {
+                    let (movies, swf_bytes, shape_cpu_bytes, rejects) = arena.mutate(|mc, root| {
                         let root = root.data.borrow();
                         (root.library.known_movies(mc).len(), root.library.estimated_swf_bytes(mc),
+                         root.library.estimated_shape_cpu_bytes(mc),
                          root.library.eviction_reject_stats())
                     });
-                    (movies, arena.metrics().total_gc_count(), swf_bytes, rejects)
+                    (movies, arena.metrics().total_gc_count(), swf_bytes, shape_cpu_bytes, rejects)
                 };
                 let process = self.ui.process_memory_stats();
                 let ledger = MemoryLedger {
@@ -2649,10 +2679,14 @@ impl Player {
                     evicted_shapes: self.evicted_shapes,
                     evicted_bitmaps: self.evicted_bitmaps,
                     rejects,
+                    shape_cpu_bytes,
                 };
                 tracing::info!("{}", ledger);
                 if let Some(buckets) = process.and_then(|stats| stats.rust_heap_size_buckets) {
                     tracing::info!("{}", HeapSizeBuckets(buckets));
+                }
+                if let Some(vm) = process.and_then(|stats| stats.private_vm_breakdown) {
+                    tracing::info!("{}", PrivateVmLine(vm));
                 }
             }
         }
@@ -2764,7 +2798,7 @@ impl Player {
         let total = update + render;
         if total > Duration::from_millis(100) {
             let ms = |us: u64| us as f64 / 1000.0;
-            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms frames={} player_id={} seq={} ticks={} upd(preload={:.1} avm2={:.1} act={:.1} pick={:.1} gc={:.1}/{} maint={:.1} sock={:.1} net={:.1} wrk={:.1} tmr={:.1} strm={:.1} aud={:.1}) rnd(ev={:.1} rec={:.1} font={:.1} draw={:.1} sub={:.1} pool={:.1} poll={:.1} tex={} up_kib={}) transient_kib={}",
+            tracing::warn!("Slow frame: total={:.1}ms update={:.1}ms render={:.1}ms frames={} player_id={} seq={} ticks={} upd(preload={:.1} avm2={:.1} act={:.1} pick={:.1} gc={:.1}/{} maint={:.1} sock={:.1} net={:.1} wrk={:.1} tmr={:.1} strm={:.1} aud={:.1}) rnd(ev={:.1} rec={:.1} font={:.1} draw={:.1} sub={:.1} pool={:.1} poll={:.1} tex={} up_kib={} tb={} te={} tp={} eh={} eo={}) transient_kib={}",
                 total.as_secs_f64() * 1000.0, update.as_secs_f64() * 1000.0,
                 render.as_secs_f64() * 1000.0, frames, self.diagnostics.player_id, self.render_sequence, breakdown.ticks,
                 ms(breakdown.preload_us), ms(breakdown.avm2_us), ms(breakdown.run_actions_us),
@@ -2774,7 +2808,11 @@ impl Player {
                 ms(render_event_us), render_record.as_secs_f64() * 1000.0, ms(font_sweep_us),
                 ms(render_breakdown.draw_commands_us), ms(submit_us), ms(render_breakdown.pool_maint_us),
                 ms(render_breakdown.device_poll_us), render_breakdown.texture_creates,
-                render_breakdown.upload_bytes / 1024, render_breakdown.transient_bytes / 1024);
+                render_breakdown.upload_bytes / 1024,
+                render_breakdown.tex_bmp, render_breakdown.tex_empty_miss,
+                render_breakdown.tex_empty_hit, render_breakdown.tex_pool_miss,
+                render_breakdown.tex_empty_oversize,
+                render_breakdown.transient_bytes / 1024);
         }
     }
 
@@ -3173,7 +3211,7 @@ impl Player {
                     stats.active_bitmap_bytes.unwrap_or(0).saturating_add(stats.active_shape_bytes.unwrap_or(0)) > self.bitmap_budget_bytes
                 });
                 let under_pressure = over_budget || self.gc_pressure == GcPressure::High;
-                let cold_frames = if under_pressure { self.cold_resource_frames.min(600) } else { self.cold_resource_frames };
+                let cold_frames = if under_pressure { self.cold_resource_frames.min(180) } else { self.cold_resource_frames };
                 // Under pressure scan four times as many cold resources per step,
                 // and let the library force the bitmap channel so cold bitmaps are
                 // no longer stuck behind the shape pass.
@@ -3873,7 +3911,7 @@ impl PlayerBuilder {
                 library_sweep_requested: false,
                 resource_frame: 0,
                 bitmap_budget_bytes: positive_u64_env("MOLEHERO_BITMAP_BUDGET_MB", 192).saturating_mul(1024 * 1024),
-                cold_resource_frames: positive_u64_env("MOLEHERO_COLD_RESOURCE_FRAMES", 1800),
+                cold_resource_frames: positive_u64_env("MOLEHERO_COLD_RESOURCE_FRAMES", 600),
                 evicted_shapes: 0,
                 evicted_bitmaps: 0,
                 memory_stats_frame_counter: 0,

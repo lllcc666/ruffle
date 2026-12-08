@@ -164,6 +164,16 @@ pub enum Op<'gc> {
     GetPropertyStatic {
         multiname: Gc<'gc, Multiname<'gc>>,
     },
+    /// Read `ByteArray.length` straight from the byte array storage.
+    ///
+    /// The optimizer only emits this for a statically known, final
+    /// `flash.utils.ByteArray` receiver. It skips multiname resolution, the native
+    /// `length` getter, its argument boxing and the vtable dispatch. If the runtime
+    /// value turns out not to be a `ByteArray` after all, the interpreter falls
+    /// back to a regular property lookup, so the observable behavior is unchanged.
+    GetByteArrayLength {
+        multiname: Gc<'gc, Multiname<'gc>>,
+    },
     GetPropertyFast {
         multiname: Gc<'gc, Multiname<'gc>>,
     },

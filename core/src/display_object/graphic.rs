@@ -330,6 +330,20 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
     }
 }
 
+impl<'gc> Graphic<'gc> {
+    /// Estimated heap bytes retained by this shape's decoded vector definition.
+    ///
+    /// The `swf::Shape` record and style arrays are kept around for retessellation,
+    /// so they are counted by `Vec` capacity (never understating the allocation)
+    /// rather than by the compressed SWF size.
+    pub fn shape_cpu_bytes(&self) -> usize {
+        let shape = &self.0.shared.get().shape;
+        std::mem::size_of::<swf::ShapeRecord>() * shape.shape.capacity()
+            + std::mem::size_of::<swf::FillStyle>() * shape.styles.fill_styles.capacity()
+            + std::mem::size_of::<swf::LineStyle>() * shape.styles.line_styles.capacity()
+    }
+}
+
 /// Data shared between all instances of a Graphic.
 #[derive(Collect)]
 #[collect(no_drop)]
