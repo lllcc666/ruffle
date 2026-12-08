@@ -145,6 +145,8 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     offscreen_texture_pool: TexturePool,
     active_bitmap_bytes: Arc<AtomicU64>,
     active_shape_bytes: Arc<AtomicU64>,
+    /// Live GPU resource ledger. Updated on create/release only.
+    live: Arc<crate::live::GpuLiveAccounting>,
     submit_cpu_us: Arc<AtomicU64>,
     pub(crate) offscreen_buffer_pool: Arc<BufferPool<wgpu::Buffer, BufferDimensions>>,
     chunk_buffers: ChunkBuffers,
@@ -353,6 +355,8 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let texture_pool = TexturePool::new();
         let offscreen_texture_pool = texture_pool.with_shared_budget();
 
+        // Clone before the struct literal consumes `descriptors`.
+        let live = Arc::clone(&descriptors.live);
         Ok(Self {
             descriptors,
             target,
@@ -363,6 +367,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             offscreen_texture_pool,
             active_bitmap_bytes: Arc::new(AtomicU64::new(0)),
             active_shape_bytes: Arc::new(AtomicU64::new(0)),
+            live,
             submit_cpu_us,
             offscreen_buffer_pool: Arc::new(offscreen_buffer_pool),
             chunk_buffers,
@@ -460,12 +465,30 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             .map(|d| d.finish(&self.descriptors, &uniform_buffer, &gradients))
             .collect();
 
-        let bytes = vertex_buffer.size() + index_buffer.size();
+        let vertex_bytes = vertex_buffer.size();
+        let index_bytes = index_buffer.size();
+        let bytes = vertex_bytes + index_bytes;
         Mesh {
             bounds,
             draws,
-            vertex_buffer,
-            index_buffer,
+            vertex_buffer: crate::TrackedBuffer::new(
+                vertex_buffer,
+                Some(Arc::new(crate::live::BufferCharge::new(
+                    Arc::clone(&self.live),
+                    true,
+                    vertex_bytes,
+                ))),
+                Some(Arc::clone(&self.descriptors.deferred_destroy_buffers)),
+            ),
+            index_buffer: crate::TrackedBuffer::new(
+                index_buffer,
+                Some(Arc::new(crate::live::BufferCharge::new(
+                    Arc::clone(&self.live),
+                    true,
+                    index_bytes,
+                ))),
+                Some(Arc::clone(&self.descriptors.deferred_destroy_buffers)),
+            ),
             _memory_charge: crate::MemoryCharge::new(&self.active_shape_bytes, bytes),
         }
     }
@@ -717,6 +740,11 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     #[instrument(level = "debug", skip_all)]
+    fn gpu_live_breakdown(&self) -> Option<ruffle_render::backend::GpuLiveBreakdown> {
+        Some(self.live.breakdown())
+    }
+
+    #[instrument(level = "debug", skip_all)]
     fn submit_frame(
         &mut self,
         clear: Color,
@@ -881,6 +909,18 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         {
             texture.destroy();
         }
+        // Buffers follow the same rule: a mesh can be evicted while commands
+        // that reference its vertex/index buffers are still in flight. The
+        // queue also holds the ledger charge, so the live counters keep counting
+        // these bytes until the allocation is actually released here.
+        self.descriptors.deferred_destroy_buffers.advance_frame();
+        for retired in self
+            .descriptors
+            .deferred_destroy_buffers
+            .take_ready(crate::DEFERRED_DESTROY_FRAMES)
+        {
+            retired.destroy();
+        }
         for texture in self
             .descriptors
             .deferred_destroys
@@ -955,10 +995,20 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         }
 
         let bytes = u64::from(extent.width) * u64::from(extent.height) * 4;
+        // A bitmap upload is exactly the class of resource the live ledger exists
+        // for: it is invisible to `active_bitmap_bytes` once the handle drops, yet
+        // DX12 keeps the committed block until the deferred destroy runs.
+        let charge = Arc::new(crate::live::TextureCharge::new(
+            Arc::clone(&self.live),
+            crate::live::TextureClass::Bmp,
+            bytes,
+            1,
+        ));
         let handle = BitmapHandle(Arc::new(Texture {
-            retire: Some(crate::RetireTarget::destroy_only(Arc::clone(
-                &self.descriptors.deferred_destroys,
-            ))),
+            retire: Some(crate::RetireTarget::tracked_destroy_only(
+                Arc::clone(&self.descriptors.deferred_destroys),
+                charge,
+            )),
             _memory_charge: Some(crate::MemoryCharge::new(&self.active_bitmap_bytes, bytes)),
             view: texture.create_view(&Default::default()),
             texture,
@@ -1296,10 +1346,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     });
                 self.active_frame.breakdown.texture_creates = self.active_frame.breakdown.texture_creates.saturating_add(1);
                 self.active_frame.breakdown.tex_bmp = self.active_frame.breakdown.tex_bmp.saturating_add(1);
+                let charge = Arc::new(crate::live::TextureCharge::new(
+                    Arc::clone(&self.live),
+                    crate::live::TextureClass::Empty,
+                    u64::from(extent.width) * u64::from(extent.height) * 4,
+                    1,
+                ));
                 BitmapHandle(Arc::new(Texture {
-                    retire: Some(crate::RetireTarget::destroy_only(Arc::clone(
-                        &self.descriptors.deferred_destroys,
-                    ))),
+                    retire: Some(crate::RetireTarget::tracked_destroy_only(
+                        Arc::clone(&self.descriptors.deferred_destroys),
+                        charge,
+                    )),
                     _memory_charge: None,
                     view: texture.create_view(&Default::default()),
                     texture,
@@ -1522,7 +1579,12 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             );
         }
         Ok(BitmapHandle(Arc::new(Texture {
-            retire: Some(retire),
+            retire: Some(retire.with_charge(Arc::new(crate::live::TextureCharge::new(
+                Arc::clone(&self.live),
+                crate::live::TextureClass::Empty,
+                bytes,
+                1,
+            )))),
             _memory_charge: Some(crate::MemoryCharge::new(&self.active_bitmap_bytes, bytes)),
             view,
             texture,

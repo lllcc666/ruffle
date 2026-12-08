@@ -19,8 +19,8 @@ pub struct Mesh {
     /// Local-space bounds of all tessellated fill and stroke vertices.
     pub bounds: Option<[f32; 4]>,
     pub draws: Vec<Draw>,
-    pub vertex_buffer: wgpu::Buffer,
-    pub index_buffer: wgpu::Buffer,
+    pub vertex_buffer: crate::TrackedBuffer,
+    pub index_buffer: crate::TrackedBuffer,
     pub(crate) _memory_charge: crate::MemoryCharge,
 }
 

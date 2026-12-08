@@ -590,7 +590,7 @@ private:
         if (!job || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &lim, sizeof(lim))) {
             ReportError(L"无法创建游戏运行环境：" + SystemMessage(GetLastError())); return;
         }
-        std::wstring cmd = QuoteArg(rt.wstring()) + L" --no-gui --graphics dx12 --frame-rate 30 --storage disk --config " + QuoteArg(cfg.wstring()) +
+        std::wstring cmd = QuoteArg(rt.wstring()) + L" --no-gui --graphics " + shell_paths::GraphicsBackend() + L" --frame-rate 30 --storage disk --config " + QuoteArg(cfg.wstring()) +
             L" --cache-directory " + QuoteArg(cache.wstring()) + L" --save-directory " + QuoteArg(saves_.wstring()) +
             L" --tcp-connections allow --filesystem-access-mode deny " + QuoteArg(movie_.wstring());
         auto env = ChildEnv(viewport_, cache / L"log" / L"runtime-panic.log");

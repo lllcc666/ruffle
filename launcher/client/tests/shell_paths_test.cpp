@@ -53,6 +53,22 @@ int wmain(int argc, wchar_t** argv) {
     check(!shell_paths::PrepareShellProfile(lg / L"Client.swf", ls, lr / L"saves", linkErr) && !linkErr.empty(), "profile junction into game rejected");
     check(getEnv() == safeSaves, "profile junction rejection preserves environment");
     check(fs::is_empty(lg), "junction target remains untouched");
+
+    // `--graphics` override: default DX12, whitelist only, never a raw passthrough.
+    SetEnvironmentVariableW(L"MOLEHERO_GRAPHICS", nullptr);
+    check(shell_paths::GraphicsBackend() == L"dx12", "graphics defaults to dx12");
+    SetEnvironmentVariableW(L"MOLEHERO_GRAPHICS", L"vulkan");
+    check(shell_paths::GraphicsBackend() == L"vulkan", "graphics accepts vulkan");
+    SetEnvironmentVariableW(L"MOLEHERO_GRAPHICS", L" AUTO ");
+    check(shell_paths::GraphicsBackend() == L"auto", "graphics trims and lowercases auto");
+    SetEnvironmentVariableW(L"MOLEHERO_GRAPHICS", L"gl");
+    check(shell_paths::GraphicsBackend() == L"gl", "graphics accepts gl");
+    SetEnvironmentVariableW(L"MOLEHERO_GRAPHICS", L"metal");
+    check(shell_paths::GraphicsBackend() == L"dx12", "graphics rejects unknown value");
+    SetEnvironmentVariableW(L"MOLEHERO_GRAPHICS", L"");
+    check(shell_paths::GraphicsBackend() == L"dx12", "graphics ignores empty value");
+    SetEnvironmentVariableW(L"MOLEHERO_GRAPHICS", L"vulkan; rm -rf");
+    check(shell_paths::GraphicsBackend() == L"dx12", "graphics rejects injected value");
     check(!fs::exists(game / L"webview2") && !fs::exists(game / L"state") && !fs::exists(game / L"saves"), "game directory remains untouched");
     fs::remove_all(root, ec);
     check(!ec, "temporary test files removed");

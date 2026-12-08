@@ -339,6 +339,11 @@ impl Drawing {
         local_matrix: &ruffle_render::matrix::Matrix,
     ) -> bool {
         use ruffle_render::shape_utils;
+        // Fast reject: `shape_bounds` is stretched by every recorded command
+        // (including stroke width), so a point outside it cannot hit any path.
+        if !self.shape_bounds.contains(point) {
+            return false;
+        }
         for path in &self.paths {
             match path {
                 DrawingPath::Fill(fill) => {

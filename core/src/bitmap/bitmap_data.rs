@@ -9,7 +9,7 @@ use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, PixelRegion, PixelSnapping, SyncHandle,
 };
 use ruffle_wstr::WStr;
-use std::cell::Ref;
+use std::cell::{Cell, Ref};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +38,66 @@ impl TrackedPixels {
         counter.fetch_add((pixels.capacity() * std::mem::size_of::<Color>()) as u64, Ordering::Relaxed);
         Self { pixels, counter }
     }
+
+    /// Drops the backing buffer and removes exactly its capacity from the counter.
+    fn clear_and_shrink(&mut self) {
+        let bytes = (self.pixels.capacity() * std::mem::size_of::<Color>()) as u64;
+        self.pixels = Vec::new();
+        self.counter.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Frames since startup, used to age CPU-side bitmap pixel buffers.
+static CPU_BITMAP_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Number of `BitmapData` CPU buffers released by cold eviction so far.
+static EVICTED_CPU_BITMAPS: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes released by cold CPU-buffer eviction so far.
+static EVICTED_CPU_BITMAP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Advances the cold-CPU clock. Called once per player tick.
+pub fn note_cpu_bitmap_frame() -> u64 {
+    CPU_BITMAP_FRAME.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Current value of the cold-CPU clock.
+pub fn cpu_bitmap_frame() -> u64 {
+    CPU_BITMAP_FRAME.load(Ordering::Relaxed)
+}
+
+/// How many `BitmapData` CPU buffers have been released by cold eviction.
+pub fn evicted_cpu_bitmaps() -> u64 {
+    EVICTED_CPU_BITMAPS.load(Ordering::Relaxed)
+}
+
+/// How many bytes of `BitmapData` CPU buffers have been released by cold eviction.
+pub fn evicted_cpu_bitmap_bytes() -> u64 {
+    EVICTED_CPU_BITMAP_BYTES.load(Ordering::Relaxed)
+}
+
+/// CPU buffers smaller than this are not worth evicting.
+const MIN_EVICT_CPU_BITMAP_BYTES: u64 = 16 * 1024;
+
+/// Frames of CPU inactivity before a GPU-authoritative bitmap may release its
+/// CPU pixel copy. Defaults to 600 frames (~20 s at 30 FPS).
+///
+/// `MOLEHERO_EVICT_CPU_BITMAPS=0` disables the feature for A/B runs; any other
+/// integer overrides the threshold.
+fn cold_cpu_evict_frames() -> Option<u64> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<u64>> = OnceLock::new();
+    *CACHE.get_or_init(|| match std::env::var("MOLEHERO_EVICT_CPU_BITMAPS") {
+        Ok(value) => {
+            let value = value.trim();
+            if value == "0" {
+                None
+            } else {
+                Some(value.parse::<u64>().ok().filter(|frames| *frames > 0).unwrap_or(600))
+            }
+        }
+        Err(_) => Some(600),
+    })
 }
 
 impl Clone for TrackedPixels {
@@ -488,6 +548,14 @@ pub struct BitmapRawData<'gc> {
     #[collect(require_static)]
     dirty_state: DirtyState,
 
+    /// Frame number of the last CPU-side pixel access.
+    #[collect(require_static)]
+    last_cpu_access_frame: Cell<u64>,
+
+    /// Set when the CPU pixel buffer was released and must be rebuilt from the
+    /// GPU texture before the next CPU-side access.
+    cpu_pixels_evicted: bool,
+
     /// Holds an egui texture handle, used for rendering this Bitmap in the debug ui.
     /// This is automatically set to `None` when the texture is updated (either from
     /// marking the CPU side dirty, or from performing a GPU -> CPU sync).
@@ -521,9 +589,12 @@ mod wrapper {
     use ruffle_render::backend::RenderBackend;
     use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
     use ruffle_render::commands::CommandHandler;
-    use std::cell::Ref;
+    use std::cell::{Cell, Ref};
 
-    use super::{BitmapRawData, Color, DirtyState, TrackedPixels, copy_pixels_to_bitmapdata};
+    use super::{
+        BitmapRawData, Color, DirtyState, TrackedPixels, copy_pixels_to_bitmapdata,
+        cold_cpu_evict_frames, cpu_bitmap_frame,
+    };
 
     /// A wrapper type that ensures that we always wait for a pending
     /// GPU -> CPU sync to complete (using `sync_handle`) before accessing
@@ -579,6 +650,8 @@ mod wrapper {
                     avm2_object: None,
                     display_objects: vec![],
                     dirty_state: DirtyState::Clean,
+                    last_cpu_access_frame: Cell::new(0),
+                    cpu_pixels_evicted: false,
                     #[cfg(feature = "egui")]
                     egui_texture: Default::default(),
                 }
@@ -603,6 +676,8 @@ mod wrapper {
                 display_objects: vec![],
                 // We have no GPU texture, so there's no need to mark as dirty
                 dirty_state: DirtyState::Clean,
+                last_cpu_access_frame: Cell::new(0),
+                cpu_pixels_evicted: false,
                 #[cfg(feature = "egui")]
                 egui_texture: Default::default(),
             }
@@ -618,6 +693,7 @@ mod wrapper {
             let mut write = unsafe { Write::assume(Gc::as_ref(self.0)) }
                 .unlock()
                 .borrow_mut();
+            write.restore_cpu_pixels(renderer);
             match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                 DirtyState::GpuModified(sync_handle, bounds) => {
                     let result = renderer.resolve_sync_handle(
@@ -701,6 +777,16 @@ mod wrapper {
             mc: &Mutation<'gc>,
         ) -> (GcRefLock<'gc, BitmapRawData<'gc>>, Option<PixelRegion>) {
             let mut write = self.0.borrow_mut(mc);
+            if write.cpu_pixels_evicted {
+                // We only reach this path when the caller is about to overwrite
+                // part of the CPU pixels; keep the GPU data authoritative and let
+                // the next sync refill the whole buffer.
+                write.ensure_cpu_pixels_buffer();
+                write.dirty_state =
+                    DirtyState::ReadbackFailed(PixelRegion::for_whole_size(write.width, write.height), None);
+            }
+            // Serving as a draw target disables eviction for this bitmap.
+            write.last_cpu_access_frame.set(u64::MAX);
             let dirty_rect = match write.dirty_state {
                 DirtyState::GpuModified(_, rect) => {
                     write.dirty_state = DirtyState::Clean;
@@ -725,9 +811,15 @@ mod wrapper {
             read_area: PixelRegion,
             renderer: &mut dyn RenderBackend,
         ) -> Ref<'_, BitmapRawData<'gc>> {
-            let needs_update = match self.0.borrow().dirty_state {
-                DirtyState::GpuModified(_, area) | DirtyState::ReadbackFailed(area, _) => area.intersects(read_area),
-                _ => false,
+            let needs_update = {
+                let read = self.0.borrow();
+                read.cpu_pixels_evicted
+                    || match read.dirty_state {
+                        DirtyState::GpuModified(_, area) | DirtyState::ReadbackFailed(area, _) => {
+                            area.intersects(read_area)
+                        }
+                        _ => false,
+                    }
             };
             if needs_update {
                 self.sync(renderer);
@@ -758,12 +850,13 @@ mod wrapper {
                 if read.disposed || x >= read.width || y >= read.height {
                     return None;
                 }
-                let needs_update = match read.dirty_state {
-                    DirtyState::GpuModified(_, area) | DirtyState::ReadbackFailed(area, _) => {
-                        area.intersects(PixelRegion::for_pixel(x, y))
-                    }
-                    _ => false,
-                };
+                let needs_update = read.cpu_pixels_evicted
+                    || match read.dirty_state {
+                        DirtyState::GpuModified(_, area) | DirtyState::ReadbackFailed(area, _) => {
+                            area.intersects(PixelRegion::for_pixel(x, y))
+                        }
+                        _ => false,
+                    };
                 if !needs_update {
                     return Some((read.get_pixel32_raw(x, y), read.transparency));
                 }
@@ -852,6 +945,12 @@ mod wrapper {
             // (rendering is done on the GPU, so the CPU pixels don't need to be up-to-date).
             inner_bitmap_data.update_dirty_texture(context.renderer);
             let handle = inner_bitmap_data.bitmap_handle(context.renderer);
+            // Rendering only needs the GPU texture, so a bitmap that has not
+            // touched its CPU copy for a while can release it here.
+            if let Some(cold_frames) = cold_cpu_evict_frames() {
+                let now = cpu_bitmap_frame();
+                inner_bitmap_data.evict_cpu_pixels(now, cold_frames);
+            }
 
             context.commands.render_bitmap(
                 handle,
@@ -925,6 +1024,8 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             display_objects: vec![],
             dirty_state: DirtyState::Clean,
+            last_cpu_access_frame: Cell::new(0),
+            cpu_pixels_evicted: false,
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
         }
@@ -945,6 +1046,8 @@ impl<'gc> BitmapRawData<'gc> {
             avm2_object: None,
             disposed: false,
             dirty_state: DirtyState::Clean,
+            last_cpu_access_frame: Cell::new(0),
+            cpu_pixels_evicted: false,
             display_objects: vec![],
             #[cfg(feature = "egui")]
             egui_texture: Default::default(),
@@ -959,6 +1062,9 @@ impl<'gc> BitmapRawData<'gc> {
         self.width = 0;
         self.height = 0;
         self.pixels = TrackedPixels::new(Vec::new()); // free the CPU pixel buffer
+        // The buffer is already gone, so there is nothing left for eviction to
+        // release and nothing for `dispose` to double-count.
+        self.cpu_pixels_evicted = false;
         self.bitmap_handle = None;
         // There's no longer a handle to update
         self.dirty_state = DirtyState::Clean;
@@ -1056,6 +1162,102 @@ impl<'gc> BitmapRawData<'gc> {
 
     pub fn full_region(&self) -> PixelRegion {
         PixelRegion::for_whole_size(self.width(), self.height())
+    }
+
+    /// Marks a CPU-side pixel access, resetting the cold-eviction timer.
+    pub fn touch_cpu_pixels(&mut self) {
+        self.last_cpu_access_frame.set(cpu_bitmap_frame());
+    }
+
+    /// Bytes currently held by the CPU pixel buffer.
+    fn cpu_pixel_bytes(&self) -> u64 {
+        (self.pixels.capacity() * std::mem::size_of::<Color>()) as u64
+    }
+
+    /// Whether the CPU pixel copy can be released without losing any data.
+    ///
+    /// Only bitmaps that are attached to a display object (so the GPU texture is
+    /// kept alive by the render list), that never served as a draw target, whose
+    /// GPU texture is up to date, and that have not been touched on the CPU for
+    /// a while qualify.
+    fn can_evict_cpu_pixels(&self, now: u64, cold_frames: u64) -> bool {
+        !self.cpu_pixels_evicted
+            && !self.disposed
+            && self.width > 0
+            && self.height > 0
+            && self.bitmap_handle.is_some()
+            && matches!(self.dirty_state, DirtyState::Clean)
+            && self.cpu_pixel_bytes() >= MIN_EVICT_CPU_BITMAP_BYTES
+            && now.saturating_sub(self.last_cpu_access_frame.get()) >= cold_frames
+    }
+
+    /// Releases the CPU pixel buffer of a cold bitmap, returning the freed bytes.
+    pub fn evict_cpu_pixels(&mut self, now: u64, cold_frames: u64) -> u64 {
+        if !self.can_evict_cpu_pixels(now, cold_frames) {
+            return 0;
+        }
+        let bytes = self.cpu_pixel_bytes();
+        self.pixels.clear_and_shrink();
+        self.cpu_pixels_evicted = true;
+        #[cfg(feature = "egui")]
+        self.egui_texture.borrow_mut().take();
+        EVICTED_CPU_BITMAPS.fetch_add(1, Ordering::Relaxed);
+        EVICTED_CPU_BITMAP_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        bytes
+    }
+
+    /// Allocates an empty CPU buffer when the pixels were evicted, so callers
+    /// that cannot reach the renderer never index out of bounds.
+    fn ensure_cpu_pixels_buffer(&mut self) {
+        if !self.cpu_pixels_evicted {
+            return;
+        }
+        self.pixels = TrackedPixels::new(vec![
+            Color::bgra_u32(0);
+            self.width as usize * self.height as usize
+        ]);
+        self.cpu_pixels_evicted = false;
+    }
+
+    /// Rebuilds the CPU pixel buffer from the GPU texture.
+    ///
+    /// The GPU texture is authoritative for evicted bitmaps, so this is a
+    /// lossless restore. Returns `true` when a restore was performed.
+    pub fn restore_cpu_pixels(&mut self, renderer: &mut dyn RenderBackend) -> bool {
+        if !self.cpu_pixels_evicted {
+            return false;
+        }
+        let width = self.width;
+        let height = self.height;
+        self.ensure_cpu_pixels_buffer();
+        self.last_cpu_access_frame.set(cpu_bitmap_frame());
+
+        let Some(handle) = self.bitmap_handle.clone() else {
+            return true;
+        };
+        let mut captured: Option<(Vec<u8>, u32)> = None;
+        let ok = renderer
+            .readback_bitmap(&handle, &mut |buffer, pitch| {
+                captured = Some((buffer.to_vec(), pitch));
+            })
+            .is_ok();
+        let good = captured.filter(|(bytes, pitch)| {
+            u64::from(*pitch) >= u64::from(width) * 4
+                && u64::from(*pitch) * u64::from(height) <= bytes.len() as u64
+        });
+        if let Some((buffer, pitch)) = good {
+            if ok {
+                let full = PixelRegion::for_whole_size(width, height);
+                copy_pixels_to_bitmapdata(self, &buffer, pitch, full);
+                self.dirty_state = DirtyState::Clean;
+                return true;
+            }
+        }
+        // Readback is unavailable (for example an offline backend). Retry on the
+        // next sync instead of panicking or returning stale-looking pixels.
+        tracing::warn!("Failed to restore evicted BitmapData pixels from the GPU");
+        self.dirty_state = DirtyState::ReadbackFailed(PixelRegion::for_whole_size(width, height), None);
+        true
     }
 
     pub fn is_point_in_bounds(&self, x: i32, y: i32) -> bool {
@@ -1240,6 +1442,98 @@ fn copy_pixels_to_bitmapdata(
 #[cfg(test)]
 mod readback_tests {
     use super::{BitmapRawData, Color, PixelRegion, copy_pixels_to_bitmapdata};
+
+    #[test]
+    fn clear_and_shrink_accounts_for_freed_capacity() {
+        use super::TrackedPixels;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut pixels = TrackedPixels::with_counter(vec![Color::default(); 16], &COUNTER);
+        let bytes = pixels.capacity() as u64 * 4;
+        assert_eq!(COUNTER.load(Ordering::Relaxed), bytes);
+        pixels.clear_and_shrink();
+        assert_eq!(pixels.capacity(), 0);
+        assert_eq!(COUNTER.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cold_eviction_skips_bitmaps_without_a_gpu_texture() {
+        use super::BitmapData;
+        use gc_arena::{Arena, Rootable};
+        use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+        let arena = Arena::<Rootable![BitmapData<'_>]>::new(|mc| BitmapData::new(mc, 64, 64, true, 0));
+        arena.mutate(|mc, bitmap| {
+            let mut renderer = NullRenderer::new(ViewportDimensions {
+                width: 64,
+                height: 64,
+                scale_factor: 1.0,
+            });
+            let data = bitmap.sync(&mut renderer);
+            let mut write = data.borrow_mut(mc);
+            write.last_cpu_access_frame.set(0);
+            // No `bitmap_handle` yet, so the ownership predicate must reject it.
+            assert_eq!(write.evict_cpu_pixels(1_000_000, 600), 0);
+            assert!(!write.cpu_pixels_evicted);
+        });
+    }
+
+    #[test]
+    fn cold_eviction_releases_cpu_pixels_and_dispose_does_not_underflow() {
+        use super::{BitmapData, evicted_cpu_bitmaps, live_cpu_bitmap_bytes};
+        use gc_arena::{Arena, Rootable};
+        use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+        let arena = Arena::<Rootable![BitmapData<'_>]>::new(|mc| BitmapData::new(mc, 64, 64, true, 0));
+        arena.mutate(|mc, bitmap| {
+            let mut renderer = NullRenderer::new(ViewportDimensions {
+                width: 64,
+                height: 64,
+                scale_factor: 1.0,
+            });
+            let _handle = bitmap.bitmap_handle(mc, &mut renderer);
+            let before = live_cpu_bitmap_bytes();
+            assert!(before > 0);
+            let evicted_before = evicted_cpu_bitmaps();
+            {
+                let data = bitmap.sync(&mut renderer);
+                let mut write = data.borrow_mut(mc);
+                write.last_cpu_access_frame.set(0);
+                let freed = write.evict_cpu_pixels(u64::MAX / 2, 600);
+                assert_eq!(freed, 64 * 64 * 4);
+                assert!(write.cpu_pixels_evicted);
+            }
+            assert_eq!(live_cpu_bitmap_bytes(), before - 64 * 64 * 4);
+            assert_eq!(evicted_cpu_bitmaps(), evicted_before + 1);
+            // Disposing an already-evicted bitmap must not subtract twice.
+            bitmap.dispose(mc);
+            assert_eq!(live_cpu_bitmap_bytes(), before - 64 * 64 * 4);
+        });
+    }
+
+    #[test]
+    fn reading_after_eviction_restores_without_panicking() {
+        use super::BitmapData;
+        use gc_arena::{Arena, Rootable};
+        use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+        let arena = Arena::<Rootable![BitmapData<'_>]>::new(|mc| BitmapData::new(mc, 64, 64, true, 0));
+        arena.mutate(|mc, bitmap| {
+            let mut renderer = NullRenderer::new(ViewportDimensions {
+                width: 64,
+                height: 64,
+                scale_factor: 1.0,
+            });
+            let _handle = bitmap.bitmap_handle(mc, &mut renderer);
+            {
+                let data = bitmap.sync(&mut renderer);
+                let mut write = data.borrow_mut(mc);
+                write.last_cpu_access_frame.set(0);
+                write.evict_cpu_pixels(u64::MAX / 2, 600);
+            }
+            // The null backend cannot read back, so this exercises the graceful
+            // fallback instead of a panic or an out-of-bounds read.
+            let restored = bitmap.read_pixel32(0, 0, &mut renderer);
+            assert!(restored.is_some());
+        });
+    }
 
     #[test]
     fn tracked_pixel_capacity_follows_clone_resize_and_drop() {

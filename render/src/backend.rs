@@ -103,7 +103,39 @@ mod stats_tests {
     }
 }
 
+/// Live GPU resource accounting, in bytes, by class.
+///
+/// "Logical" bytes are what the backend asked the driver for. "Aligned" bytes
+/// approximate what DX12 actually commits: 64 KiB granularity for ordinary
+/// resources and 4 MiB for multisampled render targets. Counters move only on
+/// create/release, so reading this is free for the render loop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuLiveBreakdown {
+    pub bmp_count: u64,
+    pub bmp_logical_bytes: u64,
+    pub bmp_aligned_bytes: u64,
+    pub empty_count: u64,
+    pub empty_logical_bytes: u64,
+    pub empty_aligned_bytes: u64,
+    pub pool_count: u64,
+    pub pool_logical_bytes: u64,
+    pub pool_aligned_bytes: u64,
+    pub pb_tex_count: u64,
+    pub pb_tex_bytes: u64,
+    pub mesh_buf_count: u64,
+    pub mesh_buf_bytes: u64,
+    pub other_buf_count: u64,
+    pub other_buf_bytes: u64,
+}
+
 pub trait RenderBackend: Any {
+    /// Live GPU resources, when the backend can account for them.
+    ///
+    /// Cold path only: read once per Memory stats interval, never per frame.
+    fn gpu_live_breakdown(&self) -> Option<GpuLiveBreakdown> {
+        None
+    }
+
     /// Resource charges if supported by this backend.
     fn memory_stats(&self) -> Option<RenderMemoryStats> {
         None

@@ -4,6 +4,7 @@
 use crate::backend::ActiveFrame;
 use crate::bitmaps::BitmapSamplers;
 use crate::buffer_pool::{BufferPool, PoolEntry};
+use crate::live::TextureCharge;
 use crate::mesh::BitmapBinds;
 use crate::pipelines::Pipelines;
 use crate::target::{RenderTarget, SwapChainTarget};
@@ -16,6 +17,7 @@ use ruffle_render::shape_utils::GradientType;
 use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex};
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use swf::GradientSpread;
@@ -60,6 +62,9 @@ const MAX_REUSABLE_EMPTY_IDLE_FRAMES: u64 = 90;
 pub struct RetireTarget {
     queue: Arc<DeferredDestroyQueue>,
     reusable_empty: Option<(u32, u32, u64)>,
+    /// Live-accounting charge; subtracting happens when the `Texture` wrapper is
+    /// dropped, which is exactly when its logical owner released the resource.
+    charge: Option<Arc<TextureCharge>>,
 }
 
 impl RetireTarget {
@@ -68,6 +73,25 @@ impl RetireTarget {
         Self {
             queue,
             reusable_empty: None,
+            charge: None,
+        }
+    }
+
+    /// Attach the live ledger to an already-built target.
+    pub fn with_charge(mut self, charge: Arc<TextureCharge>) -> Self {
+        self.charge = Some(charge);
+        self
+    }
+
+    /// Destroy after the safety delay and charge the texture to the live ledger.
+    pub fn tracked_destroy_only(
+        queue: Arc<DeferredDestroyQueue>,
+        charge: Arc<TextureCharge>,
+    ) -> Self {
+        Self {
+            queue,
+            reusable_empty: None,
+            charge: Some(charge),
         }
     }
 
@@ -82,6 +106,7 @@ impl RetireTarget {
         Self {
             queue,
             reusable_empty: Some((width, height, bytes)),
+            charge: None,
         }
     }
 }
@@ -327,6 +352,8 @@ fn take_submit_cpu_us(counter: &AtomicU64) -> u64 {
 #[macro_use]
 pub mod utils;
 
+pub mod live;
+
 mod bitmaps;
 mod context3d;
 mod globals;
@@ -554,6 +581,82 @@ impl QueueSyncHandle {
 
                 image
             }
+        }
+    }
+}
+
+/// A `wgpu::Buffer` waiting in the deferred destroy queue together with the
+/// ledger charge it holds. `.destroy()` runs only after the safety delay; the
+/// charge is released at that same moment, so the live ledger reports resources
+/// that are still committed instead of resources that are merely unreachable.
+#[derive(Debug)]
+pub struct TrackedDeferredBuffer {
+    buffer: wgpu::Buffer,
+    _charge: Option<Arc<crate::live::BufferCharge>>,
+}
+
+impl TrackedDeferredBuffer {
+    /// Releases the DX12 allocation and, right after it, the ledger charge.
+    pub fn destroy(self) {
+        self.buffer.destroy();
+    }
+}
+
+/// A mesh-owned GPU buffer that destroys itself once the GPU is done with it.
+///
+/// Mesh buffers are never shared: the tessellator builds them, the mesh owns
+/// them, and the draws only carry `Range<BufferAddress>` offsets. Dropping the
+/// mesh therefore means the last reference is gone, and since the handle cannot
+/// be moved out of `self` in `Drop`, the value lives in an `Option` instead.
+#[derive(Debug)]
+pub struct TrackedBuffer {
+    buffer: Option<wgpu::Buffer>,
+    charge: Option<Arc<crate::live::BufferCharge>>,
+    queue: Option<Arc<DeferredDestroyQueue<TrackedDeferredBuffer>>>,
+}
+
+impl TrackedBuffer {
+    pub fn new(
+        buffer: wgpu::Buffer,
+        charge: Option<Arc<crate::live::BufferCharge>>,
+        queue: Option<Arc<DeferredDestroyQueue<TrackedDeferredBuffer>>>,
+    ) -> Self {
+        Self {
+            buffer: Some(buffer),
+            charge,
+            queue,
+        }
+    }
+
+    /// Size of the underlying allocation, in bytes.
+    pub fn size(&self) -> u64 {
+        self.buffer.as_ref().map_or(0, wgpu::Buffer::size)
+    }
+}
+
+impl Deref for TrackedBuffer {
+    type Target = wgpu::Buffer;
+
+    fn deref(&self) -> &wgpu::Buffer {
+        self.buffer
+            .as_ref()
+            .expect("tracked buffer is only empty while being destroyed")
+    }
+}
+
+impl Drop for TrackedBuffer {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else {
+            return;
+        };
+        match &self.queue {
+            Some(queue) => queue.retire(TrackedDeferredBuffer {
+                buffer,
+                _charge: self.charge.take(),
+            }),
+            // No queue available (device lost, early shutdown): wgpu still frees
+            // the allocation through its own drop path.
+            None => drop(buffer),
         }
     }
 }

@@ -412,6 +412,37 @@ impl fmt::Display for MemoryBytes {
     }
 }
 
+/// One-line GPU residency summary emitted next to `Memory stats:`.
+struct GpuLiveLine(ruffle_render::backend::GpuLiveBreakdown);
+
+impl fmt::Display for GpuLiveLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let gpu = &self.0;
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        let total_log = gpu.bmp_logical_bytes
+            + gpu.empty_logical_bytes
+            + gpu.pool_logical_bytes
+            + gpu.pb_tex_bytes
+            + gpu.mesh_buf_bytes
+            + gpu.other_buf_bytes;
+        let total_al = gpu.bmp_aligned_bytes
+            + gpu.empty_aligned_bytes
+            + gpu.pool_aligned_bytes
+            + gpu.pb_tex_bytes
+            + gpu.mesh_buf_bytes
+            + gpu.other_buf_bytes;
+        write!(f,
+            "GPU live: bmp={}(log={:.1}MiB/64k={:.1}MiB) empty={}(log={:.1}MiB/64k={:.1}MiB) pool={}(log={:.1}MiB/al={:.1}MiB) pb_tex={}({:.1}MiB) mesh_buf={}({:.1}MiB) other_buf={}({:.1}MiB) total_log={:.1}MiB total_al={:.1}MiB",
+            gpu.bmp_count, mib(gpu.bmp_logical_bytes), mib(gpu.bmp_aligned_bytes),
+            gpu.empty_count, mib(gpu.empty_logical_bytes), mib(gpu.empty_aligned_bytes),
+            gpu.pool_count, mib(gpu.pool_logical_bytes), mib(gpu.pool_aligned_bytes),
+            gpu.pb_tex_count, mib(gpu.pb_tex_bytes),
+            gpu.mesh_buf_count, mib(gpu.mesh_buf_bytes),
+            gpu.other_buf_count, mib(gpu.other_buf_bytes),
+            mib(total_log), mib(total_al))
+    }
+}
+
 struct MemoryLedger {
     movies: usize,
     audio_sounds: Option<usize>,
@@ -426,6 +457,7 @@ struct MemoryLedger {
     audio_bytes: Option<u64>,
     evicted_shapes: u64,
     evicted_bitmaps: u64,
+    evicted_cpu_bitmaps: u64,
     rejects: crate::library::EvictionRejectStats,
     shape_cpu_bytes: u64,
 }
@@ -436,7 +468,7 @@ impl fmt::Display for MemoryLedger {
         let stats = self.render;
         let rejects = self.rejects;
         write!(f,
-            "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable swf_bytes={} bitmap_cpu_bytes={} active_bitmap_bytes={} active_shape_bytes={} audio_bytes={} evicted_shapes={} evicted_bitmaps={} pool_cached_mib={} pool_reserved_mib={} pool_active_mib={} readback_cached_mib={} readback_reserved_mib={} readback_mib={} rust_heap_mib={} rust_heap_peak_mib={} evict_rej_cool={} evict_rej_shape={} evict_rej_shared={} evict_rej_unloaded={} evict_scans={} pool_active_unknown_items={} shape_cpu_bytes={}",
+            "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable swf_bytes={} bitmap_cpu_bytes={} active_bitmap_bytes={} active_shape_bytes={} audio_bytes={} evicted_shapes={} evicted_bitmaps={} pool_cached_mib={} pool_reserved_mib={} pool_active_mib={} readback_cached_mib={} readback_reserved_mib={} readback_mib={} rust_heap_mib={} rust_heap_peak_mib={} evict_rej_cool={} evict_rej_shape={} evict_rej_shared={} evict_rej_unloaded={} evict_scans={} pool_active_unknown_items={} shape_cpu_bytes={} evicted_cpu_bitmaps={}",
             self.movies, self.audio_sounds, self.gc_objects, self.gc_cycles, self.movies_swept, self.sounds_unloaded,
             MemoryMib(process.map(|s| s.private_bytes)), MemoryMib(process.map(|s| s.working_set_bytes)),
             self.swf_bytes, self.bitmap_cpu_bytes,
@@ -450,6 +482,7 @@ impl fmt::Display for MemoryLedger {
             rejects.cooldown, rejects.shape_fill, rejects.shared_handle, rejects.unloaded, rejects.scans,
             MemoryBytes(stats.map(|s| s.pool_active_unknown_items)),
             self.shape_cpu_bytes,
+            self.evicted_cpu_bitmaps,
         )
     }
 }
@@ -732,6 +765,7 @@ mod gc_pacing_tests {
                 ..Default::default()
             }),
             audio_bytes: None, evicted_shapes: 10, evicted_bitmaps: 11,
+            evicted_cpu_bitmaps: 16,
             rejects: EvictionRejectStats { cooldown: 12, shape_fill: 13, shared_handle: 14, ..Default::default() },
             shape_cpu_bytes: 15,
         };
@@ -744,7 +778,7 @@ mod gc_pacing_tests {
             ("pool_active_unknown_items", "3"), ("audio_bytes", "unavailable"),
             ("gc_total_kib", "unavailable"), ("evict_rej_cool", "12"),
             ("evict_rej_shape", "13"), ("evict_rej_shared", "14"),
-            ("shape_cpu_bytes", "15"),
+            ("shape_cpu_bytes", "15"), ("evicted_cpu_bitmaps", "16"),
         ] {
             assert_eq!(fields.get(key), Some(&value), "{key}");
         }
@@ -2678,6 +2712,7 @@ impl Player {
                     audio_bytes: self.audio.memory_bytes(),
                     evicted_shapes: self.evicted_shapes,
                     evicted_bitmaps: self.evicted_bitmaps,
+                    evicted_cpu_bitmaps: crate::bitmap::bitmap_data::evicted_cpu_bitmaps(),
                     rejects,
                     shape_cpu_bytes,
                 };
@@ -2687,6 +2722,9 @@ impl Player {
                 }
                 if let Some(vm) = process.and_then(|stats| stats.private_vm_breakdown) {
                     tracing::info!("{}", PrivateVmLine(vm));
+                }
+                if let Some(gpu) = self.renderer.gpu_live_breakdown() {
+                    tracing::info!("{}", GpuLiveLine(gpu));
                 }
             }
         }
@@ -3108,6 +3146,7 @@ impl Player {
     where
         F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
     {
+        crate::bitmap::bitmap_data::note_cpu_bitmap_frame();
         let rval = self.mutate_with_update_context(|context| {
             let rval = func(context);
 

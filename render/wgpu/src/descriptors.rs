@@ -26,6 +26,13 @@ pub struct Descriptors {
     pub filters: Filters,
     /// Deferred explicit destruction of GPU textures retired by their owners.
     pub deferred_destroys: Arc<crate::DeferredDestroyQueue>,
+    /// Deferred destruction for GPU buffers. Texture and buffer handles are
+    /// separate types, so they need separate queues even though the safety delay
+    /// is identical.
+    pub deferred_destroy_buffers: Arc<crate::DeferredDestroyQueue<crate::TrackedDeferredBuffer>>,
+    /// One ledger shared by every subsystem that allocates GPU resources, so a
+    /// single reading covers bitmaps, offscreen pools, filters and meshes.
+    pub live: Arc<crate::live::GpuLiveAccounting>,
 }
 
 impl Debug for Descriptors {
@@ -64,6 +71,8 @@ impl Descriptors {
             pipelines: Default::default(),
             filters,
             deferred_destroys: Arc::new(crate::DeferredDestroyQueue::new()),
+            deferred_destroy_buffers: Arc::new(crate::DeferredDestroyQueue::new()),
+            live: Arc::new(crate::live::GpuLiveAccounting::new()),
         }
     }
 
