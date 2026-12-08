@@ -53,7 +53,7 @@ const MAX_REUSABLE_EMPTY_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum number of idle empty textures kept for reuse.
 const MAX_REUSABLE_EMPTY_TEXTURES: usize = 64;
 /// Idle empty textures older than this are destroyed instead of reused.
-const MAX_REUSABLE_EMPTY_IDLE_FRAMES: u64 = 30;
+const MAX_REUSABLE_EMPTY_IDLE_FRAMES: u64 = 90;
 
 /// How a `Texture` should be retired when its last handle is dropped.
 #[derive(Debug)]

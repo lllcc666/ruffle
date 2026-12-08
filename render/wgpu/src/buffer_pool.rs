@@ -88,14 +88,14 @@ impl Drop for ActiveCharge {
 // Bounds idle logical bytes plus reserved idle-cache slots for borrowed textures.
 // This is not a limit on live textures, GPU references, or driver allocation overhead.
 pub(crate) const MAX_CACHED_TEXTURE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_IDLE_TEXTURE_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_IDLE_TEXTURE_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_CACHED_READBACK_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_IDLE_READBACK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TEXTURE_KEYS: usize = 512;
 const MAX_GLOBALS_KEYS: usize = 128;
-const MAX_IDLE_FRAMES: u64 = 30;
+const MAX_IDLE_FRAMES: u64 = 90;
 /// Readback buffers are short-lived; age them out faster than textures.
-pub(crate) const MAX_READBACK_IDLE_FRAMES: u64 = 15;
+pub(crate) const MAX_READBACK_IDLE_FRAMES: u64 = 30;
 
 #[derive(Debug)]
 struct TextureCacheBudget {
@@ -1262,7 +1262,7 @@ mod tests {
     fn readback_pool_caps_idle_bytes_and_expires_idle_frames() {
         assert_eq!(MAX_CACHED_READBACK_BYTES, 32 * 1024 * 1024);
         assert_eq!(MAX_IDLE_READBACK_BYTES, 4 * 1024 * 1024);
-        assert_eq!(MAX_READBACK_IDLE_FRAMES, 15);
+        assert_eq!(MAX_READBACK_IDLE_FRAMES, 30);
         let pool = readback_pool();
         let oversized_idle = pool.take_with(AlwaysCompatible, |_| 6 * 1024 * 1024);
         drop(oversized_idle);
@@ -1355,7 +1355,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.budget, &other_renderer.budget));
         assert!(!Arc::ptr_eq(&first.pools, &other_renderer.pools));
         assert_eq!(first.budget.lock().unwrap().max_bytes, 128 * 1024 * 1024);
-        assert_eq!(MAX_IDLE_TEXTURE_BYTES, 48 * 1024 * 1024);
+        assert_eq!(MAX_IDLE_TEXTURE_BYTES, 32 * 1024 * 1024);
     }
 
     #[test]

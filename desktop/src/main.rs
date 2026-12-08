@@ -55,36 +55,81 @@ fn heap_bucket_index(size: usize) -> usize {
     bits.saturating_sub(4).min(HEAP_BUCKET_COUNT - 1)
 }
 
+/// Process-wide switch for allocator accounting.
+///
+/// Accounting costs three atomics per allocation and two CAS loops per free
+/// (R3-R5 field logs showed a real `gc_step` tax), so it defaults to off. It
+/// lives on its own cache line and is only ever read on the hot path: the
+/// disabled path is one relaxed load with no writes.
+#[repr(align(64))]
+struct TrackingGate(std::sync::atomic::AtomicBool);
+
+static TRACKING_ENABLED: TrackingGate = TrackingGate(std::sync::atomic::AtomicBool::new(false));
+
+/// Private always-on gate for unit tests, so tests never mutate the runtime switch.
+#[cfg(test)]
+static TEST_GATE: TrackingGate = TrackingGate(std::sync::atomic::AtomicBool::new(true));
+
+/// Live/peak counters on their own cache line so they never share a line with the buckets.
+#[repr(align(64))]
+struct LiveCounters {
+    live: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+/// Per-bucket live bytes on their own cache line, separate from `LiveCounters`.
+#[repr(align(64))]
+struct BucketCounters([std::sync::atomic::AtomicUsize; HEAP_BUCKET_COUNT]);
+
 /// Tracks requested allocation sizes without allocating or logging in allocator callbacks.
 struct TrackingAllocator<A> {
     inner: A,
-    live: std::sync::atomic::AtomicUsize,
-    peak: std::sync::atomic::AtomicUsize,
+    enabled: &'static TrackingGate,
+    live: LiveCounters,
     /// Live requested bytes per power-of-two size bucket.
-    buckets: [std::sync::atomic::AtomicUsize; HEAP_BUCKET_COUNT],
+    buckets: BucketCounters,
 }
 
 impl<A> TrackingAllocator<A> {
     const fn new(inner: A) -> Self {
+        Self::with_gate(inner, Self::default_gate())
+    }
+
+    /// Unit tests always track; the shipped binary follows `MOLEHERO_HEAP_STATS`.
+    const fn default_gate() -> &'static TrackingGate {
+        #[cfg(test)]
+        {
+            &TEST_GATE
+        }
+        #[cfg(not(test))]
+        {
+            &TRACKING_ENABLED
+        }
+    }
+
+    const fn with_gate(inner: A, enabled: &'static TrackingGate) -> Self {
         Self {
             inner,
-            live: std::sync::atomic::AtomicUsize::new(0),
-            peak: std::sync::atomic::AtomicUsize::new(0),
-            buckets: [const { std::sync::atomic::AtomicUsize::new(0) }; HEAP_BUCKET_COUNT],
+            enabled,
+            live: LiveCounters {
+                live: std::sync::atomic::AtomicUsize::new(0),
+                peak: std::sync::atomic::AtomicUsize::new(0),
+            },
+            buckets: BucketCounters([const { std::sync::atomic::AtomicUsize::new(0) }; HEAP_BUCKET_COUNT]),
         }
     }
 
     fn add(&self, size: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let live = self.live.fetch_add(size, Relaxed).saturating_add(size);
-        self.peak.fetch_max(live, Relaxed);
+        let live = self.live.live.fetch_add(size, Relaxed).saturating_add(size);
+        self.live.peak.fetch_max(live, Relaxed);
     }
 
     fn subtract(&self, size: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut previous = self.live.load(Relaxed);
+        let mut previous = self.live.live.load(Relaxed);
         loop {
-            match self.live.compare_exchange_weak(previous, previous.saturating_sub(size), Relaxed, Relaxed) {
+            match self.live.live.compare_exchange_weak(previous, previous.saturating_sub(size), Relaxed, Relaxed) {
                 Ok(_) => break,
                 Err(actual) => previous = actual,
             }
@@ -93,20 +138,20 @@ impl<A> TrackingAllocator<A> {
 
     fn snapshot(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        (self.live.load(Relaxed) as u64, self.peak.load(Relaxed) as u64)
+        (self.live.live.load(Relaxed) as u64, self.live.peak.load(Relaxed) as u64)
     }
 
     /// Record `size` live bytes in its size bucket.
     fn add_bucket(&self, size: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        self.buckets[heap_bucket_index(size)].fetch_add(size, Relaxed);
+        self.buckets.0[heap_bucket_index(size)].fetch_add(size, Relaxed);
     }
 
     /// Release `size` live bytes from its size bucket, saturating at zero so a
     /// mismatched pair can never wrap the counter.
     fn subtract_bucket(&self, size: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let bucket = &self.buckets[heap_bucket_index(size)];
+        let bucket = &self.buckets.0[heap_bucket_index(size)];
         let mut previous = bucket.load(Relaxed);
         loop {
             let next = previous.saturating_sub(size);
@@ -119,7 +164,7 @@ impl<A> TrackingAllocator<A> {
 
     fn bucket_snapshot(&self) -> [u64; 16] {
         use std::sync::atomic::Ordering::Relaxed;
-        std::array::from_fn(|index| self.buckets[index].load(Relaxed) as u64)
+        std::array::from_fn(|index| self.buckets.0[index].load(Relaxed) as u64)
     }
 }
 
@@ -127,6 +172,9 @@ impl<A> TrackingAllocator<A> {
 // pointers and layouts; accounting never changes the allocation result.
 unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for TrackingAllocator<A> {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if !self.enabled.0.load(std::sync::atomic::Ordering::Relaxed) {
+            return unsafe { self.inner.alloc(layout) };
+        }
         let pointer = unsafe { self.inner.alloc(layout) };
         if !pointer.is_null() {
             self.add(layout.size());
@@ -136,6 +184,9 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for TrackingAllo
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if !self.enabled.0.load(std::sync::atomic::Ordering::Relaxed) {
+            return unsafe { self.inner.alloc_zeroed(layout) };
+        }
         let pointer = unsafe { self.inner.alloc_zeroed(layout) };
         if !pointer.is_null() {
             self.add(layout.size());
@@ -145,12 +196,19 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for TrackingAllo
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
+        if !self.enabled.0.load(std::sync::atomic::Ordering::Relaxed) {
+            unsafe { self.inner.dealloc(pointer, layout) };
+            return;
+        }
         self.subtract(layout.size());
         self.subtract_bucket(layout.size());
         unsafe { self.inner.dealloc(pointer, layout) };
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        if !self.enabled.0.load(std::sync::atomic::Ordering::Relaxed) {
+            return unsafe { self.inner.realloc(pointer, layout, new_size) };
+        }
         let resized = unsafe { self.inner.realloc(pointer, layout, new_size) };
         if !resized.is_null() {
             if new_size >= layout.size() {
@@ -166,27 +224,49 @@ unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for TrackingAllo
     }
 }
 
+/// Only `1` and case-insensitive `true` enable allocator accounting; unset or
+/// anything else leaves the hot path untracked.
+fn heap_stats_enabled_from_value(value: Option<&std::ffi::OsStr>) -> bool {
+    match value.and_then(|value| value.to_str()) {
+        Some("1") => true,
+        Some(text) => text.eq_ignore_ascii_case("true"),
+        None => false,
+    }
+}
+
 #[cfg(not(feature = "tracy"))]
 #[global_allocator]
-static GLOBAL: TrackingAllocator<std::alloc::System> = TrackingAllocator::new(std::alloc::System);
+static GLOBAL: TrackingAllocator<std::alloc::System> =
+    TrackingAllocator::with_gate(std::alloc::System, &TRACKING_ENABLED);
 
 #[cfg(feature = "tracy")]
 #[global_allocator]
 static GLOBAL: TrackingAllocator<tracing_tracy::client::ProfiledAllocator<std::alloc::System>> =
-    TrackingAllocator::new(tracing_tracy::client::ProfiledAllocator::new(std::alloc::System, 0));
+    TrackingAllocator::with_gate(
+        tracing_tracy::client::ProfiledAllocator::new(std::alloc::System, 0),
+        &TRACKING_ENABLED,
+    );
 
+/// Live and peak requested bytes, or `(0, 0)` while accounting is disabled.
 pub(crate) fn rust_heap_stats() -> (u64, u64) {
+    if !TRACKING_ENABLED.0.load(std::sync::atomic::Ordering::Relaxed) {
+        return (0, 0);
+    }
     GLOBAL.snapshot()
 }
 
-/// Live bytes per power-of-two size bucket (`<=16B ... >256K`).
+/// Live bytes per power-of-two size bucket (`<=16B ... >256K`), or all zeroes
+/// while accounting is disabled.
 pub(crate) fn rust_heap_buckets() -> [u64; 16] {
+    if !TRACKING_ENABLED.0.load(std::sync::atomic::Ordering::Relaxed) {
+        return [0; 16];
+    }
     GLOBAL.bucket_snapshot()
 }
 
 #[cfg(test)]
 mod tracking_allocator_tests {
-    use super::{HEAP_BUCKET_COUNT, TrackingAllocator, heap_bucket_index};
+    use super::{HEAP_BUCKET_COUNT, TrackingAllocator, heap_bucket_index, heap_stats_enabled_from_value};
     use std::alloc::{GlobalAlloc, Layout, System};
 
     struct TestAllocator { fail_alloc: bool, fail_realloc: bool }
@@ -203,6 +283,18 @@ mod tracking_allocator_tests {
         unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
             if self.fail_realloc { std::ptr::null_mut() } else { unsafe { System.realloc(pointer, layout, size) } }
         }
+    }
+
+    #[test]
+    fn heap_stats_switch_only_accepts_one_or_true() {
+        use std::ffi::OsStr;
+        assert!(heap_stats_enabled_from_value(Some(OsStr::new("1"))));
+        assert!(heap_stats_enabled_from_value(Some(OsStr::new("true"))));
+        assert!(heap_stats_enabled_from_value(Some(OsStr::new("TRUE"))));
+        assert!(!heap_stats_enabled_from_value(Some(OsStr::new("0"))));
+        assert!(!heap_stats_enabled_from_value(Some(OsStr::new("yes"))));
+        assert!(!heap_stats_enabled_from_value(Some(OsStr::new(""))));
+        assert!(!heap_stats_enabled_from_value(None));
     }
 
     #[test]
@@ -525,6 +617,11 @@ fn embedded_panic(info: &PanicHookInfo) -> ! {
 }
 
 fn main() -> Result<(), Error> {
+    TRACKING_ENABLED.0.store(
+        heap_stats_enabled_from_value(env::var_os("MOLEHERO_HEAP_STATS").as_deref()),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         #[cfg(target_os = "windows")]

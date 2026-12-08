@@ -1602,24 +1602,33 @@ async fn request_device(
             label: None,
             required_features: features,
             required_limits: limits,
-            memory_hints: {
-                #[cfg(not(target_family = "wasm"))]
-                let mib = std::env::var("MOLEHERO_WGPU_BLOCK_MIB")
-                    .ok()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(|value| value.clamp(4, 64))
-                    .unwrap_or(8);
-                #[cfg(target_family = "wasm")]
-                let mib = 8u64;
-                wgpu::MemoryHints::Manual {
-                    suballocated_device_memory_block_size: ((mib / 2).max(4) * 1024 * 1024)
-                        ..(mib * 1024 * 1024),
-                }
-            },
+            memory_hints: memory_hints_from_env(),
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })
         .await
+}
+
+/// Device memory hints.
+///
+/// R5 forced `MemoryHints::Manual` with an 8 MiB suballocated block size by
+/// default, which field logs showed to be slower than the driver-tuned default
+/// (`render_total` +20%, slow-frame `draw` +52%, 111 ms surface-acquire
+/// stalls). Manual sizing is now opt-in through `MOLEHERO_WGPU_BLOCK_MIB`;
+/// without it we keep `MemoryHints::MemoryUsage`, the R3/R4 steady state.
+fn memory_hints_from_env() -> wgpu::MemoryHints {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(mib) = std::env::var("MOLEHERO_WGPU_BLOCK_MIB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        let mib = mib.clamp(4, 64);
+        return wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size: ((mib / 2).max(4) * 1024 * 1024)
+                ..(mib * 1024 * 1024),
+        };
+    }
+    wgpu::MemoryHints::MemoryUsage
 }
 
 /// Determines how we choose our frame buffer
