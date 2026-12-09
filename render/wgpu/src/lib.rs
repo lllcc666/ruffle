@@ -111,6 +111,52 @@ impl RetireTarget {
     }
 }
 
+/// A `wgpu::Texture` waiting in the deferred destroy queue together with the
+/// ledger charge it holds. `.destroy()` runs only after the safety delay, and
+/// the charge is released at that same moment, so the live ledger reports
+/// textures that are still committed instead of textures that are merely
+/// unreachable. This mirrors `TrackedDeferredBuffer` for buffers.
+#[derive(Debug)]
+pub struct TrackedDeferredTexture {
+    texture: wgpu::Texture,
+    charge: Option<Arc<TextureCharge>>,
+    bytes: u64,
+}
+
+impl TrackedDeferredTexture {
+    pub fn new(texture: wgpu::Texture, charge: Option<Arc<TextureCharge>>) -> Self {
+        let bytes = charge.as_ref().map_or_else(
+            || texture_logical_bytes(&texture),
+            |charge| charge.logical_bytes(),
+        );
+        Self { texture, charge, bytes }
+    }
+
+    /// Splits the entry back into the GPU handle and its charge, so a pooled
+    /// empty texture can be reused without charging the same bytes twice.
+    pub fn into_parts(self) -> (wgpu::Texture, Option<Arc<TextureCharge>>) {
+        (self.texture, self.charge)
+    }
+
+    /// Size of the underlying allocation, in logical bytes.
+    pub fn size(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Releases the GPU allocation and, right after it, the ledger charge.
+    pub fn destroy(self) {
+        self.texture.destroy();
+    }
+}
+
+impl Deref for TrackedDeferredTexture {
+    type Target = wgpu::Texture;
+
+    fn deref(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+}
+
 /// Tracks GPU resources that were dropped by their logical owner but that may
 /// still be referenced by commands that have not finished executing. The render
 /// backend advances this queue once per submitted frame and destroys resources
@@ -120,7 +166,7 @@ impl RetireTarget {
 /// a small bounded pool so repeated blank bitmaps do not need fresh GPU
 /// allocations. Pooled textures are cleared to transparent black before reuse.
 #[derive(Debug)]
-pub struct DeferredDestroyQueue<T = wgpu::Texture> {
+pub struct DeferredDestroyQueue<T = TrackedDeferredTexture> {
     frame: AtomicU64,
     retired: Mutex<Vec<RetiredResource<T>>>,
     reusable: Mutex<Vec<ReusableEntry<T>>>,
@@ -293,7 +339,6 @@ impl<T> DeferredDestroyQueue<T> {
             .len()
     }
 
-    #[cfg(test)]
     pub fn reusable_bytes(&self) -> u64 {
         reusable_bytes(
             &self
@@ -302,6 +347,69 @@ impl<T> DeferredDestroyQueue<T> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
     }
+}
+
+/// What a queued resource can report about the GPU bytes it still holds.
+///
+/// Used by the `GPU live:` snapshot to expose the deferred queues, which are
+/// otherwise invisible to the lock-free live counters.
+pub trait DeferredBytes {
+    fn deferred_bytes(&self) -> u64;
+}
+
+impl<T: DeferredBytes> DeferredDestroyQueue<T> {
+    /// `(count, bytes)` of resources retired but not yet destroyed.
+    pub fn pending_snapshot(&self) -> (u64, u64) {
+        let guard = self
+            .retired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = guard.len() as u64;
+        let bytes = guard
+            .iter()
+            .map(|entry| entry.resource.deferred_bytes())
+            .sum();
+        (count, bytes)
+    }
+
+    /// `(count, bytes)` of resources pooled for reuse.
+    pub fn reusable_snapshot(&self) -> (u64, u64) {
+        let guard = self
+            .reusable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = guard.len() as u64;
+        let bytes = guard
+            .iter()
+            .map(|entry| entry.resource.deferred_bytes())
+            .sum();
+        (count, bytes)
+    }
+
+    /// Number of resources pooled for reuse.
+    pub fn reusable_count(&self) -> u64 {
+        self.reusable_snapshot().0
+    }
+
+    /// `(count, bytes)` of everything the queue still holds.
+    pub fn deferred_snapshot(&self) -> (u64, u64) {
+        let (pending_count, pending_bytes) = self.pending_snapshot();
+        let (reusable_count, reusable_bytes) = self.reusable_snapshot();
+        (pending_count + reusable_count, pending_bytes + reusable_bytes)
+    }
+}
+
+/// Logical bytes of an already-created texture, used when a resource reaches
+/// the deferred queue without a ledger charge attached.
+fn texture_logical_bytes(texture: &wgpu::Texture) -> u64 {
+    let format = texture.format();
+    let block_bytes = u64::from(format.block_copy_size(None).unwrap_or(4));
+    let (block_width, block_height) = format.block_dimensions();
+    u64::from(texture.width())
+        .div_ceil(u64::from(block_width))
+        .saturating_mul(u64::from(texture.height()).div_ceil(u64::from(block_height)))
+        .saturating_mul(u64::from(texture.depth_or_array_layers()))
+        .saturating_mul(block_bytes)
 }
 
 fn reusable_bytes<T>(pool: &[ReusableEntry<T>]) -> u64 {
@@ -600,6 +708,23 @@ impl TrackedDeferredBuffer {
     pub fn destroy(self) {
         self.buffer.destroy();
     }
+
+    /// Size of the underlying allocation, in bytes.
+    pub fn size(&self) -> u64 {
+        self.buffer.size()
+    }
+}
+
+impl DeferredBytes for TrackedDeferredBuffer {
+    fn deferred_bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+}
+
+impl DeferredBytes for TrackedDeferredTexture {
+    fn deferred_bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 /// A mesh-owned GPU buffer that destroys itself once the GPU is done with it.
@@ -676,18 +801,26 @@ pub struct Texture {
 
 impl Drop for Texture {
     fn drop(&mut self) {
-        // Hand the GPU resource to the deferred destruction queue instead of
-        // letting wgpu recycle it immediately: DX12 keeps committed heaps alive
-        // until the allocation is explicitly destroyed after the GPU is done.
-        if let Some(target) = &self.retire {
-            match target.reusable_empty {
-                Some((width, height, bytes)) => {
-                    target
-                        .queue
-                        .retire_reusable(self.texture.clone(), width, height, bytes);
-                }
-                None => target.queue.retire(self.texture.clone()),
+        // Hand the GPU resource *and its ledger charge* to the deferred
+        // destruction queue instead of letting wgpu recycle it immediately:
+        // DX12 keeps committed heaps alive until the allocation is explicitly
+        // destroyed after the GPU is done, so the charge must stay counted for
+        // exactly as long. Releasing it here would under-report the committed
+        // footprint for the whole safety delay.
+        let Some(target) = self.retire.take() else {
+            return;
+        };
+        let RetireTarget {
+            queue,
+            reusable_empty,
+            charge,
+        } = target;
+        let tracked = TrackedDeferredTexture::new(self.texture.clone(), charge);
+        match reusable_empty {
+            Some((width, height, bytes)) => {
+                queue.retire_reusable(tracked, width, height, bytes);
             }
+            None => queue.retire(tracked),
         }
     }
 }
@@ -836,6 +969,87 @@ mod accounting_tests {
         let counter = AtomicU64::new(37);
         assert_eq!(take_submit_cpu_us(&counter), 37);
         assert_eq!(take_submit_cpu_us(&counter), 0);
+    }
+
+    /// Stand-in for a GPU texture: the queue only needs the byte size and the
+    /// ledger charge, so the real `wgpu::Texture` (which needs a device) is not
+    /// required to test the accounting contract.
+    #[derive(Debug)]
+    struct QueuedTexture {
+        bytes: u64,
+        _charge: Option<Arc<TextureCharge>>,
+    }
+
+    impl DeferredBytes for QueuedTexture {
+        fn deferred_bytes(&self) -> u64 {
+            self.bytes
+        }
+    }
+
+    /// A texture that is only reachable through the deferred queue must keep its
+    /// charge until the queue really destroys it.
+    #[test]
+    fn queued_texture_charge_survives_until_destroy() {
+        use crate::live::{GpuLiveAccounting, TextureClass};
+        let accounting = Arc::new(GpuLiveAccounting::new());
+        let charge = Arc::new(TextureCharge::new(
+            Arc::clone(&accounting),
+            TextureClass::Bmp,
+            4096,
+            1,
+        ));
+        let queue: DeferredDestroyQueue<QueuedTexture> = DeferredDestroyQueue::new();
+        queue.retire(QueuedTexture { bytes: 4096, _charge: Some(charge) });
+        assert_eq!(accounting.breakdown().bmp_count, 1);
+        assert_eq!(queue.deferred_snapshot(), (1, 4096));
+        queue.advance_frame();
+        assert_eq!(accounting.breakdown().bmp_logical_bytes, 4096);
+        for _ in 0..DEFERRED_DESTROY_FRAMES {
+            queue.advance_frame();
+        }
+        let ready = queue.take_ready(DEFERRED_DESTROY_FRAMES);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            accounting.breakdown().bmp_logical_bytes,
+            4096,
+            "the charge must survive until destroy actually runs"
+        );
+        assert_eq!(queue.deferred_snapshot(), (0, 0));
+        drop(ready);
+        assert_eq!(accounting.breakdown().bmp_logical_bytes, 0);
+        assert_eq!(accounting.breakdown().bmp_count, 0);
+    }
+
+    /// Reusing a pooled empty texture must not charge the same bytes twice: the
+    /// charge travels with the texture instead of being re-created.
+    #[test]
+    fn reusable_pool_transfers_charge_without_double_counting() {
+        use crate::live::{GpuLiveAccounting, TextureClass};
+        let accounting = Arc::new(GpuLiveAccounting::new());
+        let charge = Arc::new(TextureCharge::new(
+            Arc::clone(&accounting),
+            TextureClass::Empty,
+            1024,
+            1,
+        ));
+        let queue: DeferredDestroyQueue<QueuedTexture> = DeferredDestroyQueue::new();
+        queue.retire_reusable(
+            QueuedTexture { bytes: 1024, _charge: Some(charge) },
+            8,
+            8,
+            1024,
+        );
+        queue.advance_frame();
+        queue.advance_frame();
+        queue.advance_frame();
+        assert!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES).is_empty());
+        assert_eq!(queue.reusable_snapshot(), (1, 1024));
+        let pooled = queue.take_reusable_empty(8, 8).expect("pooled texture");
+        assert_eq!(accounting.breakdown().empty_count, 1);
+        assert_eq!(accounting.breakdown().empty_logical_bytes, 1024);
+        assert_eq!(queue.deferred_snapshot(), (0, 0));
+        drop(pooled);
+        assert_eq!(accounting.breakdown().empty_count, 0);
     }
 }
 

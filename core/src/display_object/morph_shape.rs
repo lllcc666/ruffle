@@ -14,6 +14,7 @@ use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::commands::CommandHandler;
 use std::cell::{RefCell, RefMut};
+use std::collections::VecDeque;
 use swf::{Fixed8, Fixed16};
 
 #[derive(Clone, Collect, Copy)]
@@ -149,7 +150,7 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
         if (!options.contains(HitTestOptions::SKIP_INVISIBLE) || self.visible())
             && self.world_bounds(BoundsMode::Engine).contains(point)
         {
-            if let Some(frame) = self.0.shared.get().frames.borrow().get(&self.ratio()) {
+            if let Some(frame) = self.0.shared.get().frames.borrow().frames.get(&self.ratio()) {
                 let Some(local_matrix) = self.global_to_local_matrix() else {
                     return false;
                 };
@@ -183,11 +184,25 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
     }
 }
 
+/// Maximum number of interpolated morph frames kept per shared morph shape.
+const MAX_CACHED_MORPH_FRAMES: usize = 32;
+
 /// A precalculated intermediate frame for a morph shape.
 struct Frame {
     shape_handle: Option<ShapeHandle>,
     shape: swf::Shape,
     bounds: Rectangle<Twips>,
+}
+
+/// Bounded LRU cache of interpolated frames for one shared morph shape.
+///
+/// Holds both the CPU-side interpolated `swf::Shape` and its GPU
+/// `ShapeHandle`; evicting an entry drops both. `lru` mirrors the keys of
+/// `frames`, ordered least- to most-recently used.
+#[derive(Default)]
+struct MorphFrameCache {
+    frames: fnv::FnvHashMap<u16, Frame>,
+    lru: VecDeque<u16>,
 }
 
 /// Data shared between all instances of a morph shape.
@@ -204,7 +219,7 @@ pub struct MorphShapeShared<'gc> {
     end: swf::MorphShape,
 
     #[collect(require_static)]
-    frames: RefCell<fnv::FnvHashMap<u16, Frame>>,
+    frames: RefCell<MorphFrameCache>,
 }
 
 impl<'gc> MorphShapeShared<'gc> {
@@ -213,7 +228,7 @@ impl<'gc> MorphShapeShared<'gc> {
             id: swf_tag.id,
             start: swf_tag.start.clone(),
             end: swf_tag.end.clone(),
-            frames: RefCell::new(fnv::FnvHashMap::default()),
+            frames: RefCell::new(MorphFrameCache::default()),
             movie,
         }
     }
@@ -221,11 +236,32 @@ impl<'gc> MorphShapeShared<'gc> {
     /// Retrieves the `Frame` for the given ratio.
     /// Lazily initializes the frame if it does not yet exist.
     fn get_frame(&self, ratio: u16) -> RefMut<'_, Frame> {
-        let frames = self.frames.borrow_mut();
-        RefMut::map(frames, |frames| {
-            frames
-                .entry(ratio)
-                .or_insert_with(|| self.build_morph_frame(ratio))
+        let mut cache = self.frames.borrow_mut();
+        if !cache.frames.contains_key(&ratio) {
+            let frame = self.build_morph_frame(ratio);
+            cache.frames.insert(ratio, frame);
+        }
+        if let Some(pos) = cache.lru.iter().position(|&r| r == ratio) {
+            cache.lru.remove(pos);
+        }
+        cache.lru.push_back(ratio);
+        // Evict least-recently-used frames (other than the requested one)
+        // before mapping, dropping their CPU shape and GPU shape handle.
+        while cache.frames.len() > MAX_CACHED_MORPH_FRAMES {
+            let Some(oldest) = cache.lru.pop_front() else {
+                break;
+            };
+            if oldest == ratio {
+                cache.lru.push_back(oldest);
+                break;
+            }
+            cache.frames.remove(&oldest);
+        }
+        RefMut::map(cache, |cache| {
+            cache
+                .frames
+                .get_mut(&ratio)
+                .expect("frame was just inserted or touched")
         })
     }
 
@@ -640,5 +676,70 @@ mod test {
             lerp_twips(Twips::new(-7), Twips::new(-7), a, b),
             Twips::new(-7)
         );
+    }
+
+    #[test]
+    fn morph_frame_cache_is_bounded_and_rebuilds_evicted_frames() {
+        use gc_arena::{Arena, Rootable};
+
+        #[derive(Collect)]
+        #[collect(no_drop)]
+        struct Root<'gc> {
+            shared: Option<MorphShapeShared<'gc>>,
+        }
+
+        let mut arena = Arena::<Rootable![Root<'_>]>::new(|_| Root { shared: None });
+        arena.mutate_root(|mc, root| {
+            let movie = crate::tag_utils::SwfMovie::new(
+                mc,
+                crate::tag_utils::SwfMovieData::empty(10, None),
+            );
+            let morph = |dx: i32| swf::MorphShape {
+                shape_bounds: Rectangle::default(),
+                edge_bounds: Rectangle::default(),
+                fill_styles: Vec::new(),
+                line_styles: Vec::new(),
+                shape: vec![swf::ShapeRecord::StraightEdge {
+                    delta: swf::PointDelta::new(Twips::new(dx), Twips::ZERO),
+                }],
+            };
+            let tag = swf::DefineMorphShape {
+                version: 4,
+                id: 1,
+                flags: swf::DefineMorphShapeFlag::empty(),
+                start: morph(20),
+                end: morph(40),
+            };
+            root.shared = Some(MorphShapeShared::from_swf_tag(&tag, movie));
+            let shared = root.shared.as_ref().expect("shared morph shape");
+
+            let original_1 = {
+                let frame = shared.get_frame(1);
+                (frame.shape.shape.clone(), frame.bounds)
+            };
+            let _ = shared.get_frame(0);
+            for ratio in 2..=31u16 {
+                let _ = shared.get_frame(ratio);
+            }
+            // Ratio 0 is now the most recently used entry.
+            let _ = shared.get_frame(0);
+            for ratio in 32..=39u16 {
+                let _ = shared.get_frame(ratio);
+            }
+
+            {
+                let cache = shared.frames.borrow();
+                assert_eq!(cache.frames.len(), MAX_CACHED_MORPH_FRAMES);
+                assert_eq!(cache.lru.len(), cache.frames.len());
+                assert!(cache.frames.contains_key(&0));
+                assert!(cache.frames.contains_key(&39));
+                assert!(!cache.frames.contains_key(&1));
+            }
+
+            // Evicted ratios are rebuilt losslessly on the next request.
+            let rebuilt = shared.get_frame(1);
+            assert_eq!(rebuilt.shape.shape, original_1.0);
+            assert_eq!(rebuilt.bounds, original_1.1);
+        });
     }
 }

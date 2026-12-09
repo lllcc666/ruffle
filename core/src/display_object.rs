@@ -112,6 +112,14 @@ pub struct BitmapCache {
 
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
+
+    /// Frame (see `cpu_bitmap_frame`) when this cache was last rendered.
+    /// Caches idle past the maintenance window release their texture.
+    last_used_frame: u64,
+
+    /// Whether a weak registration for this cache has been queued in the
+    /// player's bitmap-cache registry (set at first render).
+    tracked: bool,
 }
 
 impl BitmapCache {
@@ -146,6 +154,7 @@ impl BitmapCache {
         draw_offset: Point<i32>,
         swf_version: u8,
     ) {
+        self.last_used_frame = crate::bitmap::bitmap_data::cpu_bitmap_frame();
         self.matrix_a = matrix.a;
         self.matrix_b = matrix.b;
         self.matrix_c = matrix.c;
@@ -192,7 +201,33 @@ impl BitmapCache {
     fn bitmap(&self) -> Option<BitmapInfo> {
         self.bitmap.clone()
     }
+
+    /// Release the cached texture if it has been idle past `min_frame`.
+    /// The cache struct itself is retained and marked dirty, so the next
+    /// render rebuilds the texture losslessly via `update`.
+    fn evict_if_cold(&mut self, min_frame: u64) -> BitmapCacheEvictResult {
+        if self.bitmap.is_some() && self.last_used_frame < min_frame {
+            self.clear();
+            self.make_dirty();
+            self.tracked = false;
+            BitmapCacheEvictResult::Evicted
+        } else {
+            BitmapCacheEvictResult::Keep
+        }
+    }
 }
+
+/// Outcome of a cold `BitmapCache` eviction attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BitmapCacheEvictResult {
+    /// No cache is enabled on the object; any registry entry can be dropped.
+    NoCache,
+    /// The cache has no texture yet or is still hot; keep tracking it.
+    Keep,
+    /// The idle texture was released and the cache marked dirty.
+    Evicted,
+}
+
 
 #[derive(Clone)]
 pub struct RenderOptions {
@@ -842,6 +877,22 @@ impl<'gc> DisplayObjectBase<'gc> {
         RefMut::map(self.cell.borrow_mut(), |c| &mut c.cache)
     }
 
+    /// Release this object's cached texture when it has been idle past
+    /// `min_frame`. Runs only from `Player` frame maintenance, never
+    /// during render traversal. The `BitmapCache` struct is retained
+    /// (dirty), so a later render rebuilds the texture via `update`.
+    pub(crate) fn evict_cold_bitmap_cache(
+        &self,
+        _mc: &Mutation<'gc>,
+        min_frame: u64,
+    ) -> BitmapCacheEvictResult {
+        let mut cache_ref = self.bitmap_cache_mut();
+        match cache_ref.as_mut() {
+            Some(cache) => cache.evict_if_cold(min_frame),
+            None => BitmapCacheEvictResult::NoCache,
+        }
+    }
+
     /// Invalidates a cached bitmap, if it exists.
     /// This may only be called once per frame - the first call will return true, regardless of
     /// if there was a cache.
@@ -866,7 +917,10 @@ impl<'gc> DisplayObjectBase<'gc> {
         let mut write = self.cell.borrow_mut();
         let should_cache = self.is_bitmap_cached_preference() || !write.filters.is_empty();
         if should_cache {
-            write.cache.get_or_insert_default();
+            write.cache.get_or_insert_with(|| BitmapCache {
+                last_used_frame: crate::bitmap::bitmap_data::cpu_bitmap_frame(),
+                ..Default::default()
+            });
         } else {
             write.cache = None;
         }
@@ -1045,6 +1099,7 @@ pub fn render_base<'gc>(
                         filters,
                     });
                 } else {
+                    cache.last_used_frame = crate::bitmap::bitmap_data::cpu_bitmap_frame();
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
                         bitmap,
                         dirty: false,
@@ -1053,6 +1108,10 @@ pub fn render_base<'gc>(
                         draw_offset,
                         filters,
                     });
+                }
+                if cache.bitmap.is_some() && !cache.tracked {
+                    cache.tracked = true;
+                    context.bitmap_cache_registry.push_back(Gc::downgrade(this.base()));
                 }
             } else {
                 if !cache.warned_for_oversize {
@@ -1097,6 +1156,7 @@ pub fn render_base<'gc>(
                 renderer: context.renderer,
                 commands: CommandList::new(),
                 cache_draws: context.cache_draws,
+                bitmap_cache_registry: context.bitmap_cache_registry,
                 gc_context: context.gc_context,
                 library: context.library,
                 ui: context.ui,
@@ -3341,5 +3401,57 @@ impl<'gc> DisplayObjectWeak<'gc> {
             DisplayObjectWeak::LoaderDisplay(ld) => ld.upgrade(mc).map(|ld| ld.into()),
             DisplayObjectWeak::Bitmap(b) => b.upgrade(mc).map(|ld| ld.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod bitmap_cache_tests {
+    use super::{BitmapCache, BitmapCacheEvictResult};
+    use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl, BitmapInfo};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct FakeTextureHandle;
+
+    impl BitmapHandleImpl for FakeTextureHandle {}
+
+    fn cache_with_bitmap(last_used_frame: u64) -> BitmapCache {
+        BitmapCache {
+            bitmap: Some(BitmapInfo {
+                handle: BitmapHandle(Arc::new(FakeTextureHandle)),
+                width: 4,
+                height: 4,
+            }),
+            last_used_frame,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cold_cache_releases_bitmap_and_marks_dirty() {
+        let mut cache = cache_with_bitmap(10);
+        cache.tracked = true;
+        assert_eq!(cache.evict_if_cold(100), BitmapCacheEvictResult::Evicted);
+        assert!(cache.bitmap.is_none());
+        assert!(!cache.tracked);
+        let matrix = ruffle_render::matrix::Matrix::IDENTITY;
+        assert!(cache.is_dirty(&matrix, 4, 4));
+    }
+
+    #[test]
+    fn hot_cache_is_refreshed_and_kept() {
+        let mut cache = cache_with_bitmap(10);
+        cache.last_used_frame = 100;
+        assert_eq!(cache.evict_if_cold(100), BitmapCacheEvictResult::Keep);
+        assert!(cache.bitmap.is_some());
+        cache.last_used_frame = 200;
+        assert_eq!(cache.evict_if_cold(100), BitmapCacheEvictResult::Keep);
+        assert!(cache.bitmap.is_some());
+    }
+
+    #[test]
+    fn textureless_cache_is_kept() {
+        let mut cache = BitmapCache::default();
+        assert_eq!(cache.evict_if_cold(u64::MAX), BitmapCacheEvictResult::Keep);
     }
 }

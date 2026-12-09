@@ -694,6 +694,7 @@ mod wrapper {
                 .unlock()
                 .borrow_mut();
             write.restore_cpu_pixels(renderer);
+            write.touch_cpu_pixels();
             match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                 DirtyState::GpuModified(sync_handle, bounds) => {
                     let result = renderer.resolve_sync_handle(
@@ -785,8 +786,9 @@ mod wrapper {
                 write.dirty_state =
                     DirtyState::ReadbackFailed(PixelRegion::for_whole_size(write.width, write.height), None);
             }
-            // Serving as a draw target disables eviction for this bitmap.
-            write.last_cpu_access_frame.set(u64::MAX);
+            // Acting as a draw target is a CPU access at the current frame;
+            // once cold and Clean (GPU authoritative) it may be evicted.
+            write.last_cpu_access_frame.set(cpu_bitmap_frame());
             let dirty_rect = match write.dirty_state {
                 DirtyState::GpuModified(_, rect) => {
                     write.dirty_state = DirtyState::Clean;
@@ -824,7 +826,9 @@ mod wrapper {
             if needs_update {
                 self.sync(renderer);
             }
-            self.0.borrow()
+            let read = self.0.borrow();
+            read.last_cpu_access_frame.set(cpu_bitmap_frame());
+            read
         }
 
         /// Reads a single pixel, returning the raw (premultiplied) color and
@@ -1117,6 +1121,7 @@ impl<'gc> BitmapRawData<'gc> {
     }
 
     pub fn set_cpu_dirty(&mut self, gc_context: &Mutation<'gc>, region: PixelRegion) {
+        self.touch_cpu_pixels();
         debug_assert!(region.x_max <= self.width);
         debug_assert!(region.y_max <= self.height);
 
@@ -1146,10 +1151,14 @@ impl<'gc> BitmapRawData<'gc> {
     }
 
     pub fn pixels(&self) -> &[Color] {
+        // `&self` accessor: refresh via the interior-mutable timestamp
+        // (the same write `touch_cpu_pixels` performs through `&mut self`).
+        self.last_cpu_access_frame.set(cpu_bitmap_frame());
         &self.pixels
     }
 
     pub fn pixels_rgba(&self) -> &[u8] {
+        self.last_cpu_access_frame.set(cpu_bitmap_frame());
         Color::slice_as_rgba(&self.pixels)
     }
 
@@ -1506,6 +1515,105 @@ mod readback_tests {
             // Disposing an already-evicted bitmap must not subtract twice.
             bitmap.dispose(mc);
             assert_eq!(live_cpu_bitmap_bytes(), before - 64 * 64 * 4);
+        });
+    }
+
+    #[test]
+    fn overwrite_draw_target_becomes_evictable_after_cooling() {
+        use super::{BitmapData, cpu_bitmap_frame};
+        use gc_arena::{Arena, Rootable};
+        use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+        let arena = Arena::<Rootable![BitmapData<'_>]>::new(|mc| BitmapData::new(mc, 64, 64, true, 0));
+        arena.mutate(|mc, bitmap| {
+            let mut renderer = NullRenderer::new(ViewportDimensions {
+                width: 64,
+                height: 64,
+                scale_factor: 1.0,
+            });
+            let _handle = bitmap.bitmap_handle(mc, &mut renderer);
+            {
+                let (data, _) = bitmap.overwrite_cpu_pixels_from_gpu(mc);
+                drop(data);
+            }
+            let data = bitmap.sync(&mut renderer);
+            let mut write = data.borrow_mut(mc);
+            let last = write.last_cpu_access_frame.get();
+            assert_ne!(last, u64::MAX);
+            assert!(cpu_bitmap_frame().saturating_sub(last) < 600);
+            assert_eq!(write.evict_cpu_pixels(last + 600, 600), 64 * 64 * 4);
+            assert!(write.cpu_pixels_evicted);
+        });
+    }
+
+    #[test]
+    fn active_cpu_access_refreshes_cold_eviction_timer() {
+        use super::{BitmapData, cpu_bitmap_frame, note_cpu_bitmap_frame};
+        use gc_arena::{Arena, Rootable};
+        use ruffle_render::backend::{ViewportDimensions, null::NullRenderer};
+        let arena = Arena::<Rootable![BitmapData<'_>]>::new(|mc| BitmapData::new(mc, 64, 64, true, 0));
+        arena.mutate(|mc, bitmap| {
+            let mut renderer = NullRenderer::new(ViewportDimensions {
+                width: 64,
+                height: 64,
+                scale_factor: 1.0,
+            });
+            let _handle = bitmap.bitmap_handle(mc, &mut renderer);
+
+            // sync() refreshes the timestamp.
+            {
+                let data = bitmap.sync(&mut renderer);
+                let mut write = data.borrow_mut(mc);
+                write.last_cpu_access_frame.set(0);
+            }
+            note_cpu_bitmap_frame();
+            {
+                let data = bitmap.sync(&mut renderer);
+                let write = data.borrow();
+                assert_eq!(write.last_cpu_access_frame.get(), cpu_bitmap_frame());
+                assert!(cpu_bitmap_frame() > 0);
+                drop(write);
+                let mut write = data.borrow_mut(mc);
+                assert_eq!(write.evict_cpu_pixels(cpu_bitmap_frame() + 599, 600), 0);
+                assert!(!write.cpu_pixels_evicted);
+            }
+
+            // read_area() refreshes the timestamp through &self.
+            {
+                let data = bitmap.sync(&mut renderer);
+                data.borrow_mut(mc).last_cpu_access_frame.set(0);
+            }
+            note_cpu_bitmap_frame();
+            {
+                let read = bitmap.read_area(PixelRegion::for_whole_size(64, 64), &mut renderer);
+                assert_eq!(read.last_cpu_access_frame.get(), cpu_bitmap_frame());
+                drop(read);
+                let data = bitmap.sync(&mut renderer);
+                let mut write = data.borrow_mut(mc);
+                assert_eq!(write.evict_cpu_pixels(cpu_bitmap_frame() + 599, 600), 0);
+                assert!(!write.cpu_pixels_evicted);
+            }
+
+            // pixels()/pixels_rgba() refresh the timestamp.
+            {
+                let data = bitmap.sync(&mut renderer);
+                data.borrow_mut(mc).last_cpu_access_frame.set(0);
+                note_cpu_bitmap_frame();
+                {
+                    let read = data.borrow();
+                    assert_eq!(read.pixels().len(), 64 * 64);
+                    assert_eq!(read.last_cpu_access_frame.get(), cpu_bitmap_frame());
+                }
+                data.borrow_mut(mc).last_cpu_access_frame.set(0);
+                note_cpu_bitmap_frame();
+                {
+                    let read = data.borrow();
+                    assert_eq!(read.pixels_rgba().len(), 64 * 64 * 4);
+                    assert_eq!(read.last_cpu_access_frame.get(), cpu_bitmap_frame());
+                }
+                let mut write = data.borrow_mut(mc);
+                assert_eq!(write.evict_cpu_pixels(cpu_bitmap_frame() + 599, 600), 0);
+                assert!(!write.cpu_pixels_evicted);
+            }
         });
     }
 

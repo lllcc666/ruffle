@@ -173,15 +173,55 @@ impl GpuLiveAccounting {
             mesh_buf_bytes,
             other_buf_count,
             other_buf_bytes,
+            // Supplied by `breakdown_with`: these come from the pools and the
+            // deferred destroy queues, not from the lock-free counters.
+            pool_idle_bytes: 0,
+            pool_active_bytes: 0,
+            deferred_texture_count: 0,
+            deferred_texture_bytes: 0,
+            deferred_buffer_count: 0,
+            deferred_buffer_bytes: 0,
+            empty_pooled_count: 0,
+            empty_pooled_bytes: 0,
         }
+    }
+
+    /// Snapshot that also reports pool occupancy and the deferred destroy
+    /// queues. Those numbers live outside this type, so the backend collects
+    /// them and hands them over here.
+    pub fn breakdown_with(&self, extras: LiveExtras) -> GpuLiveBreakdown {
+        let mut breakdown = self.breakdown();
+        breakdown.pool_idle_bytes = extras.pool_idle_bytes;
+        breakdown.pool_active_bytes = extras.pool_active_bytes;
+        breakdown.deferred_texture_count = extras.deferred_texture_count;
+        breakdown.deferred_texture_bytes = extras.deferred_texture_bytes;
+        breakdown.deferred_buffer_count = extras.deferred_buffer_count;
+        breakdown.deferred_buffer_bytes = extras.deferred_buffer_bytes;
+        breakdown.empty_pooled_count = extras.empty_pooled_count;
+        breakdown.empty_pooled_bytes = extras.empty_pooled_bytes;
+        breakdown
     }
 }
 
-/// Charges one texture to the accounting until it is dropped.
+/// Bytes that live outside the lock-free counters: pool occupancy and the
+/// deferred destroy queues. Collected once per stats interval, never per frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveExtras {
+    pub pool_idle_bytes: u64,
+    pub pool_active_bytes: u64,
+    pub deferred_texture_count: u64,
+    pub deferred_texture_bytes: u64,
+    pub deferred_buffer_count: u64,
+    pub deferred_buffer_bytes: u64,
+    pub empty_pooled_count: u64,
+    pub empty_pooled_bytes: u64,
+}
+
+/// Charges one texture to the accounting until the allocation is released.
 ///
-/// Stored inside `RetireTarget`, so the existing texture lifecycle is untouched:
-/// when the `Texture` wrapper is finally dropped, this guard drops too and the
-/// live counters go down by exactly the amount they went up.
+/// Stored inside `RetireTarget` and moved into the deferred destroy queue by
+/// `Texture::drop`, so the counters only go down when the GPU texture is really
+/// destroyed - the same rule `BufferCharge` follows for tracked buffers.
 #[derive(Debug)]
 pub struct TextureCharge {
     accounting: std::sync::Arc<GpuLiveAccounting>,
@@ -191,6 +231,12 @@ pub struct TextureCharge {
 }
 
 impl TextureCharge {
+    /// Logical bytes this charge keeps counted, so a resource that reaches
+    /// the deferred queue without a charge can still be sized the same way.
+    pub fn logical_bytes(&self) -> u64 {
+        self.logical
+    }
+
     pub fn new(
         accounting: std::sync::Arc<GpuLiveAccounting>,
         class: TextureClass,
@@ -333,5 +379,37 @@ mod tests {
         let snapshot = accounting.breakdown();
         assert_eq!(snapshot.mesh_buf_count, 0);
         assert_eq!(snapshot.other_buf_count, 0);
+    }
+
+    #[test]
+    fn extras_are_copied_into_the_snapshot() {
+        let accounting = GpuLiveAccounting::new();
+        accounting.add_texture(TextureClass::Bmp, 1024, 1);
+        let extras = LiveExtras {
+            pool_idle_bytes: 11,
+            pool_active_bytes: 22,
+            deferred_texture_count: 3,
+            deferred_texture_bytes: 33,
+            deferred_buffer_count: 4,
+            deferred_buffer_bytes: 44,
+            empty_pooled_count: 5,
+            empty_pooled_bytes: 55,
+        };
+        let snapshot = accounting.breakdown_with(extras);
+        assert_eq!(snapshot.bmp_logical_bytes, 1024);
+        assert_eq!(snapshot.pool_idle_bytes, 11);
+        assert_eq!(snapshot.pool_active_bytes, 22);
+        assert_eq!(snapshot.deferred_texture_count, 3);
+        assert_eq!(snapshot.deferred_texture_bytes, 33);
+        assert_eq!(snapshot.deferred_buffer_count, 4);
+        assert_eq!(snapshot.deferred_buffer_bytes, 44);
+        assert_eq!(snapshot.empty_pooled_count, 5);
+        assert_eq!(snapshot.empty_pooled_bytes, 55);
+        // The plain snapshot leaves the pool/deferred fields empty.
+        let plain = accounting.breakdown();
+        assert_eq!(plain.pool_idle_bytes, 0);
+        assert_eq!(plain.deferred_texture_bytes, 0);
+        assert_eq!(plain.empty_pooled_count, 0);
+        assert_eq!(plain.empty_pooled_bytes, 0);
     }
 }

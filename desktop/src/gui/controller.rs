@@ -158,16 +158,19 @@ impl GuiController {
         no_gui: bool,
         embedded: bool,
     ) -> anyhow::Result<Self> {
-        let (instance, backend) =
-            select_wgpu_backend(preferences.graphics_backends().into(), &window)?;
-        let surface = instance.create_surface(window.clone())?;
-        let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
-            backend,
-            &instance,
-            Some(&surface),
+        let ProbedWgpuBackend {
+            instance,
+            surface,
+            adapter,
+            device,
+            queue,
+            surface_format,
+        } = probe_wgpu_backend(
+            &window,
+            preferences.graphics_backends().into(),
+            graphics_backend_strict_from_env(),
             preferences.graphics_power_preference().into(),
-        ))
-        .map_err(|e| anyhow!(e.to_string()))?;
+        )?;
         let adapter_info = adapter.get_info();
         tracing::info!(
             "Using graphics API {} on {} (type: {:?})",
@@ -175,22 +178,6 @@ impl GuiController {
             adapter_info.name,
             adapter_info.device_type
         );
-        let preferred_formats = [
-            // by egui
-            wgpu::TextureFormat::Rgba8Unorm,
-            wgpu::TextureFormat::Bgra8Unorm,
-        ];
-        let supported_formats = surface.get_capabilities(&adapter).formats;
-        let surface_format = preferred_formats
-            .iter()
-            .find(|format| supported_formats.contains(format))
-            .copied()
-            .unwrap_or_else(|| {
-                supported_formats
-                    .first()
-                    .copied()
-                    .expect("At least one format should be supported")
-            });
         tracing::info!("Using surface format {:?}", surface_format);
         let window_size = window.inner_size();
         let surface_drawable = window_size.width > 0 && window_size.height > 0;
@@ -708,40 +695,185 @@ impl GuiController {
     }
 }
 
-fn select_wgpu_backend(
-    preferred_backends: wgpu::Backends,
+/// Probe order for the automatic (--graphics default / auto) case.
+///
+/// Vulkan comes first: R7 measured it as the lowest-memory backend on Windows
+/// (1.05-1.46 GiB less private memory and 461-611 MiB less working set than
+/// DX12, with no quality loss). DX12 and GL stay behind it so a missing or
+/// broken Vulkan ICD degrades instead of aborting startup.
+#[cfg(windows)]
+const PROBE_ORDER: [wgpu::Backends; 3] = [
+    wgpu::Backends::VULKAN,
+    wgpu::Backends::DX12,
+    wgpu::Backends::GL,
+];
+
+#[cfg(target_vendor = "apple")]
+const PROBE_ORDER: [wgpu::Backends; 2] = [wgpu::Backends::METAL, wgpu::Backends::GL];
+
+#[cfg(all(not(windows), not(target_vendor = "apple")))]
+const PROBE_ORDER: [wgpu::Backends; 2] = [wgpu::Backends::VULKAN, wgpu::Backends::GL];
+
+/// Candidate backends for a preference, in the order they are probed.
+///
+/// A multi-backend preference (default / auto, i.e. wgpu::Backends::PRIMARY) is
+/// reordered to PROBE_ORDER so Vulkan is attempted before DX12. A single
+/// explicit backend keeps the first slot and, unless strict is set, is followed
+/// by the platform's remaining backends as automatic fallbacks.
+pub(crate) fn ordered_wgpu_backends(
+    preferred: wgpu::Backends,
+    strict: bool,
+) -> Vec<wgpu::Backends> {
+    let mut ordered: Vec<wgpu::Backends> = Vec::new();
+    for backend in PROBE_ORDER {
+        if preferred.contains(backend) && !ordered.contains(&backend) {
+            ordered.push(backend);
+        }
+    }
+    if ordered.is_empty() {
+        // A backend this platform's order does not list (for example Metal
+        // requested on Windows) still keeps the user's explicit choice first.
+        ordered.extend(preferred.iter());
+    }
+    if !strict {
+        for backend in PROBE_ORDER {
+            if !ordered.contains(&backend) {
+                ordered.push(backend);
+            }
+        }
+    }
+    ordered
+}
+
+/// MOLEHERO_GRAPHICS_STRICT=1 (or true) pins the probe to the requested backend,
+/// so an A/B run fails loudly instead of silently falling back.
+fn graphics_backend_strict_from_env() -> bool {
+    match std::env::var("MOLEHERO_GRAPHICS_STRICT") {
+        Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+        Err(_) => false,
+    }
+}
+
+/// A backend that survived the whole startup probe.
+struct ProbedWgpuBackend {
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface_format: wgpu::TextureFormat,
+}
+
+/// Probes the candidate backends one at a time and returns the first that can
+/// actually present. A broken Vulkan ICD therefore falls back to DX12/GL
+/// instead of aborting inside create_surface or request_adapter_and_device.
+fn probe_wgpu_backend(
     window: &Arc<Window>,
-) -> anyhow::Result<(wgpu::Instance, wgpu::Backends)> {
-    for backend in preferred_backends.iter() {
-        if let Some(instance) = try_wgpu_backend(backend, window.clone()) {
-            tracing::info!(
-                "Using preferred backend {}",
-                format_list(&get_backend_names(backend), "and")
+    preferred: wgpu::Backends,
+    strict: bool,
+    power_preference: wgpu::PowerPreference,
+) -> anyhow::Result<ProbedWgpuBackend> {
+    let candidates = ordered_wgpu_backends(preferred, strict);
+    let mut failures: Vec<String> = Vec::new();
+    let mut warned = false;
+
+    for backend in candidates {
+        let names = format_list(&get_backend_names(backend), "and");
+        // Backends inside the preference stay "preferred" even when an earlier
+        // one of the same preference failed; anything past it is a fallback.
+        let is_preferred = preferred.contains(backend);
+        if !is_preferred && !warned {
+            warned = true;
+            tracing::warn!(
+                "Preferred backend(s) of {} not available; falling back to any",
+                format_list(&get_backend_names(preferred), "or")
             );
-            return Ok((instance, backend));
+        }
+        match probe_wgpu_backend_once(window, backend, power_preference) {
+            Ok(probed) => {
+                if is_preferred {
+                    tracing::info!("Using preferred backend {names}");
+                } else {
+                    tracing::info!("Using fallback backend {names}");
+                }
+                return Ok(probed);
+            }
+            Err(stage) => {
+                tracing::warn!("Backend {names} unusable ({stage}); trying the next one");
+                failures.push(format!("{names}: {stage}"));
+            }
         }
     }
 
-    tracing::warn!(
-        "Preferred backend(s) of {} not available; falling back to any",
-        format_list(&get_backend_names(preferred_backends), "or")
-    );
-
-    for backend in wgpu::Backends::all() - preferred_backends {
-        if let Some(instance) = try_wgpu_backend(backend, window.clone()) {
-            tracing::info!(
-                "Using fallback backend {}",
-                format_list(&get_backend_names(backend), "and")
-            );
-            return Ok((instance, backend));
-        }
-    }
-
+    let details = if failures.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", failures.join("; "))
+    };
     Err(anyhow!(
-        "No compatible graphics backends of any kind were available"
+        "No compatible graphics backends of any kind were available{details}"
     ))
 }
 
+/// One backend attempt: every step is fallible and mapped to a stage label so
+/// the caller can log exactly where the chain broke.
+fn probe_wgpu_backend_once(
+    window: &Arc<Window>,
+    backend: wgpu::Backends,
+    power_preference: wgpu::PowerPreference,
+) -> Result<ProbedWgpuBackend, String> {
+    // (1) Instance plus adapter enumeration. No surface or device is created for
+    //     a backend the platform cannot even enumerate.
+    let instance = try_wgpu_backend(backend, window.clone())
+        .ok_or_else(|| "adapter enumeration found no adapters".to_string())?;
+
+    // (2) Surface creation; a broken ICD can fail here.
+    let surface = instance
+        .create_surface(window.clone())
+        .map_err(|error| format!("create_surface: {error}"))?;
+
+    // (3) Adapter and device bound to that surface.
+    let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
+        backend,
+        &instance,
+        Some(&surface),
+        power_preference,
+    ))
+    .map_err(|error| format!("request_adapter_and_device: {error}"))?;
+
+    // (4) Surface formats. Never expect() here: an empty list is just another
+    //     reason this backend cannot present.
+    let supported_formats = surface.get_capabilities(&adapter).formats;
+    let surface_format = preferred_surface_format(&supported_formats)
+        .ok_or_else(|| "surface reported no supported formats".to_string())?;
+
+    Ok(ProbedWgpuBackend {
+        instance,
+        surface,
+        adapter,
+        device,
+        queue,
+        surface_format,
+    })
+}
+
+/// egui-compatible surface formats first, then whatever the surface reports.
+fn preferred_surface_format(supported: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
+    const PREFERRED: [wgpu::TextureFormat; 2] = [
+        // by egui
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8Unorm,
+    ];
+    PREFERRED
+        .iter()
+        .find(|format| supported.contains(*format))
+        .copied()
+        .or_else(|| supported.first().copied())
+}
+
+/// Lightweight availability check: creates an instance and enumerates adapters,
+/// but never a surface or a device. Kept for availability probes such as the
+/// preferences dialog's backend list.
 fn try_wgpu_backend(backend: wgpu::Backends, window: Arc<Window>) -> Option<wgpu::Instance> {
     let instance = create_wgpu_instance(
         backend,
@@ -939,4 +1071,91 @@ fn mmap_system_font(path: &Path) -> anyhow::Result<memmap2::Mmap> {
 
     let mmap = mmap.map_err(|e| anyhow!("Failed to mmap font file at {path:?}: {e}"))?;
     Ok(mmap)
+}
+
+#[cfg(test)]
+mod backend_probe_tests {
+    use super::{ordered_wgpu_backends, preferred_surface_format};
+    use wgpu::Backends;
+
+    #[test]
+    fn candidates_never_repeat_a_backend() {
+        for preferred in [
+            Backends::PRIMARY,
+            Backends::all(),
+            Backends::VULKAN,
+            Backends::DX12,
+            Backends::GL,
+            Backends::empty(),
+        ] {
+            for strict in [false, true] {
+                let ordered = ordered_wgpu_backends(preferred, strict);
+                let mut unique = ordered.clone();
+                unique.sort_by_key(|backend| backend.bits());
+                unique.dedup();
+                assert_eq!(unique.len(), ordered.len(), "duplicate in {ordered:?}");
+                assert!(ordered.iter().all(|backend| !backend.is_empty()));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_backend_is_probed_first() {
+        for backend in [Backends::VULKAN, Backends::DX12, Backends::GL] {
+            let ordered = ordered_wgpu_backends(backend, false);
+            assert_eq!(ordered.first().copied(), Some(backend), "got {ordered:?}");
+        }
+    }
+
+    #[test]
+    fn strict_keeps_only_the_requested_backend() {
+        for backend in [Backends::VULKAN, Backends::DX12, Backends::GL] {
+            assert_eq!(ordered_wgpu_backends(backend, true), vec![backend]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_probes_vulkan_then_dx12_then_gl() {
+        assert_eq!(
+            ordered_wgpu_backends(Backends::PRIMARY, false),
+            vec![Backends::VULKAN, Backends::DX12, Backends::GL]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_dx12_stays_first_and_keeps_fallbacks() {
+        assert_eq!(
+            ordered_wgpu_backends(Backends::DX12, false),
+            vec![Backends::DX12, Backends::VULKAN, Backends::GL]
+        );
+        assert_eq!(
+            ordered_wgpu_backends(Backends::DX12, true),
+            vec![Backends::DX12]
+        );
+        // A strict multi-backend preference drops backends outside it.
+        assert_eq!(
+            ordered_wgpu_backends(Backends::PRIMARY, true),
+            vec![Backends::VULKAN, Backends::DX12]
+        );
+    }
+
+    #[test]
+    fn surface_format_prefers_egui_formats_and_never_panics() {
+        use wgpu::TextureFormat;
+        assert_eq!(
+            preferred_surface_format(&[TextureFormat::Bgra8Unorm, TextureFormat::Rgba8Unorm]),
+            Some(TextureFormat::Rgba8Unorm)
+        );
+        assert_eq!(
+            preferred_surface_format(&[TextureFormat::Rgba16Float, TextureFormat::Bgra8Unorm]),
+            Some(TextureFormat::Bgra8Unorm)
+        );
+        assert_eq!(
+            preferred_surface_format(&[TextureFormat::Rgb10a2Unorm]),
+            Some(TextureFormat::Rgb10a2Unorm)
+        );
+        assert_eq!(preferred_surface_format(&[]), None);
+    }
 }

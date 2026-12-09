@@ -8,7 +8,11 @@ const RETESSELLATION_SCALE_THRESHOLD: f32 = 2.0;
 const RETESSELLATION_SCALE_THRESHOLD_INVERSE: f32 = 1.0 / RETESSELLATION_SCALE_THRESHOLD;
 
 /// The maximum number of retessellated shapes to cache per original shape.
-const RETESSELLATION_CACHE_SIZE: usize = 4;
+///
+/// Two entries keep same-frame dual-scale draws (e.g. a shape drawn at both its
+/// timeline scale and a scripted scale) from thrashing, while halving the GPU
+/// mesh memory retained per shape compared to the previous size of four.
+const RETESSELLATION_CACHE_SIZE: usize = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TessellationCache {
@@ -36,7 +40,11 @@ impl TessellationCache {
     ///
     /// If the closest scale is NOT within the retessellation threshold,
     /// then `None` is returned, indicating that the shape should be retessellated at the target scale.
-    pub(crate) fn find_near_and_touch(&mut self, target_scale: f32, frame: u64) -> Option<ShapeHandle> {
+    pub(crate) fn find_near_and_touch(
+        &mut self,
+        target_scale: f32,
+        frame: u64,
+    ) -> Option<ShapeHandle> {
         let mut best_index = None;
         let mut best_deviation = f32::INFINITY;
 
@@ -91,7 +99,9 @@ impl TessellationCache {
         let old_len = self.len;
         let mut kept = 0;
         for i in 0..old_len {
-            if let Some(entry) = self.entries[i].take() && entry.2 >= min_frame {
+            if let Some(entry) = self.entries[i].take()
+                && entry.2 >= min_frame
+            {
                 self.entries[kept] = Some(entry);
                 kept += 1;
             }
@@ -137,15 +147,52 @@ mod tests {
     struct Shape;
     impl ShapeHandleImpl for Shape {}
 
+    fn handle() -> ShapeHandle {
+        ShapeHandle(Arc::new(Shape))
+    }
+
+    /// Asserts the cached scales, in LRU order.
+    fn assert_scales(cache: &TessellationCache, expected: &[f32]) {
+        assert_eq!(cache.len(), expected.len());
+        let actual: Vec<f32> = cache.entries[..cache.len()]
+            .iter()
+            .map(|entry| entry.as_ref().expect("entry").0)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
     #[test]
     fn cold_eviction_preserves_recently_used_scales() {
         let mut cache = TessellationCache::new();
-        cache.insert(1.0, ShapeHandle(Arc::new(Shape)), 1);
-        cache.insert(8.0, ShapeHandle(Arc::new(Shape)), 2);
+        cache.insert(1.0, handle(), 1);
+        cache.insert(8.0, handle(), 2);
+        assert_scales(&cache, &[1.0, 8.0]);
         assert!(cache.find_near_and_touch(1.0, 5).is_some());
         assert_eq!(cache.evict_older_than(4), 1);
         assert_eq!(cache.len(), 1);
         assert!(cache.find_near_and_touch(1.0, 6).is_some());
         assert_eq!(cache.evict_older_than(7), 1);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn insert_evicts_lru_when_the_two_entry_cache_is_full() {
+        assert_eq!(RETESSELLATION_CACHE_SIZE, 2);
+
+        let mut cache = TessellationCache::new();
+        cache.insert(1.0, handle(), 1);
+        cache.insert(2.0, handle(), 2);
+        assert_scales(&cache, &[1.0, 2.0]);
+
+        // A third scale evicts the least recently used entry.
+        cache.insert(4.0, handle(), 3);
+        assert_eq!(cache.len(), 2);
+        assert_scales(&cache, &[2.0, 4.0]);
+
+        // Touching keeps the two most recent scales, which still avoid same-frame thrash.
+        assert!(cache.find_near_and_touch(2.0, 4).is_some());
+        assert_scales(&cache, &[4.0, 2.0]);
+        assert_eq!(cache.evict_older_than(4), 1);
+        assert_scales(&cache, &[2.0]);
     }
 }

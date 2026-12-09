@@ -233,6 +233,9 @@ struct GcRootData<'gc> {
     dynamic_root: DynamicRootSet<'gc>,
 
     post_frame_callbacks: Vec<PostFrameCallback<'gc>>,
+
+    /// Weak handles of `cacheAsBitmap` objects, rotated by cold eviction.
+    bitmap_cache_registry: VecDeque<gc_arena::GcWeak<'gc, crate::display_object::DisplayObjectBase<'gc>>>,
 }
 
 #[derive(Collect)]
@@ -347,6 +350,23 @@ where
     (finished, progressed)
 }
 
+/// Bound how much GC debt a single incremental step may repay.
+///
+/// The historical fixed amount (512 * multiplier) cannot keep up once a large
+/// heap defers millions of units of debt: each step did work, but the debt grew
+/// faster, so cycles slowed down exactly when they were needed most. Raise the
+/// per-step repayment for a real backlog (or sustained pressure); the wall-clock
+/// budget in `MaintenanceBudget::can_gc` and the 64-step cap still bound the
+/// total work per update.
+fn gc_step_debt_limit(pressure: GcPressure, debt: f64) -> f64 {
+    let base = 512.0 * pressure.multiplier();
+    if debt > 32_768.0 || matches!(pressure, GcPressure::Medium | GcPressure::High) {
+        base.max((debt / 16.0).min(16_384.0))
+    } else {
+        base
+    }
+}
+
 // Retain the original deterministic pacing test's 8,000-unit step.
 #[cfg(test)]
 fn collect_gc_incrementally<R>(arena: &mut gc_arena::Arena<R>) -> bool
@@ -432,14 +452,18 @@ impl fmt::Display for GpuLiveLine {
             + gpu.mesh_buf_bytes
             + gpu.other_buf_bytes;
         write!(f,
-            "GPU live: bmp={}(log={:.1}MiB/64k={:.1}MiB) empty={}(log={:.1}MiB/64k={:.1}MiB) pool={}(log={:.1}MiB/al={:.1}MiB) pb_tex={}({:.1}MiB) mesh_buf={}({:.1}MiB) other_buf={}({:.1}MiB) total_log={:.1}MiB total_al={:.1}MiB",
+            "GPU live: bmp={}(log={:.1}MiB/64k={:.1}MiB) empty={}(log={:.1}MiB/64k={:.1}MiB) pool={}(log={:.1}MiB/al={:.1}MiB) pb_tex={}({:.1}MiB) mesh_buf={}({:.1}MiB) other_buf={}({:.1}MiB) total_log={:.1}MiB total_al={:.1}MiB pool_idle_mib={:.1} pool_active_mib={:.1} deferred_tex_count={} deferred_tex_mib={:.1} deferred_buf_count={} deferred_buf_mib={:.1} empty_pool={}({:.1}MiB)",
             gpu.bmp_count, mib(gpu.bmp_logical_bytes), mib(gpu.bmp_aligned_bytes),
             gpu.empty_count, mib(gpu.empty_logical_bytes), mib(gpu.empty_aligned_bytes),
             gpu.pool_count, mib(gpu.pool_logical_bytes), mib(gpu.pool_aligned_bytes),
             gpu.pb_tex_count, mib(gpu.pb_tex_bytes),
             gpu.mesh_buf_count, mib(gpu.mesh_buf_bytes),
             gpu.other_buf_count, mib(gpu.other_buf_bytes),
-            mib(total_log), mib(total_al))
+            mib(total_log), mib(total_al),
+            mib(gpu.pool_idle_bytes), mib(gpu.pool_active_bytes),
+            gpu.deferred_texture_count, mib(gpu.deferred_texture_bytes),
+            gpu.deferred_buffer_count, mib(gpu.deferred_buffer_bytes),
+            gpu.empty_pooled_count, mib(gpu.empty_pooled_bytes))
     }
 }
 
@@ -448,6 +472,7 @@ struct MemoryLedger {
     audio_sounds: Option<usize>,
     gc_objects: usize,
     gc_cycles: u64,
+    gc_debt: u64,
     movies_swept: u64,
     sounds_unloaded: u64,
     process: Option<crate::backend::ui::ProcessMemoryStats>,
@@ -457,6 +482,7 @@ struct MemoryLedger {
     audio_bytes: Option<u64>,
     evicted_shapes: u64,
     evicted_bitmaps: u64,
+    evicted_bitmap_caches: u64,
     evicted_cpu_bitmaps: u64,
     rejects: crate::library::EvictionRejectStats,
     shape_cpu_bytes: u64,
@@ -468,8 +494,9 @@ impl fmt::Display for MemoryLedger {
         let stats = self.render;
         let rejects = self.rejects;
         write!(f,
-            "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable swf_bytes={} bitmap_cpu_bytes={} active_bitmap_bytes={} active_shape_bytes={} audio_bytes={} evicted_shapes={} evicted_bitmaps={} pool_cached_mib={} pool_reserved_mib={} pool_active_mib={} readback_cached_mib={} readback_reserved_mib={} readback_mib={} rust_heap_mib={} rust_heap_peak_mib={} evict_rej_cool={} evict_rej_shape={} evict_rej_shared={} evict_rej_unloaded={} evict_scans={} pool_active_unknown_items={} shape_cpu_bytes={} evicted_cpu_bitmaps={}",
-            self.movies, self.audio_sounds, self.gc_objects, self.gc_cycles, self.movies_swept, self.sounds_unloaded,
+            "Memory stats: movies={} audio_sounds={:?} gc_objects={} gc_cycles={} gc_debt={} movies_swept={} sounds_unloaded={} proc_private_mib={} proc_ws_mib={} gc_total_kib=unavailable swf_bytes={} bitmap_cpu_bytes={} active_bitmap_bytes={} active_shape_bytes={} audio_bytes={} evicted_shapes={} evicted_bitmaps={} pool_cached_mib={} pool_reserved_mib={} pool_active_mib={} readback_cached_mib={} readback_reserved_mib={} readback_mib={} rust_heap_mib={} rust_heap_peak_mib={} evict_rej_cool={} evict_rej_shape={} evict_rej_shared={} evict_rej_unloaded={} evict_scans={} pool_active_unknown_items={} shape_cpu_bytes={} evicted_cpu_bitmaps={} evicted_caches={}",
+            self.movies, self.audio_sounds, self.gc_objects, self.gc_cycles, self.gc_debt,
+            self.movies_swept, self.sounds_unloaded,
             MemoryMib(process.map(|s| s.private_bytes)), MemoryMib(process.map(|s| s.working_set_bytes)),
             self.swf_bytes, self.bitmap_cpu_bytes,
             MemoryBytes(stats.and_then(|s| s.active_bitmap_bytes)), MemoryBytes(stats.and_then(|s| s.active_shape_bytes)),
@@ -483,6 +510,7 @@ impl fmt::Display for MemoryLedger {
             MemoryBytes(stats.map(|s| s.pool_active_unknown_items)),
             self.shape_cpu_bytes,
             self.evicted_cpu_bitmaps,
+            self.evicted_bitmap_caches,
         )
     }
 }
@@ -526,7 +554,7 @@ impl fmt::Display for PrivateVmLine {
         let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
         write!(
             f,
-            "Private VM breakdown: priv={:.1}MiB(regs={}) mapped={:.1}MiB img={:.1}MiB [<1M={:.1} 1-16M={:.1} 16-64M={:.1} >=64M={:.1} top={:.1}MiB]",
+            "Private VM breakdown: priv={:.1}MiB(regs={}) mapped={:.1}MiB img={:.1}MiB [<1M={:.1} 1-16M={:.1} 16-64M={:.1} >=64M={:.1} top={:.1}MiB] large_regs={} huge_regs={} top8=[{}]",
             mib(vm.private_commit_bytes),
             vm.private_region_count,
             mib(vm.mapped_commit_bytes),
@@ -536,6 +564,13 @@ impl fmt::Display for PrivateVmLine {
             mib(vm.large_private_bytes),
             mib(vm.huge_private_bytes),
             mib(vm.top_private_region_bytes),
+            vm.large_private_region_count,
+            vm.huge_private_region_count,
+            vm.top_private_regions_mib
+                .iter()
+                .map(|region| region.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
         )
     }
 }
@@ -620,6 +655,40 @@ impl GcPressure {
     }
 }
 
+#[cfg(test)]
+mod gc_debt_limit_tests {
+    use super::{gc_step_debt_limit, GcPressure};
+
+    #[test]
+    fn gc_step_debt_limit_adapts_to_pressure_and_debt() {
+        // Normal pressure with a small debt keeps the historic base rate.
+        assert_eq!(gc_step_debt_limit(GcPressure::Normal, 1_024.0), 512.0);
+        // A real backlog raises per-step repayment even on Normal pressure.
+        assert_eq!(gc_step_debt_limit(GcPressure::Normal, 65_536.0), 4_096.0);
+        // Sustained pressure always gets at least its multiplier back.
+        assert_eq!(gc_step_debt_limit(GcPressure::Medium, 512.0), 1_024.0);
+        assert_eq!(gc_step_debt_limit(GcPressure::High, 1_024.0), 2_048.0);
+        // The rising rate is capped so one step cannot monopolise a frame.
+        assert_eq!(gc_step_debt_limit(GcPressure::High, 1_000_000.0), 16_384.0);
+        assert_eq!(gc_step_debt_limit(GcPressure::Normal, 1_000_000.0), 16_384.0);
+    }
+
+    #[test]
+    fn sample_gc_pressure_uses_only_the_lightweight_memory_probe() {
+        let source = include_str!("player.rs");
+        // Anchor on the real definition (a newline plus its signature); the
+        // needle written in this test contains a literal backslash-n and cannot
+        // match itself.
+        let body = source
+            .split("\n    fn sample_gc_pressure(&mut self) {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n    fn ").next())
+            .expect("sample_gc_pressure body");
+        assert!(body.contains("process_memory_bytes"), "{body}");
+        assert!(!body.contains("process_memory_stats"), "{body}");
+    }
+}
+
 struct MaintenanceBudget {
     cycle_start: Instant,
     in_tick: bool,
@@ -664,10 +733,38 @@ fn positive_u64_env(name: &str, default: u64) -> u64 {
     player_env(name).and_then(|s| s.parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(default)
 }
 
+/// Conservative cold window for cacheAsBitmap textures, independent of the
+/// window used for shapes/bitmaps. Shrinking it to 600 frames (20s) under
+/// pressure caused eviction pulses and rebuild churn roughly every 20
+/// seconds, so the normal window is doubled and the pressure window is never
+/// shortened below the base window. A base of 0 disables cold release.
+fn cold_bitmap_cache_frames(base_cold_frames: u64, under_pressure: bool) -> u64 {
+    if base_cold_frames == 0 {
+        0
+    } else if under_pressure {
+        base_cold_frames
+    } else {
+        base_cold_frames.saturating_mul(2)
+    }
+}
+
+#[cfg(test)]
+mod cold_bitmap_cache_frames_tests {
+    use super::cold_bitmap_cache_frames;
+
+    #[test]
+    fn bitmap_cache_cold_window_is_conservative() {
+        assert_eq!(cold_bitmap_cache_frames(1800, false), 3600);
+        assert_eq!(cold_bitmap_cache_frames(1800, true), 1800);
+        assert_eq!(cold_bitmap_cache_frames(0, true), 0);
+        assert_eq!(cold_bitmap_cache_frames(0, false), 0);
+    }
+}
+
 #[cfg(test)]
 mod gc_pacing_tests {
     use super::{collect_gc_incrementally, next_profile_window, DiagnosticWindow, GcPressure, MemoryLedger, PlayerBuilder, SlowFrameBreakdown};
-    use crate::backend::ui::ProcessMemoryStats;
+    use crate::backend::ui::{PrivateVmBreakdown, ProcessMemoryStats};
     use crate::library::EvictionRejectStats;
     use ruffle_render::backend::RenderMemoryStats;
     use std::collections::HashMap;
@@ -748,7 +845,7 @@ mod gc_pacing_tests {
     fn memory_ledger_formats_present_and_missing_fields() {
         let mut ledger = MemoryLedger {
             movies: 2, audio_sounds: Some(3), gc_objects: 4, gc_cycles: 5,
-            movies_swept: 6, sounds_unloaded: 7,
+            gc_debt: 17, movies_swept: 6, sounds_unloaded: 7,
             process: Some(ProcessMemoryStats {
                 private_bytes: 2 * 1024 * 1024,
                 working_set_bytes: 3 * 1024 * 1024,
@@ -765,7 +862,7 @@ mod gc_pacing_tests {
                 ..Default::default()
             }),
             audio_bytes: None, evicted_shapes: 10, evicted_bitmaps: 11,
-            evicted_cpu_bitmaps: 16,
+            evicted_bitmap_caches: 17, evicted_cpu_bitmaps: 16,
             rejects: EvictionRejectStats { cooldown: 12, shape_fill: 13, shared_handle: 14, ..Default::default() },
             shape_cpu_bytes: 15,
         };
@@ -776,9 +873,9 @@ mod gc_pacing_tests {
             ("rust_heap_mib", "1.5"), ("rust_heap_peak_mib", "unavailable"),
             ("pool_active_mib", "4.0"), ("readback_mib", "0.5"),
             ("pool_active_unknown_items", "3"), ("audio_bytes", "unavailable"),
-            ("gc_total_kib", "unavailable"), ("evict_rej_cool", "12"),
+            ("gc_total_kib", "unavailable"), ("gc_debt", "17"), ("evict_rej_cool", "12"),
             ("evict_rej_shape", "13"), ("evict_rej_shared", "14"),
-            ("shape_cpu_bytes", "15"), ("evicted_cpu_bitmaps", "16"),
+            ("shape_cpu_bytes", "15"), ("evicted_cpu_bitmaps", "16"), ("evicted_caches", "17"),
         ] {
             assert_eq!(fields.get(key), Some(&value), "{key}");
         }
@@ -813,6 +910,89 @@ mod gc_pacing_tests {
         assert_eq!(fields.get(">256K"), Some(&"3.00MiB(37.5%)"), "{line}");
         assert_eq!(fields.get("32B"), Some(&"1.00MiB(12.5%)"), "{line}");
         assert_eq!(fields.get("total"), Some(&"8.00MiB"), "{line}");
+    }
+
+    #[test]
+    fn gpu_live_line_appends_pool_and_deferred_diagnostics() {
+        let breakdown = ruffle_render::backend::GpuLiveBreakdown {
+            bmp_count: 2,
+            bmp_logical_bytes: 1024 * 1024,
+            bmp_aligned_bytes: 2 * 1024 * 1024,
+            empty_count: 1,
+            empty_logical_bytes: 512 * 1024,
+            empty_aligned_bytes: 1024 * 1024,
+            pool_count: 3,
+            pool_logical_bytes: 3 * 1024 * 1024,
+            pool_aligned_bytes: 4 * 1024 * 1024,
+            pb_tex_count: 1,
+            pb_tex_bytes: 256 * 1024,
+            mesh_buf_count: 4,
+            mesh_buf_bytes: 128 * 1024,
+            other_buf_count: 5,
+            other_buf_bytes: 64 * 1024,
+            pool_idle_bytes: 6 * 1024 * 1024,
+            pool_active_bytes: 1536 * 1024,
+            deferred_texture_count: 7,
+            deferred_texture_bytes: 2 * 1024 * 1024,
+            deferred_buffer_count: 8,
+            deferred_buffer_bytes: 512 * 1024,
+            empty_pooled_count: 9,
+            empty_pooled_bytes: 5 * 1024 * 1024,
+        };
+        let line = super::GpuLiveLine(breakdown).to_string();
+        assert!(line.starts_with("GPU live: "), "{line}");
+        let fields: HashMap<_, _> = line.split_whitespace().filter_map(|part| part.split_once('=')).collect();
+        for (key, value) in [
+            ("pool_idle_mib", "6.0"),
+            ("pool_active_mib", "1.5"),
+            ("deferred_tex_count", "7"),
+            ("deferred_tex_mib", "2.0"),
+            ("deferred_buf_count", "8"),
+            ("deferred_buf_mib", "0.5"),
+            ("empty_pool", "9(5.0MiB)"),
+        ] {
+            assert_eq!(fields.get(key), Some(&value), "{key} in {line}");
+        }
+        // The legacy totals must stay untouched by the appended counters:
+        // log = 1 + 0.5 + 3 + 0.25 + 0.125 + 0.0625 MiB, al = 2 + 1 + 4 + same tails.
+        assert_eq!(fields.get("total_log"), Some(&"4.9MiB"), "{line}");
+        assert_eq!(fields.get("total_al"), Some(&"7.4MiB"), "{line}");
+        let default_line = super::GpuLiveLine(ruffle_render::backend::GpuLiveBreakdown::default()).to_string();
+        assert!(default_line.contains("pool_idle_mib=0.0"), "{default_line}");
+        assert!(default_line.contains("deferred_tex_count=0"), "{default_line}");
+        assert!(default_line.contains("deferred_buf_mib=0.0"), "{default_line}");
+        assert!(default_line.contains("empty_pool=0(0.0MiB)"), "{default_line}");
+    }
+
+    #[test]
+    fn private_vm_line_appends_region_counts_and_top_regions() {
+        let breakdown = PrivateVmBreakdown {
+            private_commit_bytes: 64 * 1024 * 1024,
+            mapped_commit_bytes: 8 * 1024 * 1024,
+            image_commit_bytes: 4 * 1024 * 1024,
+            small_private_bytes: 1024 * 1024,
+            mid_private_bytes: 3 * 1024 * 1024,
+            large_private_bytes: 16 * 1024 * 1024,
+            huge_private_bytes: 44 * 1024 * 1024,
+            top_private_region_bytes: 32 * 1024 * 1024,
+            private_region_count: 9,
+            large_private_region_count: 2,
+            huge_private_region_count: 1,
+            top_private_regions_mib: [32, 12, 4, 3, 1, 0, 0, 0],
+        };
+        let line = super::PrivateVmLine(breakdown).to_string();
+        assert!(line.starts_with("Private VM breakdown: "), "{line}");
+        assert!(line.contains("priv=64.0MiB(regs=9)"), "{line}");
+        assert!(line.contains("large_regs=2"), "{line}");
+        assert!(line.contains("huge_regs=1"), "{line}");
+        assert!(line.contains("top8=[32,12,4,3,1,0,0,0]"), "{line}");
+        let fields: HashMap<_, _> = line.split_whitespace().filter_map(|part| part.split_once('=')).collect();
+        assert_eq!(fields.get("large_regs"), Some(&"2"), "{line}");
+        assert_eq!(fields.get("huge_regs"), Some(&"1"), "{line}");
+        let empty = super::PrivateVmLine(PrivateVmBreakdown::default()).to_string();
+        assert!(empty.contains("large_regs=0"), "{empty}");
+        assert!(empty.contains("huge_regs=0"), "{empty}");
+        assert!(empty.contains("top8=[0,0,0,0,0,0,0,0]"), "{empty}");
     }
 
     #[test]
@@ -946,6 +1126,7 @@ pub struct Player {
     cold_resource_frames: u64,
     evicted_shapes: u64,
     evicted_bitmaps: u64,
+    evicted_bitmap_caches: u64,
     memory_stats_frame_counter: u16,
     gc_cycles: u64,
     movies_swept: u64,
@@ -2687,7 +2868,7 @@ impl Player {
             self.memory_stats_frame_counter = 0;
             self.library_sweep_requested = true;
             if tracing::enabled!(tracing::Level::INFO) {
-                let (movies, gc_objects, swf_bytes, shape_cpu_bytes, rejects) = {
+                let (movies, gc_objects, gc_debt, swf_bytes, shape_cpu_bytes, rejects) = {
                     let arena = self.gc_arena.borrow();
                     let (movies, swf_bytes, shape_cpu_bytes, rejects) = arena.mutate(|mc, root| {
                         let root = root.data.borrow();
@@ -2695,7 +2876,8 @@ impl Player {
                          root.library.estimated_shape_cpu_bytes(mc),
                          root.library.eviction_reject_stats())
                     });
-                    (movies, arena.metrics().total_gc_count(), swf_bytes, shape_cpu_bytes, rejects)
+                    let gc_debt = arena.metrics().allocation_debt().max(0.0) as u64;
+                    (movies, arena.metrics().total_gc_count(), gc_debt, swf_bytes, shape_cpu_bytes, rejects)
                 };
                 let process = self.ui.process_memory_stats();
                 let ledger = MemoryLedger {
@@ -2703,6 +2885,7 @@ impl Player {
                     audio_sounds: self.audio.registered_sound_count(),
                     gc_objects,
                     gc_cycles: self.gc_cycles,
+                    gc_debt,
                     movies_swept: self.movies_swept,
                     sounds_unloaded: self.sounds_unloaded,
                     process,
@@ -2712,6 +2895,7 @@ impl Player {
                     audio_bytes: self.audio.memory_bytes(),
                     evicted_shapes: self.evicted_shapes,
                     evicted_bitmaps: self.evicted_bitmaps,
+                    evicted_bitmap_caches: self.evicted_bitmap_caches,
                     evicted_cpu_bitmaps: crate::bitmap::bitmap_data::evicted_cpu_bitmaps(),
                     rejects,
                     shape_cpu_bytes,
@@ -2775,6 +2959,7 @@ impl Player {
                 renderer: this.renderer.deref_mut(),
                 commands: CommandList::new(),
                 cache_draws: &mut cache_draws,
+                bitmap_cache_registry: &mut gc_root.bitmap_cache_registry,
                 gc_context,
                 library: &mut gc_root.library,
                 ui: this.ui.deref(),
@@ -3176,7 +3361,10 @@ impl Player {
         if self.pressure_sample_time.elapsed() < Duration::from_secs(1) { return; }
         self.pressure_sample_time = Instant::now();
         let objects = self.gc_arena.borrow().metrics().total_gc_count();
-        let private = self.ui.process_memory_stats().map(|stats| stats.private_bytes);
+        // Per-second probe: pressure sampling only needs the private byte count.
+        // The full stats walk (every committed region on Windows) is reserved for
+        // the 1800-frame memory ledger line.
+        let private = self.ui.process_memory_bytes().map(|(private_bytes, _)| private_bytes);
         let growing = self.pressure_sampled && (objects > self.pressure_last_objects
             || matches!((private, self.pressure_last_private), (Some(now), Some(before)) if now > before));
         self.gc_pressure = self.gc_pressure.update(objects, private);
@@ -3198,16 +3386,19 @@ impl Player {
     fn run_incremental_gc(&mut self) {
         self.sample_gc_pressure();
         while self.maintenance.can_gc() {
-            let has_work = {
+            let (has_work, debt) = {
                 let arena = self.gc_arena.borrow();
-                arena.metrics().allocation_debt() > 0.0
-                    || (arena.metrics().total_gc_count() == 0
-                        && arena.collection_phase() == gc_arena::arena::CollectionPhase::Sweeping)
+                let metrics = arena.metrics();
+                let debt = metrics.allocation_debt();
+                (debt > 0.0
+                    || (metrics.total_gc_count() == 0
+                        && arena.collection_phase() == gc_arena::arena::CollectionPhase::Sweeping),
+                    debt)
             };
             if !has_work { break; }
             let started = Instant::now();
             let (finished, progressed) = collect_gc_step(
-                &mut self.gc_arena.borrow_mut(), 512.0 * self.gc_pressure.multiplier(),
+                &mut self.gc_arena.borrow_mut(), gc_step_debt_limit(self.gc_pressure, debt),
             );
             let elapsed = started.elapsed();
             self.maintenance.gc_used += elapsed;
@@ -3254,16 +3445,57 @@ impl Player {
                 });
                 let under_pressure = over_budget || self.gc_pressure == GcPressure::High;
                 let cold_frames = if under_pressure { self.cold_resource_frames.min(600) } else { self.cold_resource_frames };
-                // Under pressure scan four times as many cold resources per step,
-                // and let the library force the bitmap channel so cold bitmaps are
-                // no longer stuck behind the shape pass.
+                // cacheAsBitmap textures use their own conservative window
+                // (3600 frames idle normally, 1800 under pressure), never the
+                // 600-frame pressure window above.
+                let bitmap_cache_cold_frames = cold_bitmap_cache_frames(self.cold_resource_frames, under_pressure);
+                // Under pressure scan four times as many cold resources per step.
+                // The library advances its graphic and bitmap channels
+                // independently, so cold bitmaps are no longer stuck behind
+                // the shape pass (or vice versa).
                 let max_items = if under_pressure { 64 } else { 16 };
+                let bitmap_cache_max_items = if under_pressure { 16 } else { 8 };
                 let frame = self.resource_frame;
-                let (shapes, bitmaps) = self.enter_arena_mut(|mc, root, _| {
-                    root.library.evict_cold_resources_step(mc, frame, cold_frames, max_items, under_pressure)
+                let (shapes, bitmaps, evicted_caches) = self.enter_arena_mut(|mc, root, _player| {
+                    let (shapes, bitmaps) = root
+                        .library
+                        .evict_cold_resources_step(mc, frame, cold_frames, max_items, under_pressure);
+                    // Cold cacheAsBitmap textures: rotate through the weak
+                    // registry under the conservative window above and a
+                    // small per-step cap (bounded by the queue length, so a
+                    // short queue is never rescanned within one step). An
+                    // evicted cache is deregistered (tracked = false) and
+                    // drops out of the registry; the next render that
+                    // rebuilds its texture re-registers it. Only Keep
+                    // entries are requeued.
+                    let mut evicted_caches = 0u64;
+                    if bitmap_cache_cold_frames > 0 {
+                        let min_frame = crate::bitmap::bitmap_data::cpu_bitmap_frame()
+                            .saturating_sub(bitmap_cache_cold_frames);
+                        let scan_cap = bitmap_cache_max_items.min(root.bitmap_cache_registry.len());
+                        for _ in 0..scan_cap {
+                            let Some(weak) = root.bitmap_cache_registry.pop_front() else {
+                                break;
+                            };
+                            let Some(base) = weak.upgrade(mc) else {
+                                continue;
+                            };
+                            match base.evict_cold_bitmap_cache(mc, min_frame) {
+                                crate::display_object::BitmapCacheEvictResult::NoCache => {}
+                                crate::display_object::BitmapCacheEvictResult::Keep => {
+                                    root.bitmap_cache_registry.push_back(weak)
+                                }
+                                crate::display_object::BitmapCacheEvictResult::Evicted => {
+                                    evicted_caches += 1;
+                                }
+                            }
+                        }
+                    }
+                    (shapes, bitmaps, evicted_caches)
                 });
                 self.evicted_shapes = self.evicted_shapes.saturating_add(shapes as u64);
                 self.evicted_bitmaps = self.evicted_bitmaps.saturating_add(bitmaps as u64);
+                self.evicted_bitmap_caches = self.evicted_bitmap_caches.saturating_add(evicted_caches);
                 3
             }
         };
@@ -3868,6 +4100,7 @@ impl PlayerBuilder {
             orphan_manager: OrphanManager::default(),
             dynamic_root: DynamicRootSet::new(gc_context),
             post_frame_callbacks: Vec::new(),
+            bitmap_cache_registry: VecDeque::new(),
         };
 
         GcRoot {
@@ -3956,6 +4189,7 @@ impl PlayerBuilder {
                 cold_resource_frames: positive_u64_env("MOLEHERO_COLD_RESOURCE_FRAMES", 1800),
                 evicted_shapes: 0,
                 evicted_bitmaps: 0,
+                evicted_bitmap_caches: 0,
                 memory_stats_frame_counter: 0,
                 gc_cycles: 0,
                 movies_swept: 0,

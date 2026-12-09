@@ -72,7 +72,6 @@ pub struct DictionaryObjectData<'gc> {
 struct WeakKeyQueue<'gc> {
     order: VecDeque<WeakObjectKey<'gc>>,
     keys: HashSet<WeakObjectKey<'gc>>,
-    reclaimable: VecDeque<WeakObjectKey<'gc>>,
 }
 
 impl<'gc> DictionaryObject<'gc> {
@@ -97,13 +96,16 @@ impl<'gc> DictionaryObject<'gc> {
         for _ in 0..count {
             let key = pending.order.pop_front().expect("bounded by queue length");
             let dynamic_key = DynamicKey::WeakObject(key);
-            if let Some(property) = values.get_mut(&dynamic_key) {
+            if values.contains_key(&dynamic_key) {
                 if key.0.upgrade(mc).is_some() {
                     pending.order.push_back(key);
                     continue;
                 }
-                property.value = Value::Undefined;
-                pending.reclaimable.push_back(key);
+                // Remove the dead entry outright instead of leaving an
+                // Undefined tombstone value occupying the bucket. HashTable
+                // removal tombstones the slot without moving other entries,
+                // so real-index enumeration cursors stay valid.
+                values.remove(&dynamic_key);
             }
             pending.keys.remove(&key);
         }
@@ -140,22 +142,6 @@ impl<'gc> DictionaryObject<'gc> {
             if let Some(property) = values.get_mut(&key) {
                 property.value = value;
             } else {
-                if values.is_full() {
-                    values.reset_enumeration();
-                    for _ in 0..32 {
-                        let Some(dead) = pending.reclaimable.pop_front() else {
-                            break;
-                        };
-                        values.remove(&DynamicKey::WeakObject(dead));
-                    }
-                } else {
-                    for _ in 0..pending.reclaimable.len().min(32) {
-                        let dead = pending.reclaimable.pop_front().expect("bounded by queue length");
-                        if values.contains_key(&DynamicKey::WeakObject(dead)) {
-                            pending.reclaimable.push_back(dead);
-                        }
-                    }
-                }
                 values.insert(key, value);
             }
             let writes = self.0.weak_writes.get() + 1;
@@ -311,11 +297,10 @@ mod tests {
             assert_eq!(dictionary.sweep_dead_weak_keys_step(mc, 10), 10);
             let base = dictionary.base();
             let values = base.values();
-            let cleared = root.keys.iter().filter(|key| {
-                values.get(&DynamicKey::WeakObject(WeakObjectKey(**key)))
-                    .is_some_and(|entry| matches!(entry.value, Value::Undefined))
+            let removed = root.keys.iter().filter(|key| {
+                values.get(&DynamicKey::WeakObject(WeakObjectKey(**key))).is_none()
             }).count();
-            assert_eq!(cleared, 6);
+            assert_eq!(removed, 6);
         });
         arena.finish_cycle();
         arena.mutate(|mc, root| {
@@ -337,22 +322,98 @@ mod tests {
         });
         arena.mutate_root(|mc, root| {
             let dictionary = root.dictionary.unwrap();
-            let base = dictionary.base();
-            let mut values = base.values_mut(mc);
-            for key in root.keys.iter().skip(4) {
-                values.remove(&DynamicKey::WeakObject(WeakObjectKey(*key)));
-            }
-            drop(values);
-            assert_eq!(dictionary.0.weak_pending.borrow().reclaimable.len(), 126);
+            // Sweeps removed every dead entry outright; only the four live
+            // keys remain in the map.
+            assert_eq!(dictionary.base().values().len(), 4);
             let name = QName::new(Namespace::any(), AvmString::new_utf8(mc, "Test"));
             let class = Class::custom_new(name, None, None, Box::new([]), mc);
             let vtable = VTable::empty(mc);
             for _ in 0..4 {
                 let key = ScriptObject::custom_object(mc, class, None, vtable);
-                dictionary.set_property_by_object(key, Value::Undefined, mc);
+                dictionary.set_property_by_object(key, Value::Integer(3), mc);
                 root.live_keys.push(key);
             }
-            assert!(dictionary.0.weak_pending.borrow().reclaimable.is_empty());
+            assert_eq!(dictionary.base().values().len(), 8);
+            assert_eq!(dictionary.0.weak_pending.borrow().order.len(), 8);
+        });
+    }
+
+    #[test]
+    fn sweep_removes_dead_entries_without_breaking_enumeration() {
+        #[derive(Collect)]
+        #[collect(no_drop)]
+        struct EnumRoot<'gc> {
+            dictionary: Option<DictionaryObject<'gc>>,
+            live_keys: Vec<Object<'gc>>,
+            dead_keys: Vec<WeakObject<'gc>>,
+        }
+
+        let mut arena = Arena::<Rootable![EnumRoot<'_>]>::new(|_| EnumRoot {
+            dictionary: None,
+            live_keys: Vec::new(),
+            dead_keys: Vec::new(),
+        });
+        arena.mutate_root(|mc, root| {
+            let name = QName::new(Namespace::any(), AvmString::new_utf8(mc, "Test"));
+            let class = Class::custom_new(name, None, None, Box::new([]), mc);
+            let vtable = VTable::empty(mc);
+            let dictionary = DictionaryObject(Gc::new(mc, DictionaryObjectData {
+                base: ScriptObjectData::custom_new(class, None, vtable),
+                weak_keys: Cell::new(false), weak_writes: Cell::new(0),
+                weak_pending: RefLock::new(WeakKeyQueue::default()),
+            }));
+            dictionary.init_weak_keys(mc);
+            for i in 0..8 {
+                let key = ScriptObject::custom_object(mc, class, None, vtable);
+                dictionary.set_property_by_object(key, Value::Integer(i), mc);
+                if matches!(i, 0 | 2 | 5) {
+                    root.live_keys.push(key);
+                } else {
+                    root.dead_keys.push(key.downgrade());
+                }
+            }
+            assert_eq!(dictionary.base().values().len(), 8);
+            root.dictionary = Some(dictionary);
+        });
+        arena.finish_cycle();
+        arena.mutate(|mc, root| {
+            let dictionary = root.dictionary.unwrap();
+            let mut seen = std::collections::HashSet::new();
+            let first = {
+                let base = dictionary.base();
+                let values = base.values();
+                let first = values.next(0).expect("at least one enumerant");
+                if let Some(DynamicKey::WeakObject(key)) = values.key_at(first).copied()
+                    && key.0.upgrade(mc).is_some()
+                {
+                    seen.insert(key);
+                }
+                first
+            };
+            assert_eq!(dictionary.sweep_dead_weak_keys_step(mc, 100), 8);
+            let base = dictionary.base();
+            let values = base.values();
+            assert_eq!(values.len(), 3);
+            for dead in &root.dead_keys {
+                assert!(dead.upgrade(mc).is_none());
+                assert!(
+                    values
+                        .get(&DynamicKey::WeakObject(WeakObjectKey(*dead)))
+                        .is_none()
+                );
+            }
+            // Continuing the pre-sweep enumeration yields each remaining
+            // live key exactly once.
+            let mut index = first;
+            while let Some(next_index) = values.next(index) {
+                index = next_index;
+                if let Some(DynamicKey::WeakObject(key)) = values.key_at(index).copied()
+                    && key.0.upgrade(mc).is_some()
+                {
+                    assert!(seen.insert(key), "live key enumerated twice");
+                }
+            }
+            assert_eq!(seen.len(), root.live_keys.len());
         });
     }
 }

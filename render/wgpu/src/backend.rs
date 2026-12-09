@@ -1,5 +1,7 @@
 use crate::buffer_builder::BufferBuilder;
-use crate::buffer_pool::{BufferPool, TexturePool, MAX_CACHED_READBACK_BYTES};
+use crate::buffer_pool::{
+    BufferPool, TexturePool, TexturePoolLimits, MAX_CACHED_READBACK_BYTES,
+};
 use crate::context3d::WgpuContext3D;
 use crate::filters::FilterSource;
 use crate::mesh::{CommonGradient, DrawType, Mesh, PendingDraw, as_mesh};
@@ -39,6 +41,23 @@ use swf::Color;
 use tracing::instrument;
 use wgpu::SubmissionIndex;
 use wgpu_profiler::{GpuProfiler, GpuProfilerSettings};
+
+/// How many submitted frames pass between opt-in `MOLEHERO_GPU_REPORT` summaries.
+const GPU_REPORT_INTERVAL_FRAMES: u64 = 1800;
+
+/// `MOLEHERO_GPU_REPORT=1` (or `true`) enables the periodic wgpu memory report.
+///
+/// The environment is read exactly once; with the variable unset every frame
+/// only pays a `OnceLock` load and a bool test.
+fn gpu_report_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("MOLEHERO_GPU_REPORT").is_ok_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true")
+        })
+    })
+}
 
 #[cfg(not(target_family = "wasm"))]
 type FrameInstant = std::time::Instant;
@@ -152,6 +171,8 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
     profiler: GpuProfiler,
+    /// Frames submitted since start-up; only used by the opt-in GPU report.
+    gpu_report_frames: u64,
     #[cfg(test)]
     force_fresh_offscreen: bool,
 }
@@ -352,7 +373,15 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         #[cfg(not(feature = "profile-with-tracy"))]
         let profiler = GpuProfiler::new(&descriptors.device, profiler_settings)?;
 
-        let texture_pool = TexturePool::new();
+        // Vulkan keeps large idle textures resident far longer than DX12 and the
+        // R7 measurements showed 16-64 MiB steady-state frames parked on the idle
+        // cache. Tighten *only* the idle bounds there; DX12 keeps the validated
+        // 32 MiB / 90 frames, and MAX_CACHED_TEXTURE_BYTES stays at 128 MiB.
+        let texture_pool = if descriptors.adapter.get_info().backend == wgpu::Backend::Vulkan {
+            TexturePool::new_with_limits(TexturePoolLimits::vulkan())
+        } else {
+            TexturePool::new()
+        };
         let offscreen_texture_pool = texture_pool.with_shared_budget();
 
         // Clone before the struct literal consumes `descriptors`.
@@ -373,9 +402,53 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             chunk_buffers,
             active_frame,
             profiler,
+            gpu_report_frames: 0,
             #[cfg(test)]
             force_fresh_offscreen: false,
         })
+    }
+
+    /// Opt-in, low-frequency GPU memory summary. A no-op unless
+    /// `MOLEHERO_GPU_REPORT=1` was set when the process started.
+    fn maybe_report_gpu_memory(&mut self) {
+        if !gpu_report_enabled() {
+            return;
+        }
+        self.gpu_report_frames = self.gpu_report_frames.wrapping_add(1);
+        if self.gpu_report_frames % GPU_REPORT_INTERVAL_FRAMES != 0 {
+            return;
+        }
+        let (pool_idle_bytes, pool_reserved_bytes) = self.texture_pool.memory_stats();
+        let (deferred_texture_count, deferred_texture_bytes) =
+            self.descriptors.deferred_destroys.deferred_snapshot();
+        let (deferred_buffer_count, deferred_buffer_bytes) =
+            self.descriptors.deferred_destroy_buffers.deferred_snapshot();
+        let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            "GPU report @{} frames: pool_idle={:.1}MiB pool_reserved={:.1}MiB deferred_tex={}({:.1}MiB) deferred_buf={}({:.1}MiB)",
+            self.gpu_report_frames,
+            mib(pool_idle_bytes),
+            mib(pool_reserved_bytes),
+            deferred_texture_count,
+            mib(deferred_texture_bytes),
+            deferred_buffer_count,
+            mib(deferred_buffer_bytes),
+        );
+        self.log_gpu_report();
+    }
+
+    /// wgpu's own report lists every live resource, so only the head of it is
+    /// logged; the numbers above are the ones that matter for the ledger.
+    #[cfg(not(target_family = "wasm"))]
+    fn log_gpu_report(&self) {
+        let report = format!("{:?}", self.descriptors.wgpu_instance.generate_report());
+        let summary: String = report.chars().take(600).collect();
+        tracing::info!("GPU report detail: {summary}");
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn log_gpu_report(&self) {
+        tracing::info!("GPU report detail: unavailable on this target");
     }
 
     fn register_shape_internal(
@@ -741,7 +814,26 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
     #[instrument(level = "debug", skip_all)]
     fn gpu_live_breakdown(&self) -> Option<ruffle_render::backend::GpuLiveBreakdown> {
-        Some(self.live.breakdown())
+        let (pool_idle_bytes, _pool_reserved_bytes) = self.texture_pool.memory_stats();
+        let (pool_active_bytes, _pool_active_unknown_items) = self.texture_pool.active_stats();
+        // Resources whose owner is gone but whose allocation is still committed
+        // belong in the live ledger, exactly like the resources still in use.
+        let (deferred_texture_count, deferred_texture_bytes) =
+            self.descriptors.deferred_destroys.deferred_snapshot();
+        let (deferred_buffer_count, deferred_buffer_bytes) =
+            self.descriptors.deferred_destroy_buffers.deferred_snapshot();
+        let (empty_pooled_count, empty_pooled_bytes) =
+            self.descriptors.deferred_destroys.reusable_snapshot();
+        Some(self.live.breakdown_with(crate::live::LiveExtras {
+            pool_idle_bytes,
+            pool_active_bytes,
+            deferred_texture_count,
+            deferred_texture_bytes,
+            deferred_buffer_count,
+            deferred_buffer_bytes,
+            empty_pooled_count,
+            empty_pooled_bytes,
+        }))
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -933,6 +1025,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             .expect("Frame should end successfully");
         let timestamp_period = self.descriptors.queue.get_timestamp_period();
         self.profiler.process_finished_frame(timestamp_period);
+        self.maybe_report_gpu_memory();
 
     }
 
@@ -1515,15 +1608,18 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             crate::RetireTarget::destroy_only(queue)
         };
 
-        let (texture, reused) = match self
+        let (texture, reused, recycled_charge) = match self
             .descriptors
             .deferred_destroys
             .take_reusable_empty(width, height)
         {
-            Some(texture) => {
+            Some(entry) => {
                 self.active_frame.breakdown.tex_empty_hit =
                     self.active_frame.breakdown.tex_empty_hit.saturating_add(1);
-                (texture, true)
+                // The pooled texture still holds the charge it was retired with;
+                // carrying it over keeps the ledger from counting these bytes twice.
+                let (texture, charge) = entry.into_parts();
+                (texture, true, charge)
             }
             None => {
                 self.active_frame.breakdown.tex_empty_miss =
@@ -1550,7 +1646,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     .breakdown
                     .texture_creates
                     .saturating_add(1);
-                (texture, false)
+                (texture, false, None)
             }
         };
         let view = texture.create_view(&Default::default());
@@ -1578,13 +1674,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 },
             );
         }
-        Ok(BitmapHandle(Arc::new(Texture {
-            retire: Some(retire.with_charge(Arc::new(crate::live::TextureCharge::new(
+        // A reused texture brings its charge back; a fresh one needs a new charge.
+        let charge = recycled_charge.unwrap_or_else(|| {
+            Arc::new(crate::live::TextureCharge::new(
                 Arc::clone(&self.live),
                 crate::live::TextureClass::Empty,
                 bytes,
                 1,
-            )))),
+            ))
+        });
+        Ok(BitmapHandle(Arc::new(Texture {
+            retire: Some(retire.with_charge(charge)),
             _memory_charge: Some(crate::MemoryCharge::new(&self.active_bitmap_bytes, bytes)),
             view,
             texture,

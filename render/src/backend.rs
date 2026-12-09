@@ -126,6 +126,24 @@ pub struct GpuLiveBreakdown {
     pub mesh_buf_bytes: u64,
     pub other_buf_count: u64,
     pub other_buf_bytes: u64,
+    /// Idle bytes still cached by the texture pool. Cached textures are live GPU
+    /// allocations even though no draw references them, so they explain part of
+    /// the private-commit floor that `pool_cached_mib` only hints at.
+    pub pool_idle_bytes: u64,
+    /// Bytes of textures currently checked out of the pool.
+    pub pool_active_bytes: u64,
+    /// Textures dropped by their last owner but still waiting out the deferred
+    /// destroy delay. Their bytes are committed and must keep being counted.
+    pub deferred_texture_count: u64,
+    pub deferred_texture_bytes: u64,
+    /// Buffers in the same deferred destroy queue, with the same semantics.
+    pub deferred_buffer_count: u64,
+    pub deferred_buffer_bytes: u64,
+    /// Empty textures currently pooled for reuse by the deferred destroy
+    /// queue. These allocations stay committed but serve no draw, so they
+    /// split the `empty=` live total into in-use handles versus idle pool.
+    pub empty_pooled_count: u64,
+    pub empty_pooled_bytes: u64,
 }
 
 pub trait RenderBackend: Any {

@@ -1467,10 +1467,14 @@ pub fn draw<'gc>(
     transform_stack.push(&transform);
 
     let mut cache_draws = vec![];
+    // Bitmap caching is disabled below, so registrations never fire; the
+    // scratch registry is simply dropped.
+    let mut bitmap_cache_registry = std::collections::VecDeque::new();
     let mut render_context = RenderContext {
         renderer: context.renderer,
         commands: CommandList::new(),
         cache_draws: &mut cache_draws,
+        bitmap_cache_registry: &mut bitmap_cache_registry,
         gc_context: context.gc_context,
         library: context.library,
         ui: context.ui,

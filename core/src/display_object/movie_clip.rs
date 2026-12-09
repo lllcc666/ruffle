@@ -1730,7 +1730,7 @@ impl<'gc> MovieClip<'gc> {
         // tags. The rest of the goto machinery can handle the side effects of
         // a half-executed loop.
         if self.0.loop_queued() {
-            self.0.queued_tags.borrow_mut().clear();
+            std::mem::take(&mut *self.0.queued_tags.borrow_mut());
         }
 
         if is_implicit {
@@ -3610,9 +3610,17 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         reader: &mut SwfStream<'a>,
         version: u8,
     ) -> Result<(), Error> {
+        // `decode_tags` narrows the reader to this tag's body, so this slice is exactly the
+        // `DefineShape` payload and re-parses bit-identically on demand.
+        let tag_body = reader.get_ref();
         let swf_shape = reader.read_define_shape(version)?;
         let id = swf_shape.id;
-        let graphic = Graphic::from_swf_tag(context, swf_shape, self.movie());
+        let source = self.swf_data.to_unbounded_subslice(tag_body);
+        let graphic = if source.is_empty() {
+            Graphic::from_swf_tag(context, swf_shape, self.movie())
+        } else {
+            Graphic::from_swf_tag_with_source(context, swf_shape, self.movie(), source, version)
+        };
         self.library_mut(context)
             .register_character(id, Character::Graphic(graphic));
         Ok(())

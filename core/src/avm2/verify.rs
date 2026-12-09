@@ -519,6 +519,9 @@ pub fn verify_method<'gc>(
         jump_targets,
     )?;
 
+    verified_code.shrink_to_fit();
+    new_exceptions.shrink_to_fit();
+
     Ok(VerifiedMethodInfo {
         parsed_code: verified_code,
         exceptions: new_exceptions,

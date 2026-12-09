@@ -96,6 +96,44 @@ const MAX_GLOBALS_KEYS: usize = 128;
 const MAX_IDLE_FRAMES: u64 = 90;
 /// Readback buffers are short-lived; age them out faster than textures.
 pub(crate) const MAX_READBACK_IDLE_FRAMES: u64 = 30;
+/// Vulkan idle-cache bounds: 16 MiB of idle logical bytes, aged out at 30 frames.
+const VULKAN_MAX_IDLE_TEXTURE_BYTES: u64 = 16 * 1024 * 1024;
+const VULKAN_MAX_IDLE_FRAMES: u64 = 30;
+
+/// Idle-cache bounds for one texture pool.
+///
+/// The defaults are the DX12 numbers earlier rounds were validated against:
+/// 32 MiB of idle logical bytes and 90 idle frames. Vulkan holds 16-64 MiB
+/// steady-state textures in the idle cache for the whole 90-frame window, so
+/// `vulkan()` tightens both bounds without touching `MAX_CACHED_TEXTURE_BYTES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TexturePoolLimits {
+    /// Idle logical bytes kept cached across every pool of one renderer.
+    pub max_idle_bytes: u64,
+    /// Frames an idle entry may stay cached before it is destroyed.
+    pub max_idle_frames: u64,
+}
+
+impl Default for TexturePoolLimits {
+    fn default() -> Self {
+        Self {
+            max_idle_bytes: MAX_IDLE_TEXTURE_BYTES,
+            max_idle_frames: MAX_IDLE_FRAMES,
+        }
+    }
+}
+
+impl TexturePoolLimits {
+    /// Vulkan ages idle textures out at 30 frames and caps idle bytes at 16 MiB.
+    /// This only bounds what is kept *idle*: the 128 MiB hard cache cap and the
+    /// per-frame allocation limits are unchanged.
+    pub(crate) const fn vulkan() -> Self {
+        Self {
+            max_idle_bytes: VULKAN_MAX_IDLE_TEXTURE_BYTES,
+            max_idle_frames: VULKAN_MAX_IDLE_FRAMES,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct TextureCacheBudget {
@@ -183,6 +221,60 @@ fn evict_idle_textures(
     }
 }
 
+/// Drops the oldest idle entries until the shared budget is back under
+/// `max_idle_bytes`, releasing each entry's cached charge as it goes.
+///
+/// Generic over the pooled item so the budget arithmetic can be unit-tested
+/// without a GPU device; `destroy` releases the backend allocation eagerly.
+fn trim_idle_bytes<Type>(
+    pools: &[Arc<BufferPool<Type, AlwaysCompatible>>],
+    budget: &Arc<Mutex<TextureCacheBudget>>,
+    enabled: &Arc<AtomicBool>,
+    max_idle_bytes: u64,
+    expired: &mut Vec<(Type, AlwaysCompatible)>,
+    destroy: impl Fn(&Type),
+) {
+    let Some(mut shared) = lock_cache(budget, enabled) else {
+        return;
+    };
+    while shared.cached_bytes > max_idle_bytes {
+        let mut oldest: Option<(u64, usize, usize)> = None;
+        for (pool_index, pool) in pools.iter().enumerate() {
+            let frame = pool.available.frame.load(Ordering::Relaxed);
+            let Some(available) = lock_cache(&pool.available.available, enabled) else { break };
+            for (index, idle) in available.iter().enumerate() {
+                let age = frame.wrapping_sub(idle.returned_at);
+                if oldest.is_none_or(|(previous, _, _)| age > previous) {
+                    oldest = Some((age, pool_index, index));
+                }
+            }
+        }
+        if !enabled.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some((age, pool_index, index)) = oldest else { break };
+        let pool = &pools[pool_index];
+        let Some(mut available) = lock_cache(&pool.available.available, enabled) else {
+            break;
+        };
+        let item = available.remove(index).item;
+        let bytes = pool
+            .available
+            .budget
+            .as_ref()
+            .and_then(|charge| charge.bytes_for(&item));
+        if age >= 2 {
+            destroy(&item.0);
+        } else {
+            expired.push(item);
+        }
+        if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, enabled)) {
+            disable_cache(enabled, "invalid cached texture charge");
+            break;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TexturePool {
     pools: Arc<
@@ -195,6 +287,7 @@ pub struct TexturePool {
     >,
     globals_cache: LruCache<GlobalsKey, Arc<Globals>>,
     budget: Arc<Mutex<TextureCacheBudget>>,
+    limits: TexturePoolLimits,
     enabled: Arc<AtomicBool>,
     active: Arc<ActiveCounters>,
     streamed_surfaces: u64,
@@ -217,12 +310,38 @@ impl TexturePool {
     }
 
     fn with_budget(budget: Arc<Mutex<TextureCacheBudget>>) -> Self {
+        Self::with_budget_and_limits(budget, TexturePoolLimits::default())
+    }
+
+    /// Pool whose idle cache is bounded by `limits` instead of the defaults.
+    pub(crate) fn new_with_limits(limits: TexturePoolLimits) -> Self {
+        Self::with_budget_and_limits(
+            Arc::new(Mutex::new(TextureCacheBudget {
+                cached_bytes: 0,
+                reserved_bytes: 0,
+                max_bytes: MAX_CACHED_TEXTURE_BYTES,
+            })),
+            limits,
+        )
+    }
+
+    /// Idle-cache bounds this pool - and every pool sharing its budget - uses.
+    #[cfg(test)]
+    pub(crate) fn limits(&self) -> TexturePoolLimits {
+        self.limits
+    }
+
+    fn with_budget_and_limits(
+        budget: Arc<Mutex<TextureCacheBudget>>,
+        limits: TexturePoolLimits,
+    ) -> Self {
         Self {
             pools: Arc::new(Mutex::new(LruCache::new(
                 NonZeroUsize::new(MAX_TEXTURE_KEYS).unwrap(),
             ))),
             globals_cache: LruCache::new(NonZeroUsize::new(MAX_GLOBALS_KEYS).unwrap()),
             budget,
+            limits,
             enabled: Arc::new(AtomicBool::new(true)),
             active: Arc::new(ActiveCounters::default()),
             streamed_surfaces: 0,
@@ -255,6 +374,7 @@ impl TexturePool {
             pools: Arc::clone(&self.pools),
             globals_cache: LruCache::new(NonZeroUsize::new(MAX_GLOBALS_KEYS).unwrap()),
             budget: Arc::clone(&self.budget),
+            limits: self.limits,
             enabled: Arc::clone(&self.enabled),
             active: Arc::clone(&self.active),
             streamed_surfaces: 0,
@@ -275,44 +395,23 @@ impl TexturePool {
             guard.iter().map(|(_, pool)| Arc::clone(pool)).collect()
         };
         let mut expired = Vec::new();
+        let idle_frames = self.limits.max_idle_frames;
         for pool in &pools {
-            for ((texture, _view), _description) in pool.available.advance_frame(MAX_IDLE_FRAMES) {
+            for ((texture, _view), _description) in pool.available.advance_frame(idle_frames) {
                 // These entries left the pool only because they sat idle for at
-                // least MAX_IDLE_FRAMES frames; destroying them is safe and lets
+                // least `idle_frames` frames; destroying them is safe and lets
                 // the DX12 allocator return the committed block.
                 texture.destroy();
             }
         }
-        if let Some(mut shared) = lock_cache(&self.budget, &self.enabled) {
-            while shared.cached_bytes > MAX_IDLE_TEXTURE_BYTES {
-                let mut oldest: Option<(u64, usize, usize)> = None;
-                for (pool_index, pool) in pools.iter().enumerate() {
-                    let frame = pool.available.frame.load(Ordering::Relaxed);
-                    let Some(available) = lock_cache(&pool.available.available, &self.enabled) else { break };
-                    for (index, idle) in available.iter().enumerate() {
-                        let age = frame.wrapping_sub(idle.returned_at);
-                        if oldest.is_none_or(|(previous, _, _)| age > previous) {
-                            oldest = Some((age, pool_index, index));
-                        }
-                    }
-                }
-                if !self.enabled.load(Ordering::Relaxed) { break; }
-                let Some((age, pool_index, index)) = oldest else { break };
-                let pool = &pools[pool_index];
-                let Some(mut available) = lock_cache(&pool.available.available, &self.enabled) else { break };
-                let item = available.remove(index).item;
-                let bytes = pool.available.budget.as_ref().and_then(|charge| charge.bytes_for(&item));
-                if age >= 2 {
-                    item.0.0.destroy();
-                } else {
-                    expired.push(item);
-                }
-                if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, &self.enabled)) {
-                    disable_cache(&self.enabled, "invalid cached texture charge");
-                    break;
-                }
-            }
-        }
+        trim_idle_bytes(
+            &pools,
+            &self.budget,
+            &self.enabled,
+            self.limits.max_idle_bytes,
+            &mut expired,
+            |(texture, _view): &(wgpu::Texture, wgpu::TextureView)| texture.destroy(),
+        );
         if !self.enabled.load(Ordering::Relaxed) {
             for pool in &pools {
                 expired.extend(pool.available.drain_available());
@@ -1356,6 +1455,98 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.pools, &other_renderer.pools));
         assert_eq!(first.budget.lock().unwrap().max_bytes, 128 * 1024 * 1024);
         assert_eq!(MAX_IDLE_TEXTURE_BYTES, 32 * 1024 * 1024);
+    }
+
+    #[test]
+    fn texture_pool_limits_default_to_dx12_and_tighten_for_vulkan() {
+        // Defaults are unchanged, so every existing DX12 expectation holds.
+        let default = TexturePoolLimits::default();
+        assert_eq!(default.max_idle_bytes, 32 * 1024 * 1024);
+        assert_eq!(default.max_idle_frames, 90);
+        assert_eq!(TexturePool::new().limits(), default);
+
+        // Vulkan only tightens the idle residency bounds.
+        let vulkan = TexturePoolLimits::vulkan();
+        assert_eq!(vulkan.max_idle_bytes, 16 * 1024 * 1024);
+        assert_eq!(vulkan.max_idle_frames, 30);
+
+        let pool = TexturePool::new_with_limits(vulkan);
+        assert_eq!(pool.limits(), vulkan);
+        // The hard cache cap and the budget stay at 128 MiB.
+        assert_eq!(MAX_CACHED_TEXTURE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(pool.budget.lock().unwrap().max_bytes, MAX_CACHED_TEXTURE_BYTES);
+
+        // The offscreen pool shares the budget and keeps the same bounds.
+        let offscreen = pool.with_shared_budget();
+        assert_eq!(offscreen.limits(), vulkan);
+        assert!(Arc::ptr_eq(&pool.budget, &offscreen.budget));
+        assert!(Arc::ptr_eq(&pool.pools, &offscreen.pools));
+    }
+
+    #[test]
+    fn custom_idle_byte_bound_trims_to_sixteen_mib() {
+        let limits = TexturePoolLimits::vulkan();
+        let budget = budget(64 * 1024 * 1024);
+        let shared_pool = Arc::new(pool(&budget, Some(4 * 1024 * 1024)));
+        // Eight idle 4 MiB entries: 32 MiB cached, which is the DX12 idle cap.
+        // Hold every checkout at once: dropping each entry before the next
+        // checkout would just reuse the same idle entry.
+        let held: Vec<_> = (0..8)
+            .map(|index| shared_pool.take_with(AlwaysCompatible, |_| index))
+            .collect();
+        drop(held);
+        assert_eq!(cached(&budget), 32 * 1024 * 1024);
+
+        let mut expired = Vec::new();
+        trim_idle_bytes(
+            std::slice::from_ref(&shared_pool),
+            &budget,
+            &shared_pool.available.enabled,
+            limits.max_idle_bytes,
+            &mut expired,
+            |_: &usize| {},
+        );
+        assert_eq!(cached(&budget), 16 * 1024 * 1024);
+        assert_eq!(shared_pool.available.available.lock().unwrap().len(), 4);
+        assert_eq!(expired.len(), 4);
+
+        // Already under the bound: nothing else is evicted.
+        expired.clear();
+        trim_idle_bytes(
+            std::slice::from_ref(&shared_pool),
+            &budget,
+            &shared_pool.available.enabled,
+            limits.max_idle_bytes,
+            &mut expired,
+            |_: &usize| {},
+        );
+        assert_eq!(cached(&budget), 16 * 1024 * 1024);
+        assert!(expired.is_empty());
+    }
+
+    #[test]
+    fn custom_idle_frames_expire_after_thirty_frames() {
+        let limits = TexturePoolLimits::vulkan();
+        let budget = budget(16 * 1024 * 1024);
+        let shared_pool = Arc::new(pool(&budget, Some(4 * 1024 * 1024)));
+        drop(shared_pool.take_with(AlwaysCompatible, |_| 1));
+        assert_eq!(cached(&budget), 4 * 1024 * 1024);
+        // The texture pool passes its own `max_idle_frames` to the bucket.
+        for _ in 0..(limits.max_idle_frames - 1) {
+            assert!(shared_pool
+                .available
+                .advance_frame(limits.max_idle_frames)
+                .is_empty());
+        }
+        assert_eq!(cached(&budget), 4 * 1024 * 1024);
+        assert_eq!(
+            shared_pool
+                .available
+                .advance_frame(limits.max_idle_frames)
+                .len(),
+            1
+        );
+        assert_eq!(cached(&budget), 0);
     }
 
     #[test]

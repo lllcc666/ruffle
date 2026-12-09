@@ -232,6 +232,33 @@ impl DesktopUiBackend {
     }
 }
 
+/// Insert `bytes` into a descending top-8 list in place, dropping the smallest.
+///
+/// Deliberately allocation-free: the walk stays lock-free, the array is fixed
+/// size, and the insertion is a plain shift.
+#[cfg(windows)]
+fn insert_top_private_region(top: &mut [u64; 8], bytes: u64) {
+    if bytes <= top[7] {
+        return;
+    }
+    let mut index = 7;
+    while index > 0 && top[index - 1] < bytes {
+        top[index] = top[index - 1];
+        index -= 1;
+    }
+    top[index] = bytes;
+}
+
+/// Convert the top-8 byte array to MiB, truncating.
+#[cfg(windows)]
+fn top_regions_mib(top: &[u64; 8]) -> [u32; 8] {
+    let mut mib = [0u32; 8];
+    for (slot, bytes) in mib.iter_mut().zip(top.iter()) {
+        *slot = (*bytes / (1024 * 1024)).min(u64::from(u32::MAX)) as u32;
+    }
+    mib
+}
+
 /// Walk the process address space to split committed memory into `MEM_PRIVATE`,
 /// `MEM_MAPPED`, `MEM_IMAGE` and private-region size classes.
 ///
@@ -271,6 +298,7 @@ fn private_vm_breakdown() -> Option<ruffle_core::backend::ui::PrivateVmBreakdown
     }
 
     let mut breakdown = PrivateVmBreakdown::default();
+    let mut top_private_regions = [0u64; 8];
     let mut address: usize = 0;
     loop {
         let mut info = std::mem::MaybeUninit::<MemoryBasicInformation>::zeroed();
@@ -289,7 +317,9 @@ fn private_vm_breakdown() -> Option<ruffle_core::backend::ui::PrivateVmBreakdown
         // SAFETY: a full-size return means the whole structure was written.
         let info = unsafe { info.assume_init() };
 
-        if info.state == MEM_COMMIT {
+        // `state` is a bit mask: a committed region may also carry the free
+        // or reserve bit depending on the driver, so test the bit, not equality.
+        if (info.state & MEM_COMMIT) != 0 {
             let size = info.region_size as u64;
             match info.region_type {
                 MEM_PRIVATE => {
@@ -299,6 +329,7 @@ fn private_vm_breakdown() -> Option<ruffle_core::backend::ui::PrivateVmBreakdown
                         breakdown.private_region_count.saturating_add(1);
                     breakdown.top_private_region_bytes =
                         breakdown.top_private_region_bytes.max(size);
+                    insert_top_private_region(&mut top_private_regions, size);
                     if info.region_size < ONE_MIB {
                         breakdown.small_private_bytes =
                             breakdown.small_private_bytes.saturating_add(size);
@@ -308,9 +339,13 @@ fn private_vm_breakdown() -> Option<ruffle_core::backend::ui::PrivateVmBreakdown
                     } else if info.region_size < 64 * ONE_MIB {
                         breakdown.large_private_bytes =
                             breakdown.large_private_bytes.saturating_add(size);
+                        breakdown.large_private_region_count =
+                            breakdown.large_private_region_count.saturating_add(1);
                     } else {
                         breakdown.huge_private_bytes =
                             breakdown.huge_private_bytes.saturating_add(size);
+                        breakdown.huge_private_region_count =
+                            breakdown.huge_private_region_count.saturating_add(1);
                     }
                 }
                 MEM_MAPPED => {
@@ -336,6 +371,7 @@ fn private_vm_breakdown() -> Option<ruffle_core::backend::ui::PrivateVmBreakdown
         address = next;
     }
 
+    breakdown.top_private_regions_mib = top_regions_mib(&top_private_regions);
     Some(breakdown)
 }
 
@@ -836,5 +872,47 @@ mod private_vm_tests {
                 + breakdown.large_private_bytes
                 + breakdown.huge_private_bytes
         );
+        // The 16-64 MiB and >=64 MiB classes are counted, not just summed.
+        assert!(
+            breakdown.large_private_region_count + breakdown.huge_private_region_count
+                <= breakdown.private_region_count
+        );
+        // The top-8 list is descending and its head is the largest region.
+        let top = breakdown.top_private_regions_mib;
+        for window in top.windows(2) {
+            assert!(window[0] >= window[1], "top regions must be descending");
+        }
+        assert_eq!(
+            top[0],
+            (breakdown.top_private_region_bytes / (1024 * 1024)) as u32
+        );
+    }
+
+    #[test]
+    fn top_regions_keep_the_eight_largest_in_descending_order() {
+        let mut top = [0u64; 8];
+        for bytes in [5u64, 1, 9, 3, 7, 2, 8, 4, 6] {
+            super::insert_top_private_region(&mut top, bytes);
+        }
+        assert_eq!(top, [9, 8, 7, 6, 5, 4, 3, 2]);
+        // Smaller than everything already listed: dropped.
+        super::insert_top_private_region(&mut top, 1);
+        assert_eq!(top, [9, 8, 7, 6, 5, 4, 3, 2]);
+        // Larger than everything listed: becomes the new head.
+        super::insert_top_private_region(&mut top, 10);
+        assert_eq!(top, [10, 9, 8, 7, 6, 5, 4, 3]);
+        // Equal to an existing entry is inserted before it (stable order).
+        let mut ties = [0u64; 8];
+        for bytes in [4u64, 4, 4, 4, 4, 4, 4, 4, 4] {
+            super::insert_top_private_region(&mut ties, bytes);
+        }
+        assert_eq!(ties, [4; 8]);
+    }
+
+    #[test]
+    fn top_regions_mib_truncates_and_handles_empty_input() {
+        let mib = super::top_regions_mib(&[0, 1024 * 1024, 3 * 1024 * 1024 + 511, 64 * 1024 * 1024, 0, 0, 0, 0]);
+        assert_eq!(mib, [0, 1, 3, 64, 0, 0, 0, 0]);
+        assert_eq!(super::top_regions_mib(&[0; 8]), [0; 8]);
     }
 }

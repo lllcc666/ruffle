@@ -141,6 +141,13 @@ pub struct PrivateVmBreakdown {
     pub top_private_region_bytes: u64,
     /// Number of committed private regions.
     pub private_region_count: u32,
+    /// Number of private committed regions in the 16-64 MiB class.
+    pub large_private_region_count: u32,
+    /// Number of private committed regions of 64 MiB or more.
+    pub huge_private_region_count: u32,
+    /// Sizes of the eight largest private committed regions, in MiB, sorted in
+    /// descending order. Zero entries mean fewer than eight regions exist.
+    pub top_private_regions_mib: [u32; 8],
 }
 
 pub trait UiBackend: Any {

@@ -40,24 +40,31 @@ inline bool SeparateGameAndState(const fs::path& movie, const fs::path& state, s
     return true;
 }
 
-// Returns the value passed to `--graphics`, defaulting to DX12.
+// Returns the value passed to `--graphics`, defaulting to "auto".
+//
+// "auto" is Ruffle's Default backend: Vulkan first, with an automatic
+// full-chain fallback to DX12 and GL. The launcher no longer pins DX12, so a
+// machine whose Vulkan ICD is missing or broken still starts on DX12 or GL.
 //
 // `MOLEHERO_GRAPHICS` may override the backend so a build can be A/B tested
 // against Vulkan without shipping a second binary. Only a small whitelist is
 // accepted; anything else (including an empty or malformed value) keeps the
 // default so a typo can never break startup.
 inline std::wstring GraphicsBackend() {
+    constexpr const wchar_t* kDefault = L"auto";
     wchar_t buffer[64]{};
     const DWORD length = GetEnvironmentVariableW(L"MOLEHERO_GRAPHICS", buffer, 64);
-    if (length == 0 || length >= 64) return L"dx12";
+    if (length == 0 || length >= 64) return kDefault;
     std::wstring value(buffer, length);
     const size_t first = value.find_first_not_of(L" \t\r\n");
-    if (first == std::wstring::npos) return L"dx12";
+    if (first == std::wstring::npos) return kDefault;
     const size_t last = value.find_last_not_of(L" \t\r\n");
     value = value.substr(first, last - first + 1);
     for (wchar_t& c : value) c = static_cast<wchar_t>(towlower(c));
-    if (value == L"dx12" || value == L"vulkan" || value == L"gl" || value == L"auto") return value;
-    return L"dx12";
+    if (value == L"auto" || value == L"default" || value == L"dx12" || value == L"vulkan" || value == L"gl") {
+        return value;
+    }
+    return kDefault;
 }
 
 inline bool IsExpectedProfile(const wchar_t* actual, const fs::path& expected) {

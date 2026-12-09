@@ -33,6 +33,11 @@ pub struct MovieLibrary<'gc> {
     characters: HashMap<CharacterId, Character<'gc>>,
     #[collect(require_static)]
     cold_resources: Vec<CharacterId>,
+    /// IDs of bitmaps with a live GPU handle, in load order. Kept behind
+    /// `RefCell` because `MovieLibrarySource` only holds `&MovieLibrary`
+    /// when it registers the handle that first loads a bitmap.
+    #[collect(require_static)]
+    loaded_bitmaps: RefCell<VecDeque<CharacterId>>,
     #[collect(require_static)]
     resource_frame: Rc<Cell<u64>>,
     export_characters: Avm1PropertyMap<'gc, CharacterId>,
@@ -53,6 +58,7 @@ impl<'gc> MovieLibrary<'gc> {
             swf,
             characters: HashMap::new(),
             cold_resources: Vec::new(),
+            loaded_bitmaps: RefCell::new(VecDeque::new()),
             resource_frame,
             imported_assets: HashMap::new(),
             export_characters: Avm1PropertyMap::new(),
@@ -96,7 +102,7 @@ impl<'gc> MovieLibrary<'gc> {
                 } else if let Character::Sound(sound) = character {
                     self.owned_sounds.borrow_mut().push(sound);
                 }
-                if matches!(character, Character::Graphic(_) | Character::Bitmap(_)) {
+                if matches!(character, Character::Graphic(_)) {
                     self.cold_resources.push(id);
                 }
                 e.insert(character);
@@ -107,6 +113,24 @@ impl<'gc> MovieLibrary<'gc> {
                 false
             }
         }
+    }
+
+    /// Record that bitmap `id` transitioned from unloaded to loaded, so the
+    /// cold-eviction bitmap pass can find it without scanning every bitmap.
+    /// Callers must apply the `was_loaded` guard: a bitmap already in the
+    /// queue is never recorded twice.
+    pub(crate) fn note_bitmap_loaded(&self, id: CharacterId) {
+        self.loaded_bitmaps.borrow_mut().push_back(id);
+    }
+
+    #[cfg(test)]
+    fn enqueue_loaded_bitmap_for_test(&self, id: CharacterId) {
+        self.note_bitmap_loaded(id);
+    }
+
+    #[cfg(test)]
+    fn loaded_bitmap_ids_for_test(&self) -> Vec<CharacterId> {
+        self.loaded_bitmaps.borrow().iter().copied().collect()
     }
 
     /// Registers an export name for a given character ID.
@@ -334,8 +358,14 @@ impl ruffle_render::bitmap::BitmapSource for MovieLibrarySource<'_, '_> {
             return None;
         };
 
+        let was_loaded = bitmap.is_loaded();
         match bitmap.bitmap_handle_at(backend, self.library.resource_frame.get()) {
-            Ok(handle) => Some(handle),
+            Ok(handle) => {
+                if !was_loaded && bitmap.is_loaded() {
+                    self.library.note_bitmap_loaded(id);
+                }
+                Some(handle)
+            }
             Err(e) => {
                 tracing::error!("Failed to register bitmap character {id}: {e}");
                 None
@@ -437,6 +467,12 @@ mod eviction_reject_stats_tests {
     }
 }
 
+/// Frames the bitmap pass sleeps after completing a full ring over every
+/// movie loaded-bitmap queue. Shared/cooldown bitmaps are requeued, so
+/// without this sleep the pass re-examines the same un-evictable bitmaps
+/// every step (thousands of empty scans per second under pressure).
+const BITMAP_EVICT_PASS_COOLDOWN_FRAMES: u64 = 60;
+
 /// Symbol library for multiple movies.
 #[derive(Collect)]
 #[collect(no_drop)]
@@ -447,10 +483,14 @@ pub struct Library<'gc> {
     resource_frame: Rc<Cell<u64>>,
     cold_scan_movie: usize,
     cold_scan_item: usize,
-    cold_scan_bitmaps: bool,
-    /// Alternates the forced bitmap/shape channel used while the renderer is
-    /// over budget, so cold bitmaps never queue behind the shape pass.
-    cold_prefer_bitmaps: bool,
+    /// Next movie whose loaded-bitmap queue the bitmap pass will examine.
+    /// Independent of the graphic cursor so neither channel starves the other.
+    bitmap_scan_movie: usize,
+    /// First frame at which the bitmap pass may run again. Set to the
+    /// current frame plus BITMAP_EVICT_PASS_COOLDOWN_FRAMES whenever a pass
+    /// wraps past the last movie, so a full ring is followed by a sleep.
+    /// The graphic channel is unaffected and keeps advancing every step.
+    next_bitmap_evict_frame: u64,
     #[collect(require_static)]
     eviction_reject_stats: EvictionRejectStats,
 
@@ -495,8 +535,8 @@ impl<'gc> Library<'gc> {
             resource_frame: Rc::new(Cell::new(0)),
             cold_scan_movie: 0,
             cold_scan_item: 0,
-            cold_scan_bitmaps: false,
-            cold_prefer_bitmaps: true,
+            bitmap_scan_movie: 0,
+            next_bitmap_evict_frame: 0,
             eviction_reject_stats: EvictionRejectStats::default(),
             external_sounds: VecDeque::new(),
             pending_sound_unloads: VecDeque::new(),
@@ -549,7 +589,35 @@ impl<'gc> Library<'gc> {
         self.cold_scan_movie += 1;
         if self.cold_scan_movie >= self.movie_libraries.0.len() {
             self.cold_scan_movie = 0;
-            self.cold_scan_bitmaps = !self.cold_scan_bitmaps;
+        }
+    }
+
+    fn loaded_bitmap_len(&self, movie_index: usize, mc: &Mutation<'gc>) -> usize {
+        let Some(library) = self.movie_libraries.0.get(movie_index)
+            .and_then(|entry| entry.library.upgrade(mc)) else {
+            return 0;
+        };
+        library.borrow().loaded_bitmaps.borrow().len()
+    }
+
+    fn take_loaded_bitmap(
+        &self,
+        movie_index: usize,
+        mc: &Mutation<'gc>,
+    ) -> Option<(CharacterId, Option<Character<'gc>>)> {
+        let library = self.movie_libraries.0.get(movie_index)?
+            .library.upgrade(mc)?;
+        let library = library.borrow();
+        let id = library.loaded_bitmaps.borrow_mut().pop_front()?;
+        let character = library.characters.get(&id).copied();
+        Some((id, character))
+    }
+
+    fn push_loaded_bitmap(&self, movie_index: usize, mc: &Mutation<'gc>, id: CharacterId) {
+        if let Some(library) = self.movie_libraries.0.get(movie_index)
+            .and_then(|entry| entry.library.upgrade(mc))
+        {
+            library.borrow().loaded_bitmaps.borrow_mut().push_back(id);
         }
     }
 
@@ -558,66 +626,137 @@ impl<'gc> Library<'gc> {
         self.eviction_reject_stats
     }
 
-    /// Inspect at most `max_items` entries. Shape and bitmap passes alternate.
+    /// Inspect at most `max_items` graphics and, while the bitmap pass is
+    /// awake, at most `max_items.min(16)` loaded bitmaps. The channels are
+    /// decoupled: the graphic pass advances every step (dropping cold shape
+    /// meshes first, which releases any `BitmapHandle` they retain), and it
+    /// never has to compete with the bitmap pass for quota.
     ///
-    /// When `prioritize_bitmaps` is set (renderer over budget or GC pressure
-    /// high), every call scans one forced channel which alternates between
-    /// bitmaps and shapes. That gives the bitmap pass the same throughput as
-    /// the shape pass instead of one turn per full movie rotation.
+    /// Graphics are scanned through the `cold_resources` cursor. Bitmaps are
+    /// scanned through `loaded_bitmaps`, which only contains bitmaps that
+    /// were actually decoded and uploaded: never-decoded bitmaps are not
+    /// queued, so the bitmap pass never burns its quota (or the reject
+    /// statistics) on `Unloaded` entries. Within one step each movie's
+    /// queue is examined at most once (bounded by its length when first
+    /// visited), so requeued hot/shared bitmaps cannot spin.
+    ///
+    /// After the bitmap pass wraps past the last movie it sleeps until
+    /// `next_bitmap_evict_frame` (60 frames), so shared/cooldown bitmaps
+    /// that cannot be evicted yet are not re-examined every step. The
+    /// graphic pass keeps advancing during that sleep, and the bitmap pass
+    /// resumes as soon as any retained shape meshes have been dropped.
+    ///
+    /// `prioritize_bitmaps` is retained for call-site compatibility; both
+    /// channels now advance independently every step regardless of it.
     pub fn evict_cold_resources_step(
         &mut self,
         mc: &Mutation<'gc>,
         current_frame: u64,
         cold_frames: u64,
         max_items: usize,
-        prioritize_bitmaps: bool,
+        _prioritize_bitmaps: bool,
     ) -> (usize, usize) {
         self.set_resource_frame(current_frame);
         let min_frame = current_frame.saturating_sub(cold_frames);
-        let scan_bitmaps = if prioritize_bitmaps {
-            let channel = self.cold_prefer_bitmaps;
-            self.cold_prefer_bitmaps = !self.cold_prefer_bitmaps;
-            channel
-        } else {
-            self.cold_scan_bitmaps
-        };
         let mut meshes = 0;
         let mut bitmaps = 0;
-        for _ in 0..max_items {
-            if self.movie_libraries.0.is_empty() { break; }
-            if self.cold_scan_movie >= self.movie_libraries.0.len() {
-                self.cold_scan_movie = 0;
-                self.cold_scan_item = 0;
-                self.cold_scan_bitmaps = false;
-            }
-            let candidate = self.movie_libraries.0[self.cold_scan_movie].library.upgrade(mc)
-                .map(|library| {
-                    let library = library.borrow();
-                    let count = library.cold_resources.len();
-                    let character = library.cold_resources.get(self.cold_scan_item)
-                        .and_then(|id| library.characters.get(id)).copied();
-                    (count, character)
-                });
-            let Some((count, character)) = candidate else {
-                self.advance_cold_movie();
-                continue;
-            };
-            if let Some(character) = character {
+
+        // Graphic channel: cursor scan over `cold_resources`, which only
+        // holds graphics. This runs every step with its own `max_items`
+        // quota, before the bitmap pass, so a cold shape mesh that retains
+        // a bitmap handle is dropped first and the bitmap can evict in the
+        // same step.
+        {
+            let mut inspected = 0usize;
+            let max_raw_steps = max_items.saturating_mul(8);
+            for _ in 0..max_raw_steps {
+                if inspected >= max_items { break; }
+                if self.movie_libraries.0.is_empty() { break; }
+                if self.cold_scan_movie >= self.movie_libraries.0.len() {
+                    self.cold_scan_movie = 0;
+                    self.cold_scan_item = 0;
+                }
+                let candidate = self.movie_libraries.0[self.cold_scan_movie].library.upgrade(mc)
+                    .map(|library| {
+                        let library = library.borrow();
+                        let count = library.cold_resources.len();
+                        let character = library.cold_resources.get(self.cold_scan_item)
+                            .and_then(|id| library.characters.get(id)).copied();
+                        (count, character)
+                    });
+                let Some((count, character)) = candidate else {
+                    self.advance_cold_movie();
+                    continue;
+                };
                 match character {
-                    Character::Graphic(graphic) if !scan_bitmaps => {
+                    Some(Character::Graphic(graphic)) => {
                         meshes += graphic.evict_cold_shapes(min_frame);
+                        inspected += 1;
                     }
-                    Character::Bitmap(bitmap) if scan_bitmaps => {
-                        use crate::character::BitmapEvictionOutcome;
+                    _ => {
+                        inspected += 1;
+                    }
+                }
+                self.cold_scan_item += 1;
+                if self.cold_scan_item >= count { self.advance_cold_movie(); }
+            }
+        }
+
+        // Bitmap channel: consume each movie's loaded-bitmap queue under
+        // its own smaller budget, throttled by a sleep after each full
+        // ring. Skipping it while asleep never blocks the graphic pass.
+        if current_frame >= self.next_bitmap_evict_frame {
+            use crate::character::BitmapEvictionOutcome;
+            let bitmap_max_items = max_items.min(16);
+            let movie_count = self.movie_libraries.0.len();
+            if movie_count > 0 && bitmap_max_items > 0 {
+                if self.bitmap_scan_movie >= movie_count {
+                    self.bitmap_scan_movie = 0;
+                }
+                let mut inspected = 0usize;
+                let mut visited = 0usize;
+                while inspected < bitmap_max_items && visited < movie_count {
+                    let movie_index = self.bitmap_scan_movie;
+                    // Bound this movie's examinations to the queue length seen
+                    // on entry: entries requeued to the back (cooldown/shared)
+                    // must not be re-examined again in the same step.
+                    let initial_len = self.loaded_bitmap_len(movie_index, mc);
+                    let mut examined = 0usize;
+                    while examined < initial_len && inspected < bitmap_max_items {
+                        let Some((id, character)) = self.take_loaded_bitmap(movie_index, mc) else {
+                            break;
+                        };
+                        examined += 1;
+                        let Some(Character::Bitmap(bitmap)) = character else {
+                            // Stale queue entry (character gone or not a bitmap):
+                            // drop it without spending quota.
+                            continue;
+                        };
                         let outcome = bitmap.try_evict_if_cold_with_reason(min_frame);
                         self.eviction_reject_stats.record(outcome);
-                        bitmaps += usize::from(outcome == BitmapEvictionOutcome::Evicted);
+                        match outcome {
+                            BitmapEvictionOutcome::Evicted => {
+                                bitmaps += 1;
+                                inspected += 1;
+                            }
+                            BitmapEvictionOutcome::Cooldown
+                            | BitmapEvictionOutcome::SharedHandle => {
+                                self.push_loaded_bitmap(movie_index, mc, id);
+                                inspected += 1;
+                            }
+                            BitmapEvictionOutcome::Unloaded => {}
+                        }
                     }
-                    _ => {}
+                    visited += 1;
+                    self.bitmap_scan_movie += 1;
+                    if self.bitmap_scan_movie >= movie_count {
+                        self.bitmap_scan_movie = 0;
+                        self.next_bitmap_evict_frame = current_frame
+                            .saturating_add(BITMAP_EVICT_PASS_COOLDOWN_FRAMES);
+                        break;
+                    }
                 }
             }
-            self.cold_scan_item += 1;
-            if self.cold_scan_item >= count { self.advance_cold_movie(); }
         }
         (meshes, bitmaps)
     }
@@ -1227,5 +1366,200 @@ mod movie_library_lifetime_tests {
         arena.finish_cycle();
         assert_eq!(arena.mutate_root(|mc, root| root.library.sweep_dead_libraries(mc, &mut audio)), (2, 1));
         assert!(audio.get_sound_duration(handle).is_none());
+    }
+
+    #[test]
+    fn undecoded_bitmaps_do_not_consume_the_eviction_quota() {
+        use crate::character::{BitmapCharacter, CompressedBitmap};
+        use crate::tag_utils::SwfSlice;
+        use gc_arena::Mutation;
+        use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct TestHandle;
+        impl BitmapHandleImpl for TestHandle {}
+
+        fn bitmap<'gc>(movie: SwfMovie<'gc>) -> BitmapCharacter<'gc> {
+            BitmapCharacter::new(CompressedBitmap::Jpeg {
+                data: SwfSlice::empty(movie), alpha: None, jpeg_tables: None, width: 1, height: 1,
+            })
+        }
+
+        fn loaded_bitmap<'gc>(
+            mc: &Mutation<'gc>,
+            movie: SwfMovie<'gc>,
+            frame: u64,
+        ) -> Gc<'gc, BitmapCharacter<'gc>> {
+            let bitmap = Gc::new(mc, bitmap(movie));
+            bitmap.set_loaded_handle_for_test(BitmapHandle(Arc::new(TestHandle)), frame);
+            bitmap
+        }
+
+        // Kept alive across steps so bitmap 11 has a shared handle (a live
+        // shape-mesh clone) until it is explicitly dropped below.
+        let shared_keep = BitmapHandle(Arc::new(TestHandle));
+
+        let mut arena = arena();
+        arena.mutate_root(|mc, root| {
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let mut library = root.library.library_for_movie_mut(movie, mc);
+            // A long run of never-decoded bitmaps: they are registered but
+            // never enter `loaded_bitmaps`, so the bitmap pass cannot see
+            // (or be charged for) them at all.
+            for id in 1..=8u16 {
+                assert!(library.register_character(id, Character::Bitmap(Gc::new(mc, bitmap(movie)))));
+            }
+            assert!(library.cold_resources.is_empty());
+
+            // Queue: [9 cold, 10 hot, 11 shared].
+            assert!(library.register_character(9, Character::Bitmap(loaded_bitmap(mc, movie, 0))));
+            library.enqueue_loaded_bitmap_for_test(9);
+            assert!(library.register_character(10, Character::Bitmap(loaded_bitmap(mc, movie, 1_000))));
+            library.enqueue_loaded_bitmap_for_test(10);
+            let shared = Gc::new(mc, bitmap(movie));
+            shared.set_loaded_handle_for_test(shared_keep.clone(), 0);
+            assert!(library.register_character(11, Character::Bitmap(shared)));
+            library.enqueue_loaded_bitmap_for_test(11);
+            assert_eq!(library.loaded_bitmap_ids_for_test(), vec![9, 10, 11]);
+            root.movie = Some(movie);
+        });
+
+        // One bitmap-channel step with a generous quota must examine each
+        // queued bitmap exactly once: the cold one is evicted, the hot and
+        // shared ones stay queued in order, and nothing spins. The eight
+        // undecoded bitmaps are not in the scan set, so `unloaded` stays 0.
+        let (meshes, evicted) = arena
+            .mutate_root(|mc, root| root.library.evict_cold_resources_step(mc, 1_000, 100, 100, true));
+        assert_eq!((meshes, evicted), (0, 1));
+        let stats = arena.mutate(|_, root| root.library.eviction_reject_stats());
+        assert_eq!(
+            stats,
+            EvictionRejectStats { scans: 3, cooldown: 1, shape_fill: 0, shared_handle: 1, unloaded: 0 }
+        );
+        let queued = arena.mutate(|mc, root| {
+            let movie = root.movie.expect("movie retained");
+            let library = root.library.library_for_movie(movie, mc).expect("library alive");
+            library.loaded_bitmap_ids_for_test()
+        });
+        assert_eq!(queued, vec![10, 11]);
+
+        // Once the shared clone is gone, a later bitmap step evicts 11 while
+        // the hot bitmap 10 keeps its place at the front of the queue. The
+        // first step completed a full ring over the single movie, so the
+        // bitmap pass sleeps until frame 1060: the step at 1030 is a no-op
+        // for bitmaps, and only the step past the cooldown scans again.
+        drop(shared_keep);
+        arena.mutate_root(|mc, root| root.library.evict_cold_resources_step(mc, 1_030, 100, 100, true));
+        let (_, evicted) = arena
+            .mutate_root(|mc, root| root.library.evict_cold_resources_step(mc, 1_100, 100, 100, true));
+        assert_eq!(evicted, 1);
+        let stats = arena.mutate(|_, root| root.library.eviction_reject_stats());
+        assert_eq!(stats.scans, 5);
+        assert_eq!(stats.unloaded, 0);
+        let queued = arena.mutate(|mc, root| {
+            let movie = root.movie.expect("movie retained");
+            let library = root.library.library_for_movie(movie, mc).expect("library alive");
+            library.loaded_bitmap_ids_for_test()
+        });
+        assert_eq!(queued, vec![10]);
+    }
+
+    #[test]
+    fn bitmap_pass_sleeps_after_a_full_ring_while_graphics_continue() {
+        use crate::character::{BitmapCharacter, CompressedBitmap};
+        use crate::tag_utils::SwfSlice;
+        use gc_arena::Mutation;
+        use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct TestHandle;
+        impl BitmapHandleImpl for TestHandle {}
+
+        fn bitmap<'gc>(movie: SwfMovie<'gc>) -> BitmapCharacter<'gc> {
+            BitmapCharacter::new(CompressedBitmap::Jpeg {
+                data: SwfSlice::empty(movie), alpha: None, jpeg_tables: None, width: 1, height: 1,
+            })
+        }
+
+        fn loaded_bitmap<'gc>(
+            mc: &Mutation<'gc>,
+            movie: SwfMovie<'gc>,
+            frame: u64,
+        ) -> Gc<'gc, BitmapCharacter<'gc>> {
+            let bitmap = Gc::new(mc, bitmap(movie));
+            bitmap.set_loaded_handle_for_test(BitmapHandle(Arc::new(TestHandle)), frame);
+            bitmap
+        }
+
+        // Kept alive across the first pass so bitmap 11 stays shared.
+        let shared_keep = BitmapHandle(Arc::new(TestHandle));
+
+        let mut arena = arena();
+        arena.mutate_root(|mc, root| {
+            let movie = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            let mut library = root.library.library_for_movie_mut(movie, mc);
+            // Queue: [9 cold, 11 shared].
+            assert!(library.register_character(9, Character::Bitmap(loaded_bitmap(mc, movie, 0))));
+            library.enqueue_loaded_bitmap_for_test(9);
+            let shared = Gc::new(mc, bitmap(movie));
+            shared.set_loaded_handle_for_test(shared_keep.clone(), 0);
+            assert!(library.register_character(11, Character::Bitmap(shared)));
+            library.enqueue_loaded_bitmap_for_test(11);
+            // Dummy entries in the graphic cursor exercise the graphic
+            // channel without needing a tessellated shape: the channel
+            // still advances its cursor item by item while bitmaps sleep.
+            assert!(library.register_character(20, Character::Bitmap(Gc::new(mc, bitmap(movie)))));
+            assert!(library.register_character(21, Character::Bitmap(Gc::new(mc, bitmap(movie)))));
+            library.cold_resources.push(20);
+            library.cold_resources.push(21);
+            root.movie = Some(movie);
+        });
+
+        // First pass evicts the cold bitmap, requeues the shared one, and
+        // completes the only movie ring, so the pass sleeps until 1060.
+        let (meshes, evicted) = arena
+            .mutate_root(|mc, root| root.library.evict_cold_resources_step(mc, 1_000, 100, 16, true));
+        assert_eq!((meshes, evicted), (0, 1));
+        let stats = arena.mutate(|_, root| root.library.eviction_reject_stats());
+        assert_eq!(stats.scans, 2);
+        assert_eq!(stats.shared_handle, 1);
+        assert_eq!(arena.mutate(|_, root| root.library.next_bitmap_evict_frame), 1_060);
+
+        // Inside the sleep the bitmap pass does not rescan (scans and the
+        // queue are unchanged), but the graphic cursor still advances.
+        arena.mutate_root(|_, root| {
+            root.library.cold_scan_movie = 0;
+            root.library.cold_scan_item = 0;
+        });
+        let (meshes, evicted) = arena
+            .mutate_root(|mc, root| root.library.evict_cold_resources_step(mc, 1_030, 100, 1, true));
+        assert_eq!((meshes, evicted), (0, 0));
+        let stats = arena.mutate(|_, root| root.library.eviction_reject_stats());
+        assert_eq!(stats.scans, 2);
+        assert_eq!(arena.mutate(|_, root| root.library.cold_scan_item), 1);
+        let queued = arena.mutate(|mc, root| {
+            let movie = root.movie.expect("movie retained");
+            let library = root.library.library_for_movie(movie, mc).expect("library alive");
+            library.loaded_bitmap_ids_for_test()
+        });
+        assert_eq!(queued, vec![11]);
+
+        // Past the cooldown the pass resumes and evicts 11 as soon as the
+        // shared clone is gone, then sleeps for another 60 frames.
+        drop(shared_keep);
+        let (_, evicted) = arena
+            .mutate_root(|mc, root| root.library.evict_cold_resources_step(mc, 1_060, 100, 16, true));
+        assert_eq!(evicted, 1);
+        let stats = arena.mutate(|_, root| root.library.eviction_reject_stats());
+        assert_eq!(stats.scans, 3);
+        assert_eq!(arena.mutate(|_, root| root.library.next_bitmap_evict_frame), 1_120);
+        let queued = arena.mutate(|mc, root| {
+            let movie = root.movie.expect("movie retained");
+            let library = root.library.library_for_movie(movie, mc).expect("library alive");
+            library.loaded_bitmap_ids_for_test()
+        });
+        assert!(queued.is_empty());
     }
 }

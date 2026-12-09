@@ -18,7 +18,7 @@ use crate::backend::{
 };
 use crate::config::NetworkingAccessMode;
 use crate::context_menu::ContextMenuState;
-use crate::display_object::{EditText, MovieClip, SoundTransform, Stage};
+use crate::display_object::{DisplayObjectBase, EditText, MovieClip, SoundTransform, Stage};
 use crate::events::PlayerNotification;
 use crate::external::ExternalInterface;
 use crate::focus_tracker::FocusTracker;
@@ -45,7 +45,7 @@ use async_channel::Sender;
 use core::fmt;
 use enum_map::Enum;
 use enum_map::EnumMap;
-use gc_arena::{Collect, Mutation};
+use gc_arena::{Collect, GcWeak, Mutation};
 use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
 use ruffle_render::commands::{CommandHandler, CommandList};
 use ruffle_render::transform::TransformStack;
@@ -642,6 +642,11 @@ pub struct RenderContext<'a, 'gc> {
 
     /// Any offscreen draws that should be used to redraw a cacheAsBitmap
     pub cache_draws: &'a mut Vec<BitmapCacheEntry>,
+
+    /// Weak registry of objects using `cacheAsBitmap`, drained by the owning
+    /// player's cold-eviction maintenance. Lives in the arena root, so entries
+    /// can never cross players or arenas.
+    pub bitmap_cache_registry: &'a mut VecDeque<GcWeak<'gc, DisplayObjectBase<'gc>>>,
 
     /// The GC context, used to perform any `Gc` writes that must occur during rendering.
     pub gc_context: &'gc Mutation<'gc>,

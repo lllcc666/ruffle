@@ -79,6 +79,10 @@ impl<'gc> BitmapCharacter<'gc> {
         unlock!(Gc::write(mc, this), Self, avm2_class).set(bitmap_class);
     }
 
+    pub fn is_loaded(&self) -> bool {
+        self.handle.borrow().is_some()
+    }
+
     pub fn bitmap_handle(
         &self,
         backend: &mut dyn RenderBackend,
@@ -124,6 +128,13 @@ impl<'gc> BitmapCharacter<'gc> {
         *slot = None;
         BitmapEvictionOutcome::Evicted
     }
+
+    /// Test hook: pretend a decoded handle was uploaded at `frame`.
+    #[cfg(test)]
+    pub(crate) fn set_loaded_handle_for_test(&self, handle: BitmapHandle, frame: u64) {
+        *self.handle.borrow_mut() = Some(handle);
+        self.last_used_frame.set(frame);
+    }
 }
 
 /// Holds a bitmap from an SWF tag, plus the decoded width/height.
@@ -168,11 +179,13 @@ mod eviction_tests {
                 data: SwfSlice::empty(movie), alpha: None, jpeg_tables: None, width: 1, height: 1,
             });
             // Lazily registered handle: nothing has been uploaded yet.
+            assert!(!bitmap.is_loaded());
             assert_eq!(bitmap.try_evict_if_cold_with_reason(0), BitmapEvictionOutcome::Unloaded);
 
             let handle = BitmapHandle(Arc::new(TestHandle));
             *bitmap.handle.borrow_mut() = Some(handle.clone());
             bitmap.last_used_frame.set(5);
+            assert!(bitmap.is_loaded());
 
             // Still inside the cold window.
             assert_eq!(bitmap.try_evict_if_cold_with_reason(5), BitmapEvictionOutcome::Cooldown);
