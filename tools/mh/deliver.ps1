@@ -25,7 +25,7 @@ if ($Profile -and !$LocalBuild) { throw '-Profile requires -LocalBuild.' }
 if (!$DeliverName -and $LocalBuild) {
     $head = (& git.exe -C $repo rev-parse --verify HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { throw 'Cannot identify recipe commit.' }
-    $DeliverName = "摩尔勇士桌面版-字体清晰度与性能工作流优化-$($head.Substring(0, 8)).exe"
+    $DeliverName = "molehero-$($head.Substring(0, 8))-$(Get-Date -Format yyyyMMdd).exe"
 }
 if ($DeliverName) {
     if ([IO.Path]::GetFileName($DeliverName) -cne $DeliverName -or $DeliverName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { throw 'DeliverName must be a standalone file name.' }
@@ -43,9 +43,10 @@ if ($LocalBuild) {
     $inst = Install-MhActionsBuild @p
     $Commit = $inst.RecipeCommit
 } elseif (-not $Commit -and -not $RuntimeDir) {
-    $dirs = @(Get-ChildItem -LiteralPath $rtRoot -Directory | Where-Object { $_.Name -match '^([0-9a-f]{40}|local-[0-9a-f]{7,40})$' })
-    if ($dirs.Count -ne 1) { throw "Specify -Commit, -RunId or -RuntimeDir (found $($dirs.Count) runtimes in $rtRoot)." }
+    $dirs = @(Get-ChildItem -LiteralPath $rtRoot -Directory | Where-Object { $_.Name -match '^([0-9a-f]{40}|local-[0-9a-f]{7,40})$' } | Sort-Object LastWriteTimeUtc -Descending)
+    if (!$dirs.Count) { throw "Specify -Commit, -RunId or -RuntimeDir (found 0 runtimes in $rtRoot)." }
     $RuntimeDir = $dirs[0].FullName
+    Write-Host "Selected newest runtime directory ($($dirs.Count) candidate(s)): $RuntimeDir"
 }
 if ($RuntimeDir) {
     $runtime = Get-Item -LiteralPath $RuntimeDir
@@ -67,7 +68,7 @@ if ($RuntimeDir) {
 if ($Commit -notmatch '^[0-9a-fA-F]{40}$') { throw 'Commit must be a 40-digit hexadecimal SHA.' }
 if (-not $RuntimeDir) { $RuntimeDir = Join-Path $rtRoot $Commit }
 
-if (-not $DeliverName) { $DeliverName = "摩尔勇士桌面版-字体清晰度与性能工作流优化-$($Commit.Substring(0, 8).ToLowerInvariant()).exe" }
+if (-not $DeliverName) { $DeliverName = "molehero-$($Commit.Substring(0, 8).ToLowerInvariant())-$(Get-Date -Format yyyyMMdd).exe" }
 $candidate = Join-Path $ClientDir (($DeliverName -replace '\.exe$', '') + '.exe')
 if (Test-Path -LiteralPath $candidate) { throw "Refusing to overwrite existing delivery: $candidate" }
 if ($DeliverName -and ([IO.Path]::GetFileName($DeliverName) -cne $DeliverName -or $DeliverName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0)) {
@@ -88,13 +89,13 @@ if ($VerifyGameInputs) {
 }
 
 if ($RunTests) {
-    & (Join-Path $repo 'launcher/client/tests/run-shell-paths-test.ps1'); if ($LASTEXITCODE -ne 0) { throw 'shell_paths_test failed' }
-    & (Join-Path $repo 'launcher/client/tests/run-webview2-fixture.ps1'); if ($LASTEXITCODE -ne 0) { throw 'webview2_fixture failed' }
+    Invoke-MhHostTests
 }
 
 $rtExe = Join-Path $RuntimeDir 'ruffle.exe'
 if (-not (Test-Path -LiteralPath $rtExe -PathType Leaf)) { $rtExe = Join-Path $RuntimeDir 'ruffle-molehero-native-v0.8.0-win64.exe' }
 $rtSha = (Get-FileHash -LiteralPath $rtExe -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Host "RuntimeDir=$RuntimeDir"; Write-Host "RuntimeSha256=$rtSha"
 $buildName = 'desktop-de2bf33f'; $buildDir = Join-Path $repo "build/$buildName"
 $wv2Sdk = (Resolve-Path (Join-Path $repo 'tools/dependencies/webview2-1.0.3595.46')).Path
 $cmake = if (Get-Command cmake.exe -ErrorAction SilentlyContinue) { 'cmake.exe' } else {

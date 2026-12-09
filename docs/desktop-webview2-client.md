@@ -9,19 +9,23 @@
 | `launcher/client/CMakeLists.txt` | 配置期校验运行时 SHA、WebView2 SDK 与资源输入 |
 | `launcher/client/molehero_client.cpp` | 主进程：WebView2 环境、窗口、输入、子进程启动与日志 |
 | `launcher/client/shell_navigation.h` | 导航守卫策略 |
-| `launcher/client/shell_paths.h` | profile/游戏目录隔离检查 |
+| `launcher/client/shell_paths.h` | profile/游戏目录隔离检查、`--graphics auto` 解析 |
 | `launcher/client/shell_viewport.h` | 视口与 DPR 换算 |
-| `launcher/client/ui/index.html` | 内嵌离线启动页 |
-| `launcher/client/tests/` | 路径守卫与离线导航夹具 |
+| `launcher/client/shell_multiclients.h` | 本机 MultiClients TCP 协议服务端（规范条序 117、101 置空昵称回传） |
+| `launcher/client/shell_avatar.h` | 右侧条带头像处理（自标定/洪泛/去色溢/x_rel=96 防线） |
+| `launcher/client/shell_users_store.h` | 原版 `Users.json` 无损存储（126-129）+ 旧登录存档一次性清理 |
+| `launcher/client/shell_audio.h` | WASAPI 按子进程 PID 静音（仅活动窗口发声） |
+| `launcher/client/ui/index.html` | 内嵌 Fluent UI 启动页（990×560 视口） |
+| `launcher/client/tests/` | 三套离线夹具：路径守卫、导航夹具、多开协议测试（124 项） |
 
 ## PE 内嵌资源
 
-RCDATA 1001–1005 依次为原生运行时、Ruffle 许可证、UI HTML、WebView2 LICENSE 与 NOTICE；[资源校验脚本](../tools/verify-embedded-resources.ps1) 比较五项 SHA-256。交付流程默认执行这 5 项核验。
+RCDATA 1001–1005 依次为原生运行时、Ruffle 许可证、UI HTML、WebView2 LICENSE 与 NOTICE；交付流程默认经 `mh.ps1 verify`（`Test-MhEmbeddedResources`）比对五项 SHA-256。CMake 配置期在 `client_embedded.rc` 首行记录五项 SHA，`Test-MhCmakeReuse` 据此感知嵌入资源漂移自动重配，日常改 UI 无需手动 `-Clean`。
 
 ## 消息协议
 
-- 前端 → 宿主：`viewport x y width height dpr`、`restart`、`logs`、`licenses`、`minimize`、`maximize`、`close`。
-- 宿主 → 前端：`status`、`windowState`、`requestViewport`。
+- 前端 → 宿主：`command`（`setSidebar`/`addWorkspace`/`closeWorkspace`/`setOption`/`refreshAvatar`/窗口控制等）、`viewport x y width height dpr`。
+- 宿主 → 前端：`state`（全量工作区快照：会话/选项/连接态）、`status`、`windowState`、`requestViewport`、`sidebarAnim`（侧栏滑移进度）、`toast`（轻提示）。
 
 ## 导航守卫
 
@@ -58,6 +62,13 @@ RCDATA 1001–1005 依次为原生运行时、Ruffle 许可证、UI HTML、WebVi
 | `MOLEHERO_RUFFLE_EXE` | 待内嵌运行时 EXE 路径 |
 | `MOLEHERO_RUFFLE_SHA` | 期望 SHA-256，配置期不一致即失败 |
 | `MOLEHERO_WEBVIEW2_SDK` | WebView2 SDK 目录（`tools/dependencies/`） |
+
+## Ruffle 子进程与账号存储
+
+- 启动参数：`--no-gui --graphics auto --frame-rate 30 --align top_left --force-align --letterbox off`；分槽缓存/存档按会话实例隔离（`shell_paths.h`）。
+- 账号：命令 126-129 直连原版 `%APPDATA%\RecMoleHero\Users.json`（`shell_users_store.h` 无损读写，空路径安全禁用）；首次启动一次性清理 Ruffle 旧登录存档（`launcher.ini: clearedRuffleAccounts`）。
+- 声音：WASAPI 按子进程 PID 静音（`shell_audio.h`），仅当前活动窗口发声，后台窗口自动静音，可在设置面板关闭。
+- 头像：进图后经 `WM_APP+0x432` 按需捕获右侧条带，`shell_avatar.h` 纯通用算法生成透明 PNG（规范条序 117 保证 bar 下标一致）。
 
 ## 边界
 

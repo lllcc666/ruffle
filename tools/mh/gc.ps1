@@ -43,10 +43,10 @@ function Get-MhGcPlan {
     $stamp = $Now.ToString('yyyyMMdd-HHmmss')
     $month = $Now.ToString('yyyy-MM')
 
-    # 1) Verification EXEs: only ^molehero-opt-.*\.exe$ directly in ClientDir.
+    # 1) Verification EXEs: molehero-opt-* and molehero-feat-* directly in ClientDir.
     if (Test-Path -LiteralPath $ClientDir) {
         $exes = @(Get-ChildItem -LiteralPath $ClientDir -File -Filter '*.exe' -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -match '^molehero-opt-.*\.exe$' })
+            Where-Object { $_.Name -match '^molehero-(opt|feat)-.*\.exe$' })
         $keep = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($name in $PinExe) { if ($name) { [void]$keep.Add($name) } }
         # Pinned builds never consume one of the -KeepExes slots.
@@ -95,6 +95,40 @@ function Get-MhGcPlan {
         foreach ($d in @(Get-ChildItem -LiteralPath $TempDir -Directory -Filter 'magpie-agy-*' -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime.Date -lt $Now.Date })) {
             $items.Add([pscustomobject]@{ Kind = 'Temp'; Action = 'Delete'; Path = $d.FullName; Bytes = (Get-MhGcPathBytes $d.FullName); Reason = 'stale agent scratch dir (older than today)' })
+        }
+    }
+
+    # 5) Stale interrupted test fixtures under build/fixture-* (older than a day).
+    $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+    $fixtureBuildRoot = Join-Path $repoRoot 'build'
+    if (Test-Path -LiteralPath $fixtureBuildRoot) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $fixtureBuildRoot -Directory -Filter 'fixture-*' -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -lt $Now.AddDays(-1) })) {
+            $items.Add([pscustomobject]@{ Kind = 'Fixture'; Action = 'Delete'; Path = $d.FullName; Bytes = (Get-MhGcPathBytes $d.FullName); Reason = 'stale test fixture (older than 1 day)' })
+        }
+    }
+
+    # 6) Tooling text logs in TEMP: mh-*.txt and opencode/*.log older than today.
+    if (Test-Path -LiteralPath $TempDir) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $TempDir -File -Filter 'mh-*.txt' -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime.Date -lt $Now.Date })) {
+            $items.Add([pscustomobject]@{ Kind = 'Temp'; Action = 'Delete'; Path = $f.FullName; Bytes = $f.Length; Reason = 'tooling text log (older than today)' })
+        }
+        $opencodeDir = Join-Path $TempDir 'opencode'
+        if (Test-Path -LiteralPath $opencodeDir) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $opencodeDir -File -Filter '*.log' -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime.Date -lt $Now.Date })) {
+                $items.Add([pscustomobject]@{ Kind = 'Temp'; Action = 'Delete'; Path = $f.FullName; Bytes = $f.Length; Reason = 'opencode log (older than today)' })
+            }
+        }
+    }
+
+    # 7) Mis-created %SystemDrive% directory at repo root (literal name match, empty only).
+    $sysDriveDir = Join-Path $repoRoot '%SystemDrive%'
+    if (Test-Path -LiteralPath $sysDriveDir) {
+        $strayChildren = @(Get-ChildItem -LiteralPath $sysDriveDir -Force -ErrorAction SilentlyContinue)
+        if (!$strayChildren.Count) {
+            $items.Add([pscustomobject]@{ Kind = 'StrayDir'; Action = 'Delete'; Path = $sysDriveDir; Bytes = (Get-MhGcPathBytes $sysDriveDir); Reason = 'mis-created empty %SystemDrive% dir at repo root' })
         }
     }
 

@@ -10,17 +10,20 @@
 - [shell_navigation.h](shell_navigation.h)：`ShellNavigationGuard`，控制一次性 `NavigateToString` 首屏导航与消息 origin 白名单。
 - [shell_paths.h](shell_paths.h)：启动前目录隔离、WebView2 profile 配置和实际路径核验。
 - [shell_viewport.h](shell_viewport.h)：宿主和离线夹具共用的 viewport 数值解析和裁剪。
-- [ui/index.html](ui/index.html)：可扩展现代桌面界面，与宿主通过 WebMessage 通信（`viewport`、`command` ↔ `status`、`windowState`、`requestViewport`）。
-- [CMakeLists.txt](CMakeLists.txt)：配置期核对运行时 SHA-256 与直接源码来源记录（兼容旧版来源文件），并打包 RCDATA 资源 `1001–1005`。
+- [shell_multiclients.h](shell_multiclients.h)：本机 MultiClients TCP 协议服务端（规范条序 117、101 置空昵称回传、面板移屏）。
+- [shell_avatar.h](shell_avatar.h)：右侧条带头像处理纯函数（几何自标定、逐行底色洪泛、线性去色溢、x_rel=96 三层防线）。
+- [shell_users_store.h](shell_users_store.h)：原版 `Users.json` 无损存储（126-129，空路径安全禁用）+ 一次性旧登录存档清理。
+- [shell_audio.h](shell_audio.h)：WASAPI 按子进程 PID 静音（仅活动窗口发声）。
+- [ui/index.html](ui/index.html)：Win11 Fluent UI，与宿主通过 WebMessage 通信（`command`/`viewport` ↔ `state`/`status`/`windowState`/`requestViewport`/`sidebarAnim`/`toast`）。
+- [CMakeLists.txt](CMakeLists.txt)：配置期核对运行时 SHA-256 与直接源码来源记录（兼容旧版来源文件），并打包 RCDATA 资源 `1001–1005`；构建目录固定 `build/desktop-de2bf33f`。
 - [RUFFLE-LICENSE.md](RUFFLE-LICENSE.md)：内嵌为 RCDATA `1002` 的 Ruffle 开源许可证文本。
-- [tests/README.md](tests/README.md)：离线 WebView2 导航夹具（验证导航许可与真实页面消息，不启动游戏或 Ruffle）。
+- [tests/](tests/README.md)：三套离线夹具（路径守卫、导航夹具、多开协议 124 项），不启动游戏或 Ruffle。
 
-## 快速构建（MSVC 2022 + CMake）
+## 构建与交付（统一入口）
+
+细节见 [桌面端文档](../../docs/desktop-webview2-client.md) 与 [桌面端迭代 SOP](../../docs/workflows/desktop-iteration.md)：
 
 ```powershell
-cmake -S launcher/client -B build/desktop-f2c86bd1-01 -G "Visual Studio 17 2022" -A x64 `
-  -DMOLEHERO_RUFFLE_EXE="$PWD/runtime/native/<commit>/ruffle-molehero-native-v0.8.0-win64.exe" `
-  -DMOLEHERO_RUFFLE_SHA="<verified-executable-sha256>" `
-  -DMOLEHERO_WEBVIEW2_SDK="$PWD/tools/dependencies/webview2-1.0.3595.46"
-cmake --build build/desktop-f2c86bd1-01 --config Release --parallel
+pwsh -NoProfile -File tools/mh.ps1 test -HostTests   # 三套测试并行
+pwsh -NoProfile -File tools/mh.ps1 deliver -RunTests  # 复用运行时增量交付
 ```

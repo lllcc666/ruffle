@@ -1,5 +1,8 @@
 # 运行时兼容基线
 
+> **R6 历史基线**：本文性能与运行时数字已由 R9.1 / FEAT-R7+ 取代（根因为 FEAT-R15 热同步通道验证中发现的 `ruffle_core::avm2` 模块私有不可见问题，已随用户取消该功能一并撤销）；下文 git 证据原地保留，仅作历史溯源。
+> 现行桌面端状态以 [活体交接单](HANDOFF.md) §1 与 [轮次台账](ROUNDS.md) 为准。
+
 上游 Ruffle Desktop v0.8.0（`cd4cb8f45f144d5a9209f496ee09b60ad136b5b3`）及 MoleHero 改动直接维护在仓库根目录。宿主为 WebView2；命令见 [开发指南](development.md)，轮次与指标见 [轮次台账](ROUNDS.md)，采样方法见 [帧诊断工作流](workflows/frame-diagnostics.md)。
 
 ## 问题与证据边界

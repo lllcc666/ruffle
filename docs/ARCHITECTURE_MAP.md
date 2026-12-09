@@ -29,12 +29,45 @@
 
 路径均相对仓库根目录。先按组定位文件，再看关键符号；组内文件互有交叉时以首要组为准。
 
-### 2.1 宿主启动与图形后端选择
+### 2.1 桌面宿主（`launcher/client/`）与图形后端选择
 
-- `launcher/client/shell_paths.h` — `--graphics auto` 解析与透传、宿主路径（`shell_paths_test` 覆盖）
-- `launcher/client/molehero_client.cpp` — C++20 WebView2 宿主启动；固定 `RUST_LOG`，内嵌运行时/页面/许可证
+| 文件 | 职责 |
+|---|---|
+| `molehero_client.cpp` | C++20 WebView2 宿主：窗口/会话/输入、子进程启动、头像采集管线、WASAPI 静音同步、全部定时器（97 音频 / 98 头像 / 99 侧栏） |
+| `shell_paths.h` | 路径隔离与 `--graphics auto` 解析透传（`shell_paths_test` 覆盖） |
+| `shell_navigation.h` | 导航守卫：一次性首屏 `NavigateToString` 与消息 origin 白名单 |
+| `shell_viewport.h` | 视口与 DPR 换算、离线夹具共用解析 |
+| `shell_multiclients.h` | 本机 MultiClients TCP 协议服务端（127.0.0.1，10 字节帧头）：会话状态、规范条序 117、101 置空昵称回传、面板移屏 |
+| `shell_avatar.h` | 右侧条带头像处理：几何自标定、逐行底色洪泛、空间连通域、线性去色溢、x_rel=96 三层防线、末条底框硬钳 |
+| `shell_users_store.h` | 原版 `%APPDATA%\RecMoleHero\Users.json` 无损 JSON 存储（原子写、BOM 容忍、pwd 合并保留）+ 一次性旧登录存档清理 |
+| `shell_audio.h` | WASAPI 按子进程 PID 静音：仅当前活动窗口发声，后台窗口自动静音 |
+| `ui/index.html` | 内嵌 Fluent UI（990×560 视口、侧栏滑移、设置面板含「仅当前窗口播放声音」开关） |
+| `tests/` | 三套离线夹具：`shell_paths_test`、`webview2_navigation_fixture`、`shell_multiclients_test`（124 项协议/头像/账号存储断言） |
 - `desktop/src/gui/controller.rs` — 桌面 GUI 控制与图形后端选择衔接
 - `render/wgpu/src/clap.rs` — `--graphics` 参数解析：Vulkan 优先，全链路回退 DX12/GL
+
+**Ruffle 按需条带捕获桥**（宿主 `WM_APP+0x431` 请求改窗尺寸 / `+0x432` 请求捕获右侧 194×560 条带 / `+0x433` 捕获完成回执）：
+- `render/wgpu/src/target.rs` — 区域捕获目标与回调
+- `render/wgpu/src/backend.rs` — Vulkan/DX12 后端区捕获分发
+- `desktop/src/gui/movie.rs` — GUI 侧条带捕获受理
+- `desktop/src/custom_event.rs` — `HostCaptureRightStrip` 事件定义
+- `desktop/src/app.rs` — `with_msg_hook` 父窗口校验与事件转发、捕获实现
+
+**本机 MultiClients TCP 协议速查**（服务端 = 宿主 `shell_multiclients.h`，面向原版 Client.swf / Login.swf）：
+
+| 命令 | 方向 | 含义 |
+|---|---|---|
+| 100 | 面板→宿主 | GetPid：分配会话 PID |
+| 101 | 面板↔宿主 | GetUserInfoList：回传在线角色表（昵称置空防右对齐侵入，快照保留真昵称） |
+| 102 | 面板→宿主 | SendUserInfo：上报本角色信息并广播 101+117 |
+| 104 | 宿主→面板 | RemoveClosedClient：角色掉线通知，随后广播 117 |
+| 117 | 宿主→面板 | RearrangeClientList：`uint8 count + count×uint32 LE pid` 规范条序 |
+| 119 | 宿主→面板 | PanelToRight：将原版面板移至离屏裁剪区供头像采集 |
+| 126 | 面板→宿主 | SaveSharedObjects：整表保存 Users.json |
+| 127 | 面板→宿主 | GetSharedObjects：读取 Users.json（uint32 LE 长度 + UTF-8） |
+| 128 | 面板→宿主 | SaveSingleSharedObjects：单条 upsert（保留旧 pwd） |
+| 129 | 面板→宿主 | RemoveSingleSharedObjects：按 userID 删除单条 |
+
 
 ### 2.2 内存观测、堆统计与日志台账
 

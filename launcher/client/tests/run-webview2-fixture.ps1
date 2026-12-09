@@ -4,12 +4,15 @@ param([string]$DevShell = '')
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $fixture = Join-Path $repo 'build/fixture-webview2'
-if (Test-Path -LiteralPath $fixture) { throw "Test directory already exists: $fixture" }
+if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }  # self-heal interrupted runs
 [void][IO.Directory]::CreateDirectory($fixture)
 $oldProfile = [Environment]::GetEnvironmentVariable('WEBVIEW2_USER_DATA_FOLDER', 'Process')
 try {
     $cl = 'cl.exe'
-    if (-not $DevShell -and -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    $envReady = [bool]$env:INCLUDE -and [bool]$env:LIB
+    if (-not $DevShell -and $env:MH_HOST_CL -and $envReady) {
+        $cl = $env:MH_HOST_CL
+    } elseif (-not $DevShell -and -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
         $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
         $vs = (& (Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe') -latest -products * -version '[17.1,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
         $vc = (Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Tools\MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1).FullName

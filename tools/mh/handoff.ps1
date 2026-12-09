@@ -83,7 +83,8 @@ function Get-MhHandoff {
     $deliverItems = @()
     if (Test-Path -LiteralPath $deliverDir -PathType Container) {
         try {
-            $deliverItems = @(Get-ChildItem -LiteralPath $deliverDir -Filter 'molehero-opt-*.exe' -File -ErrorAction Stop |
+            $deliverItems = @(Get-ChildItem -LiteralPath $deliverDir -Filter 'molehero-*.exe' -File -ErrorAction Stop |
+                Where-Object { $_.Name -match '^molehero-(opt|feat)-.*\.exe$' } |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 3 |
                 ForEach-Object {
                     [pscustomobject]@{
@@ -119,6 +120,18 @@ function Get-MhHandoff {
             }
         }
     } catch { $provenance = $null }
+
+    # --- fixed shared cache readiness (metadata only) ---
+    $cacheStatus = [ordered]@{}
+    try {
+        $cacheChecks = @(
+            @('cargo_home', (Join-Path $root 'build/ruffle-cargo-home')),
+            @('cargo_target', (Join-Path $root 'build/ruffle-final-fresh-check')),
+            @('cmake_build', (Join-Path $root 'build/desktop-de2bf33f')),
+            @('rustup_pool', $(if ($env:TEMP) { Join-Path $env:TEMP 'ruffle-pool-UJ6wZSZ6/rustup' } else { '' }))
+        )
+        foreach ($c in $cacheChecks) { $cacheStatus[$c[0]] = [bool]($c[1] -and (Test-Path -LiteralPath $c[1] -PathType Container)) }
+    } catch { $cacheStatus = [ordered]@{} }
 
     # --- HANDOFF.md section 1 bullet points (max 10) ---
     $handoffPoints = @()
@@ -185,6 +198,7 @@ function Get-MhHandoff {
         dirty_by_dir = $dirtyByDir
         deliverables = [pscustomobject]@{ dir = $deliverDir; items = @($deliverItems) }
         provenance = $provenance
+        caches = $cacheStatus
         handoff_points = @($handoffPoints)
         latest_session = $latestSession
     }
@@ -203,6 +217,11 @@ function Get-MhHandoff {
     if ($provenance) {
         Write-Output ('provenance: {0} commit={1} dirty={2} built={3} sha={4}' -f $provenance.dir, (& $textDash $provenance.recipe_commit), (& $textDash $provenance.source_dirty), (& $textDash $provenance.built_at), (& $textDash $provenance.runtime_sha256_short))
     } else { Write-Output 'provenance: none' }
+    if ($cacheStatus.Count) {
+        $cacheParts = @($cacheStatus.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $(if ($_.Value) { 'ok' } else { 'missing' }) })
+        Write-Output ('caches: ' + ($cacheParts -join ' '))
+    }
+    Write-Output 'quick: mh.ps1 handoff | mh.ps1 test -HostTests | mh.ps1 test -Changed | mh.ps1 deliver -RunTests | mh.ps1 gc'
     Write-Output 'handoff (§1):'
     if ($handoffPoints.Count) {
         foreach ($pt in $handoffPoints) {

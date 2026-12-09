@@ -103,23 +103,34 @@ try {
     $cmake = Join-Path $fixture 'cmake'
     [void][IO.Directory]::CreateDirectory($cmake)
     [IO.File]::WriteAllText((Join-Path $cmake 'MoleHeroDesktop.vcxproj'), '')
+    $srcDir = Join-Path $fixture 'src'
+    [void][IO.Directory]::CreateDirectory((Join-Path $srcDir 'ui'))
+    [IO.File]::WriteAllText((Join-Path $srcDir 'ui/index.html'), 'ui-fixture')
+    [IO.File]::WriteAllText((Join-Path $srcDir 'RUFFLE-LICENSE.md'), 'license-fixture')
+    [IO.File]::WriteAllText((Join-Path $srcDir 'CMakeLists.txt'), 'cmake fixture')
+    $rcLine = '// sha256: ' + $fingerprint + ' ' + (Get-MhSha256 (Join-Path $srcDir 'RUFFLE-LICENSE.md')) + ' ' + (Get-MhSha256 (Join-Path $srcDir 'ui/index.html')) + ' ' + ('d' * 64) + ' ' + ('e' * 64)
+    [IO.File]::WriteAllText((Join-Path $cmake 'client_embedded.rc'), $rcLine + [Environment]::NewLine)
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $srcDir 'CMakeLists.txt'), [DateTime]::UtcNow.AddMinutes(-5))
     $cacheLines = @('MOLEHERO_RUFFLE_EXE:FILEPATH=runtime', "MOLEHERO_RUFFLE_SHA:STRING=$fingerprint",
-        'MOLEHERO_WEBVIEW2_SDK:PATH=sdk', 'CMAKE_HOME_DIRECTORY:INTERNAL=source',
+        'MOLEHERO_WEBVIEW2_SDK:PATH=sdk', "CMAKE_HOME_DIRECTORY:INTERNAL=$srcDir",
         'CMAKE_GENERATOR:INTERNAL=Visual Studio 17 2022', 'CMAKE_GENERATOR_PLATFORM:INTERNAL=x64')
     $cmakeCache = Join-Path $cmake 'CMakeCache.txt'
     [IO.File]::WriteAllLines($cmakeCache, $cacheLines)
     $record.build_fingerprint = $fingerprint
     $record.runtime_sha256 = $fingerprint
     [IO.File]::WriteAllText($provenance, ($record | ConvertTo-Json))
-    if (!(Test-MhCmakeReuse $cmake $fixture 'runtime' $fingerprint 'sdk' 'source')) { throw 'Matching CMake cache was not reusable.' }
-    if (Test-MhCmakeReuse $cmake $fixture 'other' $fingerprint 'sdk' 'source') { throw 'Changed CMake inputs were reused.' }
+    if (!(Test-MhCmakeReuse $cmake $fixture 'runtime' $fingerprint 'sdk' $srcDir)) { throw 'Matching CMake cache was not reusable.' }
+    [IO.File]::WriteAllText((Join-Path $srcDir 'ui/index.html'), 'ui-fixture-changed')
+    if (Test-MhCmakeReuse $cmake $fixture 'runtime' $fingerprint 'sdk' $srcDir) { throw 'Stale embedded UI was reused.' }
+    [IO.File]::WriteAllText((Join-Path $srcDir 'ui/index.html'), 'ui-fixture')
+    if (Test-MhCmakeReuse $cmake $fixture 'other' $fingerprint 'sdk' $srcDir) { throw 'Changed CMake inputs were reused.' }
     [IO.File]::AppendAllText($cmakeCache, [Environment]::NewLine + 'CMAKE_SUPPRESS_REGENERATION:BOOL=ON' + [Environment]::NewLine)
-    if (Test-MhCmakeReuse $cmake $fixture 'runtime' $fingerprint 'sdk' 'source') { throw 'Disabled CMake regeneration was reused.' }
+    if (Test-MhCmakeReuse $cmake $fixture 'runtime' $fingerprint 'sdk' $srcDir) { throw 'Disabled CMake regeneration was reused.' }
     $existing = Join-Path $fixture 'existing.exe'
     [IO.File]::WriteAllText($existing, 'do not overwrite')
     $before = Get-MhSha256 $existing
     $rejected = $false
-    try { & (Join-Path $repo 'tools/deliver-desktop.ps1') -ClientDir $fixture -DeliverName 'existing.exe' -LocalBuild } catch { $rejected = $_.Exception.Message -like 'Refusing to overwrite*' }
+    try { & (Join-Path $repo 'tools/mh.ps1') deliver -ClientDir $fixture -DeliverName 'existing.exe' -LocalBuild } catch { $rejected = $_.Exception.Message -like 'Refusing to overwrite*' }
     if (!$rejected -or (Get-MhSha256 $existing) -cne $before) { throw 'Existing delivery was not safely rejected.' }
     $envState = Import-MhDevEnv -CacheDirectory $fixture
     $oldPath = $env:Path
@@ -139,6 +150,23 @@ try {
         [IO.File]::WriteAllText($cachePath, ($envData | ConvertTo-Json -Depth 6))
         if ((Import-MhDevEnv -CacheDirectory $fixture).Cache -ne 'rebuilt') { throw 'Changed tool timestamp did not invalidate the cache.' }
     } finally { [IO.File]::WriteAllText($cachePath, $savedCache) }
+    if (!(Get-Command Invoke-MhHostTests -ErrorAction SilentlyContinue)) { throw 'Invoke-MhHostTests missing.' }
+    $deliverText = [IO.File]::ReadAllText((Join-Path $repo 'tools/mh/deliver.ps1'))
+    if ($deliverText -notmatch 'Sort-Object LastWriteTimeUtc -Descending') { throw 'Deliver does not auto-select newest runtime.' }
+    if ($deliverText -notmatch 'Invoke-MhHostTests') { throw 'Deliver does not gate on Invoke-MhHostTests.' }
+    if ($deliverText -notmatch 'molehero-\$\(\$Commit\.Substring\(0, 8\)') { throw 'Deliver default naming missing.' }
+    $gcClient = Join-Path $fixture 'gc-client'
+    [void][IO.Directory]::CreateDirectory($gcClient)
+    foreach ($n in @('molehero-feat-r13-20261209.exe', 'molehero-feat-r14-20261209.exe', 'molehero-opt-r6-20261208.exe')) { [IO.File]::WriteAllText((Join-Path $gcClient $n), 'x') }
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $gcClient 'molehero-feat-r14-20261209.exe'), [DateTime]::UtcNow)
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $gcClient 'molehero-feat-r13-20261209.exe'), [DateTime]::UtcNow.AddDays(-1))
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $gcClient 'molehero-opt-r6-20261208.exe'), [DateTime]::UtcNow.AddDays(-2))
+    $gcPlan = @(Get-MhGcPlan -ClientDir $gcClient -MoleHeroRoot (Join-Path $fixture 'no-such-root') -TempDir (Join-Path $fixture 'no-such-temp') -KeepExes 1)
+    $feat14 = $gcPlan | Where-Object { $_.Path -like '*molehero-feat-r14*' }
+    $feat13 = $gcPlan | Where-Object { $_.Path -like '*molehero-feat-r13*' }
+    if (!$feat14 -or $feat14.Action -ne 'Keep' -or !$feat13 -or $feat13.Action -ne 'Delete') { throw 'Gc feat exe rotation classification wrong.' }
+    if (!(Test-MhGcProtected -Path (Join-Path $fixture 'saves/x')) -or !(Test-MhGcProtected -Path (Join-Path $fixture 'SharedObjects/x'))) { throw 'Gc protected segments not refused.' }
+    if (Test-MhGcProtected -Path (Join-Path $repo '%SystemDrive%')) { throw 'Gc literal %SystemDrive% must be plannable.' }
     Write-Output 'Workflow reuse, environment and delivery tests passed.'
 
 } finally { if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force } }

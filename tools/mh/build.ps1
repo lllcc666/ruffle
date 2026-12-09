@@ -144,6 +144,22 @@ function Test-MhCmakeReuse([string]$BuildDir, [string]$RuntimeDir, [string]$Runt
     $expected = @{ MOLEHERO_RUFFLE_EXE=$Runtime; MOLEHERO_RUFFLE_SHA=$Sha; MOLEHERO_WEBVIEW2_SDK=$Sdk; CMAKE_HOME_DIRECTORY=$Source; CMAKE_GENERATOR='Visual Studio 17 2022'; CMAKE_GENERATOR_PLATFORM='x64' }
     foreach ($name in $expected.Keys) { if (!$actual.ContainsKey($name) -or $actual[$name] -ine $expected[$name]) { return $false } }
     if ($actual['CMAKE_SUPPRESS_REGENERATION'] -match '^(?i:ON|YES|TRUE|Y|1)$') { return $false }
+    # Embedded-resource freshness: the generated .rc records configure-time
+    # SHA-256 for every embedded input. Any drift on disk (ui html, license)
+    # or a CMakeLists.txt newer than the cache invalidates reuse, so the
+    # next deliver reconfigures instead of silently shipping stale resources.
+    try {
+        $rcPath = Join-Path $BuildDir 'client_embedded.rc'
+        if (!(Test-Path -LiteralPath $rcPath -PathType Leaf)) { return $false }
+        $firstLine = [IO.File]::ReadLines($rcPath) | Select-Object -First 1
+        if ($firstLine -notmatch '^// sha256: ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64})') { return $false }
+        $recordedLicense = $Matches[2]; $recordedUi = $Matches[3]
+        $licenseNow = Get-MhSha256 (Join-Path $Source 'RUFFLE-LICENSE.md')
+        $uiNow = Get-MhSha256 (Join-Path $Source 'ui/index.html')
+        if ($licenseNow -cne $recordedLicense -or $uiNow -cne $recordedUi) { return $false }
+        $cmakeLists = Join-Path $Source 'CMakeLists.txt'
+        if ((Get-Item -LiteralPath $cmakeLists).LastWriteTimeUtc -gt (Get-Item -LiteralPath $cache).LastWriteTimeUtc) { return $false }
+    } catch { return $false }
     try {
         $manifest = Join-Path $RuntimeDir 'provenance.json'
         if (Test-Path -LiteralPath $manifest -PathType Leaf) {

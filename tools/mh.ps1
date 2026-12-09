@@ -12,7 +12,7 @@ param(
     [string]$Exe, [string]$RuntimeExe, [string]$RuntimeSha256, [string]$RuntimeLicense, [string]$UiHtml, [string]$WebLicense, [string]$WebNotice,
     [Alias('Keep')][int]$KeepExes = 2, [string[]]$PinExe = @(), [switch]$RotateLogs, [switch]$Apply, [switch]$WhatIf,
     [int]$AlignSeconds = 71, [string]$SaveBaseline, [string]$CompareBaseline,
-    [int]$Last = 0, [switch]$Timeline, [switch]$TouchChanged
+    [int]$Last = 0, [switch]$Timeline, [switch]$TouchChanged, [switch]$Sequential
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -57,7 +57,7 @@ $target = $functions[$Command]
 $allowed = (Get-Command $target).Parameters
 # Per-command parameter surface: keeps typos from silently reaching the wrong layer.
 $shape = @{
-    test   = @('Core','Audio','Wgpu','Dx12','HostTests','Scripts','All','Desktop','Changed','RefreshEnv','TouchChanged')
+    test   = @('Core','Audio','Wgpu','Dx12','HostTests','Scripts','All','Desktop','Changed','RefreshEnv','TouchChanged','Sequential')
     report = @('Session','AlignSeconds','SaveBaseline','CompareBaseline','Json','Last','Timeline')
     handoff = @('Json')
     gc     = @('KeepExes','PinExe','RotateLogs','Apply','WhatIf','ClientDir')

@@ -98,7 +98,7 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 
 ## 交付命名规范
 
-- 格式：`molehero-opt-r<N>-<YYYYMMDD>.exe`（`N` 为轮次，日期为交付当天，不含时分）。
+- 格式：`molehero-opt-r<N>-<YYYYMMDD>.exe` 或 `molehero-feat-r<N>-<YYYYMMDD>.exe`（`N` 为轮次，日期为交付当天，不含时分）；裸 `deliver` 默认名为 `molehero-<commit8>-<yyyyMMdd>.exe`。
 - **绝不覆盖**已有 EXE；同日多轮递增 `N`，不要用 `-1`/`-final` 之类的后缀。
 - 交付后立即在 [docs/ROUNDS.md](ROUNDS.md) 登记提交、字节数、EXE SHA 与运行时 SHA（缺失字段写 `— 未留存`），并同步 [活体交接单](HANDOFF.md) §1 快照与待决事项。
 - 客户端目录与 `artifacts/MoleHeroDesktop.exe` 保持一致；轮转由 `mh.ps1 gc` 负责，不手工删。
@@ -118,21 +118,27 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 
 `build/` 为编译目录，**不做遍历、不做大小统计式排查**；需要诊断时用 `mh.ps1 doctor`。
 
-## 原入口与参数
+## 统一入口矩阵（`tools/mh.ps1` 单入口）
 
-| 原脚本 | 参数（省略时沿用脚本默认值） |
-|---|---|
-| `build-local-runtime.ps1` | `-KeepOld -Force -RefreshEnv -CheckReuse`；默认均为 false。 |
-| `build-ruffle-native.ps1` | 无参数；限授权 GitHub-hosted Windows x64 工作流 |
-| `deliver-desktop.ps1` | `-RunId -Commit -DeliverName -RuntimeDir` 默认为空；`-ClientDir` 默认为客户端目录；`-LocalBuild -RunTests -SkipTests -VerifyGameInputs -Clean -KeepOldRuntimes -KeepExes` 默认均为 false。 |
-| `install-actions-build.ps1` | `-Kind Native`；`-Commit -ArtifactPath -RunId` 默认为空；`-ArtifactName` 默认 native 工件名；`-Chunks 12`（1–32）；`-KeepOld` 默认为 false。 |
-| `verify-embedded-resources.ps1` | `-Exe -RuntimeExe -RuntimeLicense -UiHtml -WebLicense -WebNotice` 必填；`-RuntimeSha256` 可选、须为 64 位十六进制。 |
+| 目标 | 命令 | 说明 |
+|---|---|---|
+| 秒级冷启动 | `mh.ps1 handoff` | 分支/HEAD/交付/运行时/缓存/速查一屏输出 |
+| 15 秒宿主迭代（日常 UI/宿主改动） | `mh.ps1 test -HostTests` | 三套宿主测试并行（路径守卫/导航夹具/多开协议 124 项） |
+| 脚本回归 | `mh.ps1 test -Scripts` | 改 `tools/mh/` 后必跑 |
+| 增量测试 | `mh.ps1 test -Changed [-TouchChanged]` | `-TouchChanged` 仅针对 `.rs` 源码 |
+| 宿主增量交付（复用运行时） | `mh.ps1 deliver -RunTests` | CMake 复用自动感知嵌入资源/`CMakeLists.txt` 变化，无需手动 `-Clean` |
+| 运行时迭代交付 | `mh.ps1 deliver -LocalBuild -RunTests` | 本地重编 Rust 运行时后打包 |
+| 仅预览构建复用判定 | `mh.ps1 build -CheckReuse` | 只报告不编译 |
+| 安全清理 | `mh.ps1 gc`（预览）/ `mh.ps1 gc -Apply` | 白名单清理、保护路径铁律，详见交接单 |
+| 资源校验 | `mh.ps1 verify ...` | 比对内嵌五项资源 SHA-256 |
 
-`mh.ps1 build/deliver/install/verify` 转发对应参数；verify 除可选 SHA 外均需路径。安装器支持 `-Commit <40位SHA> -ArtifactPath <目录或ZIP>`，校验仓库、提交、目标、PE 和来源哈希；`-RunId` 使用 gh 凭据下载。旧版已安装运行时的 `native-build-provenance.txt` 仍由 CMake 接受，JSON 来源优先。
+桌面端迭代的硬不变量与极速循环见 [桌面端迭代 SOP](workflows/desktop-iteration.md)。
+
+`tools/build-ruffle-native.ps1` 仅供授权 GitHub-hosted Windows x64 工作流（`.github/workflows/build-ruffle-native.yml`）使用；其余旧包装脚本已删除收敛至 `tools/mh.ps1`。安装器支持 `-Commit <40位SHA> -ArtifactPath <目录或ZIP>`，校验仓库、提交、目标、PE 和来源哈希；`-RunId` 使用 gh 凭据下载。旧版已安装运行时的 `native-build-provenance.txt` 仍由 CMake 接受，JSON 来源优先。
 
 ## 备用构建与排障
 
-[Actions 工作流](../.github/workflows/build-ruffle-native.yml) 以锁定依赖直接构建 Windows x64，上传可校验来源；无需复制源码。环境缓存不可用时先执行 `env -Refresh`，再核对 VS 2022、JDK 与固定 Rust 路径。配置不一致时使用 `deliver -Clean`；现有交付文件必须另取名称。日志和离线证据不足以证明游戏性能或稳定性。
+[Actions 工作流](../.github/workflows/build-ruffle-native.yml) 以锁定依赖直接构建 Windows x64，上传可校验来源；无需复制源码。环境缓存不可用时先执行 `env -Refresh`，再核对 VS 2022、JDK 与固定 Rust 路径。嵌入资源或 `CMakeLists.txt` 变化时复用校验会自动重配（无需手动 `-Clean`；`-Clean` 仅作强制手段）；现有交付文件必须另取名称。日志和离线证据不足以证明游戏性能或稳定性。
 
 ## 工具目录分层
 
