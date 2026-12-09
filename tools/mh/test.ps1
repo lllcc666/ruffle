@@ -82,7 +82,7 @@ function Invoke-MhTests {
         foreach ($name in 'test-client-resources.ps1', 'test-frame-diagnostics.ps1', 'test-mh.ps1') { & (Join-Path $PSScriptRoot "../tests/$name"); if (!$?) { throw "Test failed: $name" } }
     }
     if ($HostTests) {
-        foreach ($name in 'run-shell-paths-test.ps1', 'run-webview2-fixture.ps1') { & (Join-Path $root "launcher/client/tests/$name"); if (!$?) { throw "Test failed: $name" } }
+        foreach ($name in 'run-shell-paths-test.ps1', 'run-webview2-fixture.ps1', 'run-multiclients-test.ps1') { & (Join-Path $root "launcher/client/tests/$name"); if (!$?) { throw "Test failed: $name" } }
     }
     if ($Core -or $Audio -or $Wgpu -or $Dx12 -or $Desktop) {
         if ($TouchChanged) {

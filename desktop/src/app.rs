@@ -1,5 +1,5 @@
 use crate::custom_event::{OpenType, RuffleEvent};
-use crate::gui::{GuiController, MENU_HEIGHT};
+use crate::gui::{GuiController, MENU_HEIGHT, MovieView};
 use crate::player::{LaunchOptions, PlayerController};
 use crate::preferences::GlobalPreferences;
 use crate::util::{
@@ -14,6 +14,9 @@ use ruffle_core::events::{ImeEvent, ImeNotification, PlayerNotification};
 use ruffle_core::swf::HeaderExt;
 use ruffle_frontend_utils::content::ContentDescriptor;
 use ruffle_render::backend::ViewportDimensions;
+use ruffle_render_wgpu::backend::WgpuRenderBackend;
+use ruffle_render_wgpu::target::{RegionCaptureCallback, SwapChainTarget};
+use std::any::Any;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -43,6 +46,58 @@ fn molehero_parent_window() -> Option<winit::raw_window_handle::RawWindowHandle>
         return None;
     }
     Some(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd)))
+}
+#[cfg(target_os = "windows")]
+const MOLEHERO_CAPTURE_RIGHT_STRIP: u32 = 0x8000 + 0x432;
+#[cfg(target_os = "windows")]
+const MOLEHERO_RIGHT_STRIP_CAPTURED: u32 = 0x8000 + 0x433;
+
+#[cfg(target_os = "windows")]
+fn molehero_host_hwnd() -> Option<isize> {
+    std::env::var("MOLEHERO_PARENT_HWND").ok()?.parse::<isize>().ok().filter(|v| *v != 0)
+}
+
+#[cfg(target_os = "windows")]
+fn molehero_post_right_strip_captured(host: isize, success: bool) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostMessageW(hwnd: *mut std::ffi::c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetParent(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    unsafe {
+        // MOLEHERO_PARENT_HWND is the viewport STATIC; the host main window
+        // (its parent) owns the capture-result handler.
+        let parent = GetParent(host as *mut std::ffi::c_void);
+        let target = if parent.is_null() { host } else { parent as isize };
+        PostMessageW(
+            target as *mut std::ffi::c_void,
+            MOLEHERO_RIGHT_STRIP_CAPTURED,
+            std::process::id() as usize,
+            if success { 1 } else { 0 },
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn molehero_capture_callback(host: isize, path: std::path::PathBuf) -> RegionCaptureCallback {
+    Box::new(move |result| {
+        let mut ok = false;
+        if let Some((w, h, rgba)) = result {
+            if w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4 {
+                let mut bytes = Vec::with_capacity(8 + rgba.len());
+                bytes.extend_from_slice(&w.to_le_bytes());
+                bytes.extend_from_slice(&h.to_le_bytes());
+                bytes.extend_from_slice(&rgba);
+                let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
+                ok = std::fs::write(&tmp, &bytes).is_ok()
+                    && (std::fs::rename(&tmp, &path).is_ok() || {
+                        let _ = std::fs::remove_file(&path);
+                        std::fs::rename(&tmp, &path).is_ok()
+                    });
+            }
+        }
+        molehero_post_right_strip_captured(host, ok);
+    })
 }
 
 // An embedded child does not automatically own Win32 keyboard focus when
@@ -478,6 +533,69 @@ impl MainWindow {
         self.render_movie_if_needed();
     }
 
+    #[cfg(target_os = "windows")]
+    fn capture_right_strip(&mut self) {
+        let Some(host) = molehero_host_hwnd() else { return; };
+        let Some(path_os) = std::env::var_os("MOLEHERO_STRIP_CAPTURE_PATH")
+            .filter(|v| !v.is_empty())
+        else {
+            molehero_post_right_strip_captured(host, false);
+            return;
+        };
+        let path = std::path::PathBuf::from(path_os);
+        let Some(mut player) = self.player.get() else {
+            molehero_post_right_strip_captured(host, false);
+            return;
+        };
+        let dims = player.viewport_dimensions();
+        if dims.width == 0 || dims.height == 0 {
+            molehero_post_right_strip_captured(host, false);
+            return;
+        }
+        // The panel logical rect is x=990..1184 of the 990x560 stage.
+        // Scaling by the stage-height ratio keeps the rect exact at any
+        // window size (identical to width*990/1184 in the default geometry).
+        let strip_x = ((dims.height as f64) * 990.0 / 560.0).round() as u32;
+        let strip_w = ((dims.height as f64) * 194.0 / 560.0).round() as u32;
+        let strip_w = strip_w.min(dims.width.saturating_sub(strip_x));
+        if strip_w == 0 {
+            molehero_post_right_strip_captured(host, false);
+            return;
+        }
+        let mut handled = false;
+        if let Some(backend) =
+            <dyn Any>::downcast_mut::<WgpuRenderBackend<MovieView>>(player.renderer_mut())
+        {
+            handled = true;
+            let _ = backend.target_mut().request_region_capture(
+                strip_x,
+                0,
+                strip_w,
+                dims.height,
+                molehero_capture_callback(host, path.clone()),
+            );
+        } else if let Some(backend) = <dyn Any>::downcast_mut::<
+            WgpuRenderBackend<SwapChainTarget>,
+        >(player.renderer_mut())
+        {
+            handled = true;
+            let _ = backend.request_region_capture(
+                strip_x,
+                0,
+                strip_w,
+                dims.height,
+                molehero_capture_callback(host, path.clone()),
+            );
+        }
+        if !handled {
+            molehero_capture_callback(host, path)(None);
+        }
+        drop(player);
+        self.gui.window().request_redraw();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn capture_right_strip(&mut self) {}
     fn render_movie_if_needed(&self) {
         let mut player = self.player.get();
         let player_needs_render = player.as_ref().is_some_and(|p| p.needs_render());
@@ -526,6 +644,9 @@ impl App {
             }
         } else { None };
         #[cfg(target_os = "windows")]
+        let capture_event_proxy: Arc<std::sync::Mutex<Option<EventLoopProxy<RuffleEvent>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        #[cfg(target_os = "windows")]
         if let Some(winit::raw_window_handle::RawWindowHandle::Win32(parent)) = host_parent
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -534,11 +655,23 @@ impl App {
             use winit::platform::windows::EventLoopBuilderExtWindows;
 
             let parent = parent.hwnd.get();
+            let hook_proxy = capture_event_proxy.clone();
             builder.with_msg_hook(move |message| {
                 // Winit supplies a valid MSG pointer only for this callback. The host
                 // keeps its parent HWND alive until this child process has exited.
                 // Apply the host's resize on the window-owning thread without blocking it.
                 let message = unsafe { &*message.cast::<MSG>() };
+                if message.message == MOLEHERO_CAPTURE_RIGHT_STRIP {
+                    if unsafe { GetParent(message.hwnd) } as isize != parent {
+                        return false;
+                    }
+                    if let Ok(slot) = hook_proxy.lock()
+                        && let Some(proxy) = slot.as_ref()
+                    {
+                        let _ = proxy.send_event(RuffleEvent::HostCaptureRightStrip);
+                    }
+                    return true;
+                }
                 if message.message != WM_APP + 0x431
                     || message.wParam == 0
                     || message.wParam > u16::MAX as usize
@@ -566,6 +699,10 @@ impl App {
             });
         }
         let event_loop = builder.build()?;
+        #[cfg(target_os = "windows")]
+        if let Ok(mut slot) = capture_event_proxy.lock() {
+            *slot = Some(event_loop.create_proxy());
+        }
 
         let mut font_database = fontdb::Database::default();
         font_database.load_system_fonts();
@@ -847,6 +984,10 @@ impl ApplicationHandler<RuffleEvent> for App {
                         main_window.gui.set_ime_allowed(false);
                     }
                 }
+            }
+
+            (Some(main_window), RuffleEvent::HostCaptureRightStrip) => {
+                main_window.capture_right_strip();
             }
 
             (_, RuffleEvent::ExitRequested) => {

@@ -264,6 +264,17 @@ impl WgpuRenderBackend<SwapChainTarget> {
             SwapChainTarget::new(surface, &descriptors.adapter, size, &descriptors.device);
         Ok(())
     }
+
+    pub fn request_region_capture(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        callback: crate::target::RegionCaptureCallback,
+    ) -> bool {
+        self.target.request_region_capture(x, y, width, height, callback)
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -612,6 +623,10 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
     pub fn target(&self) -> &T {
         &self.target
+    }
+
+    pub fn target_mut(&mut self) -> &mut T {
+        &mut self.target
     }
 
     pub fn device(&self) -> &wgpu::Device {

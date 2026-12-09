@@ -6,180 +6,491 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
   <title>摩尔勇士</title>
   <style>
-    :root{color-scheme:light;font-family:"Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;font-size:13px;color:#23334a;background:#eef3f8}
+    :root{--ease-out:cubic-bezier(0.16,1,0.3,1);--ease-io:cubic-bezier(0.4,0,0.2,1);--dur-fast:140ms;--dur-mid:240ms;--dur-slow:300ms;color-scheme:light;font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,sans-serif;font-size:13px;color:#1F2A3D;background:#F3F5F9}
     *{box-sizing:border-box}
     html,body{width:100%;height:100%;margin:0;overflow:hidden}
     button{font:inherit}
-    button:focus-visible{outline:2px solid #1986e8;outline-offset:2px}
+    button:focus-visible{outline:2px solid #0067C0;outline-offset:2px}
     button:disabled{cursor:default;opacity:.48}
     .symbols{position:absolute;width:0;height:0;overflow:hidden}
     .icon{display:block;width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-    .app{display:flex;flex-direction:column;width:100%;height:100%;min-width:0}
-    .topbar{display:flex;align-items:stretch;flex:0 0 48px;min-width:0;padding-left:11px;background:#fff;border-bottom:1px solid #dde7f0;user-select:none;app-region:drag;-webkit-app-region:drag}
-    .brand{display:flex;align-items:center;gap:9px;min-width:0}
-    .brand-mark{display:grid;place-items:center;width:30px;height:30px;flex:none;color:#fff;background:linear-gradient(145deg,#1599ef,#1476da);border:1px solid #0d7bd7;border-radius:9px;box-shadow:0 2px 5px #1689dc25}
-    .brand-mark .icon{width:19px;height:19px;stroke-width:1.8}
-    .brand-title{color:#1c2e46;font-size:15px;font-weight:700;letter-spacing:.03em;white-space:nowrap}
-    .top-spacer{flex:1;min-width:12px}
-    .connection{display:inline-flex;align-items:center;gap:7px;max-width:min(31vw,300px);padding:5px 9px;color:#6b7d91;background:#f4f7fa;border:1px solid #e8edf3;border-radius:999px;white-space:nowrap;align-self:center}
-    .connection .text{overflow:hidden;text-overflow:ellipsis}
-    .dot{width:7px;height:7px;flex:none;border-radius:50%;background:#99aabc}
-    [data-state="loading"] .dot{background:#e8ad50;box-shadow:0 0 0 3px #fbefdc}
-    [data-state="ready"] .dot{background:#41bb8b;box-shadow:0 0 0 3px #e4f6ee}
-    [data-state="error"] .dot{background:#e27676;box-shadow:0 0 0 3px #fbe9e9}
-    .top-actions{display:flex;align-items:center;gap:5px;margin-left:12px}
-    .top-actions,.caption-buttons{app-region:no-drag;-webkit-app-region:no-drag}
-    .caption-buttons{display:flex;margin-left:13px;border-left:1px solid #e4eaf1}
-    .caption-button{display:grid;place-items:center;width:43px;padding:0;color:#4b5e75;background:transparent;border:0;cursor:pointer}
-    .caption-button:hover{background:#eef4fa;color:#182a42}
-    .caption-button[data-command="close"]:hover{color:#fff;background:#c42b3b}
+    .app{display:flex;flex-direction:column;width:100%;height:100%;min-width:0;background:#F3F5F9;animation:shellIn var(--dur-mid) var(--ease-out) both}
+    @keyframes shellIn{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+    .topbar{display:flex;align-items:center;flex:0 0 44px;min-width:0;padding-left:10px;background:#F3F5F9;border-bottom:1px solid #E1E7F0;user-select:none;app-region:drag;-webkit-app-region:drag}
+    .brand{display:flex;align-items:center;gap:8px;flex:none;min-width:0}
+    .brand-mark{display:grid;place-items:center;width:22px;height:22px;flex:none;color:#fff;background:linear-gradient(145deg,#2B8FE8,#0067C0);border:1px solid #005CA8;border-radius:6px;box-shadow:0 1px 3px #0067C033}
+    .brand-mark .icon{width:13px;height:13px;stroke-width:1.9}
+    .brand-mark{transition:box-shadow var(--dur-mid) var(--ease-out)}
+    .brand:hover .brand-mark{box-shadow:0 3px 10px rgba(0,103,192,0.35)}
+    .brand-title{color:#16263D;font-size:13px;font-weight:600;letter-spacing:.02em;white-space:nowrap}
+    .dot{position:relative;width:7px;height:7px;flex:none;border-radius:50%;background:#9AA9BE;transition:background-color var(--dur-mid) var(--ease-out)}
+    [data-state="loading"] .dot{background:#E8A33D}
+    [data-state="loading"] .dot::after{content:"";position:absolute;inset:0;border-radius:50%;background:#E8A33D;opacity:.55;animation:dotPulse 1.8s var(--ease-out) infinite}
+    [data-state="ready"] .dot{background:#2F9E6E}
+    [data-state="error"] .dot{background:#D64541}
+    @keyframes dotPulse{0%{transform:scale(1);opacity:.55}70%{transform:scale(2.6);opacity:0}100%{transform:scale(2.6);opacity:0}}
+    .top-toolbar{display:flex;align-items:center;gap:6px;flex:none;margin-left:16px;app-region:no-drag;-webkit-app-region:no-drag}
+    .tb-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 11px;color:#24344E;background:#FFFFFF;border:1px solid #D8E2EF;border-radius:7px;box-shadow:0 1px 2px #1018280D;cursor:pointer;white-space:nowrap;font-size:12.5px;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out),box-shadow var(--dur-fast) var(--ease-out)}
+    .tb-btn:hover{background:#EAF3FC;border-color:#BDD7F0;color:#0067C0;box-shadow:0 3px 8px rgba(16,24,40,0.10)}
+    .tb-btn:active{transform:scale(0.975)}
+    .tb-btn .icon{width:15px;height:15px}
+    .tb-group{display:inline-flex}
+    .tb-group .tb-main{border-radius:7px 0 0 7px;color:#FFFFFF;background:#0067C0;border-color:#005CA8}
+    .tb-group .tb-main:hover{background:#005FB8;color:#FFFFFF}
+    .tb-group .tb-sub{border-radius:0 7px 7px 0;border-left-color:#BDD7F0;padding:0 9px;color:#005FB8}
+    .tb-icon{width:32px;padding:0}
+    .tb-icon.spinning .icon{animation:reloadSpin 560ms var(--ease-io)}
+    @keyframes reloadSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+    .toast-wrap{flex:1;display:flex;justify-content:center;min-width:0;padding:0 8px;pointer-events:none}
+    .toast{max-width:300px;padding:5px 12px;overflow:hidden;color:#FFFFFF;background:#1F2A3D;border-radius:999px;font-size:11.5px;line-height:1.4;white-space:nowrap;text-overflow:ellipsis;opacity:0;transform:translateY(-5px) scale(0.94);pointer-events:none;transition:opacity 260ms var(--ease-out),transform 260ms var(--ease-out)}
+    .toast.show{opacity:1;transform:none}
+    .top-controls{display:flex;align-items:center;flex:none;app-region:no-drag;-webkit-app-region:no-drag}
+    .toggle-panel-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;margin-right:8px;color:#24344E;background:#FFFFFF;border:1px solid #D8E2EF;border-radius:7px;box-shadow:0 1px 2px #1018280D;cursor:pointer;white-space:nowrap;font-size:12.5px;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out),box-shadow var(--dur-fast) var(--ease-out)}
+    .toggle-panel-btn:hover{background:#EAF3FC;border-color:#BDD7F0;color:#0067C0}
+    .toggle-panel-btn:active{transform:scale(0.975)}
+    .toggle-panel-btn .icon{width:15px;height:15px}
+    .caption-buttons{display:flex;align-self:stretch}
+    .caption-button{display:grid;place-items:center;width:46px;padding:0;color:#2C3E55;background:transparent;border:0;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
+    .caption-button:hover{background:#E7EEF6;color:#000000}
+    /* caption buttons: pure colour hover, no transform */
+    .caption-button[data-command="close"]:hover{color:#FFFFFF;background:#C42B1C}
     .caption-button:focus-visible{outline-offset:-3px}
-    .caption-button .icon{width:14px;height:14px}
+    .caption-button .icon{width:15px;height:15px;stroke-width:1.4}
     .caption-button .restore,.caption-button[aria-pressed="true"] .maximize{display:none}
     .caption-button[aria-pressed="true"] .restore{display:block}
-    .icon-button,.quiet-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:30px;padding:0 9px;color:#53667b;background:transparent;border:1px solid transparent;border-radius:6px;cursor:pointer;white-space:nowrap}
-    .icon-button:hover,.quiet-button:hover{color:#167ad4;background:#f0f7fe;border-color:#d9eafa}
-    .icon-button:active,.quiet-button:active{background:#e6f2fd}
-    .primary-action{color:#1479d3;background:#eef7ff;border-color:#d9ebfa}
-    .game-area{display:grid;place-items:center;flex:1 1 0;min-height:0;margin:10px 11px 0;container-type:size}
-    .game-frame{width:min(100cqw,calc(100cqh * 990 / 560));aspect-ratio:990 / 560;outline:1px solid #b9cbdc;box-shadow:0 4px 16px #25476320}
-    #game-viewport{position:relative;display:grid;place-items:center;width:100%;height:100%;min-width:0;min-height:0;overflow:hidden;background:#f9fbfd;color:#334b67}
-    .placeholder{display:flex;flex-direction:column;align-items:center;gap:9px;padding:20px;text-align:center}
-    .placeholder-icon{display:grid;place-items:center;width:37px;height:37px;color:#3478b4;background:#edf5fc;border:1px solid #dfedf8;border-radius:11px}
-    .placeholder-icon .icon{width:20px;height:20px}
-    .placeholder-title{color:#233c59;font-size:15px;font-weight:650}
-    .placeholder-copy{max-width:360px;color:#5d728a;font-size:12px;line-height:1.6;white-space:pre-line}
-    .workspace{display:flex;flex:0 0 116px;flex-direction:column;min-height:0;margin:10px 11px 8px;overflow:hidden;background:#fff;border:1px solid #dde6ee;border-radius:6px;box-shadow:0 2px 8px #34587e08}
-    .workspace-bar{display:flex;flex:0 0 39px;align-items:stretch;min-width:0;border-bottom:1px solid #e7edf3}
-    .tabs{display:flex;align-items:stretch;min-width:0;padding-left:10px}
-    .tab{display:inline-flex;align-items:center;justify-content:center;gap:6px;position:relative;min-width:83px;padding:0 10px;color:#75869a;background:transparent;border:0;cursor:pointer;white-space:nowrap}
-    .tab .icon{width:15px;height:15px}
-    .tab:hover{color:#147ed8}
-    .tab[aria-selected="true"]{color:#137ed9;font-weight:600}
-    .tab[aria-selected="true"]::after{position:absolute;right:8px;bottom:0;left:8px;height:2px;background:#168be8;content:""}
-    .workspace-actions{display:flex;align-items:center;gap:3px;margin-left:auto;padding:0 9px}
-    .workspace-actions .quiet-button{min-height:27px;padding:0 7px;font-size:12px}
-    .panels{flex:1;min-height:0}
-    .panel{height:100%}
-    .panel[hidden]{display:none!important}
-    .overview{display:flex;align-items:center}
-    .pane{position:relative;min-width:0;padding:11px 15px}
-    .pane-main{display:flex;align-items:center;gap:9px;min-width:0}
-    .pane-icon{display:grid;place-items:center;width:32px;height:32px;flex:none;color:#4190d2;background:#edf7ff;border-radius:9px}
-    .pane-icon .icon{width:17px;height:17px}
-    .pane-copy{min-width:0}
-    .pane-title{overflow:hidden;color:#485d73;font-size:12px;font-weight:600;text-overflow:ellipsis;white-space:nowrap}
-    .pane-description{overflow:hidden;margin-top:4px;color:#98a6b5;font-size:11px;text-overflow:ellipsis;white-space:nowrap}
-    .empty-panel{display:flex;align-items:center;justify-content:center;gap:12px;height:100%;padding:16px}
-    .empty-panel .pane-icon{width:38px;height:38px}
-    .empty-panel .pane-title{font-size:13px}
-    .empty-panel .pane-description{white-space:normal}
-    @media (max-width:760px){.top-actions{margin-left:5px}.top-actions .button-label,.workspace-actions .button-label{display:none}.top-actions .icon-button{width:31px;padding:0}.connection{max-width:28vw}.workspace-actions .quiet-button{width:29px;padding:0}.pane{padding-right:9px;padding-left:10px}}
-    @media (max-width:540px){.connection{max-width:25vw}.tab{min-width:68px;padding:0 6px}.workspace-actions{padding-right:3px}}
-    @media (max-height:620px){.topbar{flex-basis:44px}.workspace{flex-basis:98px;margin-top:7px}.workspace-bar{flex-basis:35px}.game-area{margin-top:7px}}
+    .workspace-body{display:flex;flex:1 1 0;min-height:0;min-width:0;padding:4px 10px 10px;gap:0}
+    .side-slot{flex:0 0 254px;width:254px;min-width:0;min-height:0;padding-left:10px;overflow:hidden}
+    .side-panel{width:244px;height:100%;overflow:hidden;background:#FFFFFF;border:1px solid rgba(15,23,42,0.08);border-radius:10px;box-shadow:0 2px 10px rgba(15,23,42,0.04);opacity:1;transition:opacity var(--dur-mid) var(--ease-out)}
+    .app.panel-collapsed .side-slot{flex-basis:0;width:0;pointer-events:none}
+    .app.panel-collapsed .side-panel{opacity:0}
+    .app.animating-sidebar .side-slot{flex-basis:clamp(0px,calc(100% - var(--anim-game-w, 990px)),254px);width:clamp(0px,calc(100% - var(--anim-game-w, 990px)),254px)}
+    .side-inner{display:flex;flex-direction:column;width:244px;height:100%}
+    .side-header{display:flex;flex:0 0 46px;align-items:center;gap:8px;padding:0 8px 0 10px;border-bottom:1px solid #EEF2F6}
+    .seg{position:relative;display:flex;flex:1;padding:2px;background:#EDF1F6;border:1px solid #E1E8F0;border-radius:8px}
+    .seg-thumb{position:absolute;top:2px;bottom:2px;left:2px;width:calc(50% - 3px);background:#FFFFFF;border-radius:6px;box-shadow:0 1px 3px rgba(16,24,40,0.12);transition:transform var(--dur-mid) var(--ease-out)}
+    .seg-btn{position:relative;z-index:1;flex:1;height:26px;color:#5B6B82;background:transparent;border:0;border-radius:6px;font-size:12.5px;font-weight:600;cursor:pointer;transition:color var(--dur-mid) var(--ease-out)}
+    .seg-btn[aria-selected="true"]{color:#0067C0}
+    .side-collapse-btn{display:grid;place-items:center;width:26px;height:26px;flex:none;color:#5B6B82;background:transparent;border:0;border-radius:6px;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),color var(--dur-fast) var(--ease-out)}
+    .side-collapse-btn:hover{color:#005FB8;background:#EAF3FC}
+    .side-collapse-btn:active{transform:scale(0.975)}
+    .side-collapse-btn .icon{width:14px;height:14px}
+    .side-panels{flex:1;min-height:0}
+    .side-page{height:100%}
+    .side-page[hidden]{display:none!important}
+    .side-page.panel-in{animation:panelIn var(--dur-mid) var(--ease-out) both}
+    @keyframes panelIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+    @keyframes cardIn{from{opacity:0;transform:translateY(8px) scale(0.97)}to{opacity:1;transform:none}}
+    .session-card.card-in{animation:cardIn var(--dur-mid) var(--ease-out) both}
+    .side-page-inner{display:flex;flex-direction:column;height:100%;padding:10px;overflow:hidden}
+    .session-list{display:flex;flex:1;flex-direction:column;gap:8px;min-height:0;overflow-y:auto;padding-right:1px}
+    .session-card{position:relative;display:flex;align-items:center;gap:10px;padding:9px 10px;background:#F7F9FC;border:1px solid #E3E8F0;border-radius:9px;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),box-shadow var(--dur-fast) var(--ease-out),transform var(--dur-fast) var(--ease-out)}
+    .session-card:hover{background:#EAF3FC}
+    .session-card:active{transform:scale(0.98)}
+    .session-card.active{background:#EAF3FC;border-color:#BDD7F0;box-shadow:inset 0 0 0 1px #BDD7F0}
+    .session-card.active::before{content:"";position:absolute;left:0;top:10px;bottom:10px;width:3px;border-radius:0 3px 3px 0;background:#0067C0}
+    .avatar-wrap{position:relative;width:72px;height:56px;flex:none;padding:0;background:transparent;border:none;box-shadow:none;border-radius:0;overflow:visible}
+    .avatar-img{display:block;width:100%;height:100%;padding:0;object-fit:contain;object-position:center bottom;transition:opacity var(--dur-mid) var(--ease-out)}
+    .avatar-placeholder{display:grid;place-items:center;width:100%;height:100%;color:#8A97A8;background:transparent;border:none;box-shadow:none}
+    .avatar-placeholder .icon{width:22px;height:22px}
+    .session-lv{flex:none;padding:1px 6px;color:#005FB8;background:#E3EFFE;border:1px solid #C7DFFB;border-radius:999px;font-size:10px;font-weight:600;line-height:1.35;white-space:nowrap}
+    .session-text{flex:1;min-width:0;display:flex;flex-direction:column;height:56px}
+    .session-row1{display:flex;align-items:center;gap:6px;min-width:0}
+    .session-title{flex:1;min-width:0;overflow:hidden;color:#1F2A3D;font-size:13px;font-weight:600;white-space:nowrap;text-overflow:ellipsis}
+    .session-row2{display:flex;align-items:center;gap:6px;margin-top:2px;min-width:0}
+    .session-prof{overflow:hidden;color:#52657D;font-size:11px;white-space:nowrap;text-overflow:ellipsis}
+    .session-row3{display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:auto}
+    .session-idnum{color:#8494AA;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+    .session-dot{width:7px;height:7px;flex:none;border-radius:50%;background:#C3CEDD}
+    .session-dot.on{background:#2F9E6E}
+    .card-actions{display:flex;gap:4px;opacity:0;transition:opacity var(--dur-fast) var(--ease-out)}
+    .session-card:hover .card-actions,.session-card.active .card-actions,.session-card:focus-within .card-actions{opacity:1}
+    .session-icon-btn{appearance:none;-webkit-appearance:none;padding:0;margin:0;width:24px;height:24px;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;line-height:0;font-size:0;flex:none;color:#5B6B82;background:#FFFFFF;border:1px solid #E3E8F0;border-radius:6px;box-shadow:0 1px 2px rgba(16,24,40,0.06);cursor:pointer;transition:color var(--dur-fast) var(--ease-out),background-color var(--dur-fast) var(--ease-out),transform var(--dur-fast) var(--ease-out)}
+    .session-icon-btn:hover{color:#005FB8;background:#EAF3FC}
+    .session-icon-btn:active{transform:scale(0.975)}
+    .session-icon-btn.danger:hover{color:#C42B1C;background:#FDECEA}
+    .session-icon-btn .icon{display:block;flex-shrink:0;width:14px;height:14px}
+    .accent-btn{height:36px;flex:none;margin-top:10px;color:#FFFFFF;background:#0067C0;border:1px solid #005CA8;border-radius:8px;box-shadow:0 1px 3px #0067C04D;font-size:13px;font-weight:600;cursor:pointer;transition:background-color var(--dur-fast) var(--ease-out),border-color var(--dur-fast) var(--ease-out),box-shadow var(--dur-fast) var(--ease-out),transform var(--dur-fast) var(--ease-out),opacity var(--dur-fast) var(--ease-out)}
+    .accent-btn:hover{background:#005FB8}
+    .accent-btn:active{transform:scale(0.975)}
+    .accent-btn{position:relative;overflow:hidden}
+    .setting-card{display:flex;align-items:center;gap:10px;margin-bottom:8px;padding:11px 12px;background:#F7F9FC;border:1px solid #E3E8F0;border-radius:9px}
+    .setting-text{flex:1;min-width:0}
+    .setting-title{display:block;color:#1F2A3D;font-size:13px;font-weight:600}
+    .setting-sub{display:block;margin-top:2px;color:#52657D;font-size:11px;line-height:1.45}
+    .switch{position:relative;width:40px;height:21px;flex:none;padding:0;background:#E8EDF3;border:1px solid #C9D4E4;border-radius:999px;cursor:pointer;transition:background-color var(--dur-mid) var(--ease-out),border-color var(--dur-mid) var(--ease-out)}
+    .switch-knob{position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#FFFFFF;box-shadow:0 1px 2px #10182826;transition:transform 220ms var(--ease-out)}
+    .switch[aria-checked="true"]{background:#0067C0;border-color:#0067C0}
+    .switch[aria-checked="true"] .switch-knob{transform:translateX(19px)}
+    .socket-card{margin-top:auto;padding:8px 10px;color:#52657D;background:#F7F9FC;border:1px solid #E3E8F0;border-radius:8px;font-size:11px;line-height:1.45;text-align:center}
+    .game-area{display:grid;place-items:center;flex:1 1 0;min-width:0;min-height:0;container-type:size}
+    .game-frame{width:min(100cqw,calc(100cqh * 990 / 560));aspect-ratio:990 / 560;outline:1px solid rgba(15,23,42,0.10);box-shadow:0 4px 20px rgba(15,23,42,0.08),0 1px 4px rgba(15,23,42,0.04);background:#F9FBFD}
+    #game-viewport{position:relative;display:grid;place-items:center;width:100%;height:100%;min-width:0;min-height:0;overflow:hidden;background:#F9FBFD;color:#334B67}
+    .placeholder{display:flex;flex-direction:column;align-items:center;gap:8px;max-width:78%;padding:20px 26px;text-align:center;background:#FFFFFF;border:1px solid #E3E8F0;border-radius:10px;box-shadow:0 4px 14px #1018280F}
+    .placeholder-icon{display:grid;place-items:center;width:36px;height:36px;color:#0067C0;background:#EAF3FC;border:1px solid #D8E9F8;border-radius:9px}
+    .placeholder-icon .icon{width:19px;height:19px}
+    .spinner{width:26px;height:26px;border-radius:50%;border:3px solid #D8E9F8;border-top-color:#0067C0;animation:spin 0.9s linear infinite}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    body[data-state="loading"] .placeholder-icon{display:none}
+    body:not([data-state="loading"]) .spinner{display:none}
+    .placeholder-title{color:#1C2E46;font-size:14px;font-weight:600}
+    .placeholder-copy{max-width:340px;color:#52657D;font-size:12px;line-height:1.55;white-space:pre-line}
+    @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:0.01ms!important;animation-iteration-count:1!important;transition-duration:0.01ms!important}}
   </style>
 </head>
 <body data-state="loading">
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.8 19 5v5.7c0 4.4-2.8 7.9-7 10.3-4.2-2.4-7-5.9-7-10.3V5l7-2.2Z"/><path d="m8.7 11.4 2.2 2.2 4.5-4.6"/></symbol>
     <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-4l-2 2"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14 4l2-2"/><path d="M20 20v-5h-5"/></symbol>
-    <symbol id="i-book" viewBox="0 0 24 24"><path d="M5 4.5h10a3 3 0 0 1 3 3v12H8a3 3 0 0 0-3 1z"/><path d="M5 4.5v13a3 3 0 0 1 3-3h10M9 8h5"/></symbol>
-    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
-    <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 19.5h16M7 17v-5M12 17V6M17 17v-8"/><circle cx="7" cy="10" r="1"/><circle cx="12" cy="4" r="1"/><circle cx="17" cy="7" r="1"/></symbol>
-    <symbol id="i-tools" viewBox="0 0 24 24"><path d="M14.5 5.5a4.1 4.1 0 0 0-4.7 5.2l-5.1 5.1a2 2 0 1 0 2.8 2.8l5.1-5.1a4.1 4.1 0 0 0 5.2-4.7l-2.5 2.1-2.2-2.2 1.4-3.2Z"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><rect x="3" y="6.5" width="18" height="12" rx="2"/><path d="M8.5 6.5 10 4h4l1.5 2.5"/><circle cx="12" cy="12.5" r="3.2"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4.5 13.5H11L9.8 22 19 10h-6.5L13 2Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.2"/><path d="M3.5 19.5c.8-3 2.8-4.5 5.5-4.5s4.7 1.5 5.5 4.5"/><circle cx="17" cy="9.5" r="2.6"/><path d="M15.8 14.6c2.4.1 4.1 1.6 4.8 4.4"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.4 2.4 3.6 5.2 3.6 8.5s-1.2 6.1-3.6 8.5c-2.4-2.4-3.6-5.2-3.6-8.5s1.2-6.1 3.6-8.5"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M14.5 4.5v15"/><path d="M17.2 10.5h1.6M17.2 13.5h1.6"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5"/></symbol>
     <symbol id="i-game" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 10v5M5.5 12.5h5M16 11h.01M18.5 14h.01"/></symbol>
-    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
-    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7V5.5h6l2 2H20v10.8a1.2 1.2 0 0 1-1.2 1.2H4.7a1.2 1.2 0 0 1-1.2-1.2V7Z"/></symbol>
+    <symbol id="i-close" viewBox="0 0 16 16"><path d="m3.5 3.5 9 9m0-9-9 9"/></symbol>
     <symbol id="i-minimize" viewBox="0 0 16 16"><path d="M3 8h10"/></symbol>
     <symbol id="i-maximize" viewBox="0 0 16 16"><rect x="3" y="3" width="10" height="10" rx=".4"/></symbol>
     <symbol id="i-restore" viewBox="0 0 16 16"><path d="M6 4V2.5h7.5V10H12"/><rect x="2.5" y="5.5" width="8" height="8" rx=".4"/></symbol>
-    <symbol id="i-close" viewBox="0 0 16 16"><path d="m3.5 3.5 9 9m0-9-9 9"/></symbol>
   </svg>
-  <div class="app">
+  <div class="app" id="app">
     <header class="topbar">
-      <div class="brand"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span><span class="brand-title">摩尔勇士</span></div>
-      <div class="top-spacer"></div>
-      <div class="connection" role="status" aria-live="polite" aria-atomic="true"><span class="dot"></span><span class="text" id="status-top">正在准备客户端</span></div>
-      <div class="top-actions"><button class="icon-button primary-action" data-command="restart" type="button" title="重新加载游戏" aria-label="重新加载游戏"><svg class="icon" aria-hidden="true"><use href="#i-reload"></use></svg><span class="button-label">重新加载</span></button></div>
-      <div class="caption-buttons" role="group" aria-label="窗口控制">
-        <button class="caption-button" data-command="minimize" type="button" title="最小化" aria-label="最小化"><svg class="icon" aria-hidden="true"><use href="#i-minimize"></use></svg></button>
-        <button class="caption-button" data-command="maximize" type="button" title="最大化" aria-label="最大化" aria-pressed="false"><svg class="icon maximize" aria-hidden="true"><use href="#i-maximize"></use></svg><svg class="icon restore" aria-hidden="true"><use href="#i-restore"></use></svg></button>
-        <button class="caption-button" data-command="close" type="button" title="关闭" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+      <div class="brand"><span class="brand-mark"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span><span class="brand-title">摩尔勇士</span><span class="dot" id="status-dot" title="正在准备客户端" role="status" aria-label="客户端状态"></span></div>
+      <div class="top-toolbar">
+        <span class="tb-group"><button class="tb-btn tb-main" data-command="fastEscape" type="button"><svg class="icon" aria-hidden="true"><use href="#i-bolt"></use></svg>快速逃跑</button><button class="tb-btn tb-sub" data-command="fastEscapeAll" type="button" title="向全部已登录窗口发送快速逃跑" aria-label="向全部已登录窗口发送快速逃跑">全逃</button></span>
+        <button class="tb-btn" data-command="quickTeam" type="button" title="当前窗口作为队长建队，其余在线角色自动入队" aria-label="当前窗口作为队长建队，其余在线角色自动入队"><svg class="icon" aria-hidden="true"><use href="#i-users"></use></svg>快速组队</button>
+        <button class="tb-btn" data-command="openWebsite" type="button" title="在浏览器中打开 molehero.com" aria-label="在浏览器中打开 molehero.com"><svg class="icon" aria-hidden="true"><use href="#i-globe"></use></svg>官网</button>
+        <button class="tb-btn tb-icon" data-command="restart" type="button" title="重新加载当前游戏窗口" aria-label="重新加载当前游戏窗口"><svg class="icon" aria-hidden="true"><use href="#i-reload"></use></svg></button>
+      </div>
+      <div class="toast-wrap"><div class="toast" id="toast" role="status" aria-live="polite"></div></div>
+      <div class="top-controls">
+        <button class="toggle-panel-btn" data-toggle-panel type="button" aria-expanded="true" title="收起多开面板" aria-label="收起多开面板"><svg class="icon" aria-hidden="true"><use href="#i-panel"></use></svg><span id="toggle-label">多开 1</span></button>
+        <div class="caption-buttons" role="group" aria-label="窗口控制">
+          <button class="caption-button" data-command="minimize" type="button" title="最小化" aria-label="最小化"><svg class="icon" aria-hidden="true"><use href="#i-minimize"></use></svg></button>
+          <button class="caption-button" data-command="maximize" type="button" title="最大化" aria-label="最大化" aria-pressed="false"><svg class="icon maximize" aria-hidden="true"><use href="#i-maximize"></use></svg><svg class="icon restore" aria-hidden="true"><use href="#i-restore"></use></svg></button>
+          <button class="caption-button" data-command="close" type="button" title="关闭" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+        </div>
       </div>
     </header>
-    <main class="game-area" aria-label="游戏区域">
-      <div class="game-frame"><div id="game-viewport"><div class="placeholder" aria-hidden="true">
-        <span class="placeholder-icon"><svg class="icon"><use href="#i-game"></use></svg></span>
-        <span class="placeholder-title" id="placeholder-title">正在准备游戏画面</span>
-        <span class="placeholder-copy" id="placeholder-copy">请稍候，客户端将自动载入。</span>
-      </div></div></div>
-    </main>
-    <section class="workspace" aria-label="功能面板">
-      <div class="workspace-bar">
-        <div class="tabs" role="tablist" aria-label="功能面板">
-          <button class="tab" id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview" type="button"><svg class="icon" aria-hidden="true"><use href="#i-grid"></use></svg>概览</button>
-          <button class="tab" id="tab-data" role="tab" aria-selected="false" aria-controls="panel-data" data-tab="data" tabindex="-1" type="button"><svg class="icon" aria-hidden="true"><use href="#i-chart"></use></svg>游戏数据</button>
-          <button class="tab" id="tab-tools" role="tab" aria-selected="false" aria-controls="panel-tools" data-tab="tools" tabindex="-1" type="button"><svg class="icon" aria-hidden="true"><use href="#i-tools"></use></svg>功能区</button>
+    <div class="workspace-body">
+      <main class="game-area" id="game-area" aria-label="游戏区域">
+        <div class="game-frame"><div id="game-viewport"><div class="placeholder" aria-hidden="true">
+          <span class="spinner"></span>
+          <span class="placeholder-icon"><svg class="icon"><use href="#i-game"></use></svg></span>
+          <span class="placeholder-title" id="placeholder-title">正在准备游戏画面</span>
+          <span class="placeholder-copy" id="placeholder-copy">请稍候，客户端将自动载入。</span>
+        </div></div></div>
+      </main>
+      <div class="side-slot" id="side-slot">
+      <aside class="side-panel" id="side-panel" aria-label="多开与设置面板">
+        <div class="side-inner">
+          <div class="side-header">
+            <div class="seg" role="tablist" aria-label="面板切换">
+              <span class="seg-thumb" id="seg-thumb" aria-hidden="true"></span>
+              <button class="seg-btn" id="seg-multi" role="tab" aria-selected="true" aria-controls="panel-multi" data-seg="multi" type="button">多开</button>
+              <button class="seg-btn" id="seg-settings" role="tab" aria-selected="false" aria-controls="panel-settings" data-seg="settings" tabindex="-1" type="button">设置</button>
+            </div>
+            <button class="side-collapse-btn" data-toggle-panel type="button" title="收起面板" aria-label="收起面板" aria-expanded="true"><svg class="icon" aria-hidden="true"><use href="#i-chevron"></use></svg></button>
+          </div>
+          <div class="side-panels">
+            <div class="side-page panel" id="panel-multi" role="tabpanel" aria-labelledby="seg-multi">
+              <div class="side-page-inner">
+                <div class="session-list" id="session-list"></div>
+                <button class="accent-btn" id="add-session-btn" data-command="addSession" type="button">+ 新增多开窗口（1/6）</button>
+              </div>
+            </div>
+            <div class="side-page panel" id="panel-settings" role="tabpanel" aria-labelledby="seg-settings" hidden>
+              <div class="side-page-inner">
+                <div class="setting-card"><span class="setting-text"><span class="setting-title">换水晶同步队友</span><span class="setting-sub">队伍中更换水晶时同步给队友</span></span><button class="switch" role="switch" aria-checked="true" data-option="syncCrystal" type="button" aria-label="换水晶同步队友"><span class="switch-knob"></span></button></div>
+                <div class="setting-card"><span class="setting-text"><span class="setting-title">变身卡同步队友</span><span class="setting-sub">使用变身卡时同步给队友</span></span><button class="switch" role="switch" aria-checked="true" data-option="syncChangeCard" type="button" aria-label="变身卡同步队友"><span class="switch-knob"></span></button></div>
+                <div class="setting-card"><span class="setting-text"><span class="setting-title">后台窗口降低开销</span><span class="setting-sub">非活动窗口降低渲染与运行开销</span></span><button class="switch" role="switch" aria-checked="true" data-option="bgCpuSave" type="button" aria-label="后台窗口降低开销"><span class="switch-knob"></span></button></div>
+                <div class="setting-card"><span class="setting-text"><span class="setting-title">窗口置顶</span><span class="setting-sub">保持启动器窗口始终位于最前</span></span><button class="switch" role="switch" aria-checked="false" data-option="alwaysOnTop" type="button" aria-label="窗口置顶"><span class="switch-knob"></span></button></div>
+                <div class="setting-card"><span class="setting-text"><span class="setting-title">仅当前窗口播放声音</span><span class="setting-sub">后台多开窗口自动静音</span></span><button class="switch" role="switch" aria-checked="true" data-option="muteBgAudio" type="button" aria-label="仅当前窗口播放声音"><span class="switch-knob"></span></button></div>
+                <div class="socket-card" id="socket-status">本地多开服务未监听</div>
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="workspace-actions">
-          <button class="quiet-button" data-command="logs" type="button" title="查看日志" aria-label="查看日志"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span class="button-label">查看日志</span></button>
-          <button class="quiet-button" data-command="licenses" type="button" title="许可证" aria-label="许可证"><svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg><span class="button-label">许可证</span></button>
-        </div>
+      </aside>
       </div>
-      <div class="panels">
-        <div class="panel overview" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview"><div class="pane"><div class="pane-main"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg></span><div class="pane-copy"><div class="pane-title" id="status-panel">正在准备客户端</div></div></div></div></div>
-        <div class="panel" id="panel-data" role="tabpanel" aria-labelledby="tab-data" hidden><div class="empty-panel"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-chart"></use></svg></span><div class="pane-copy"><div class="pane-title">游戏数据尚未接入</div><div class="pane-description">后续可在这里扩展角色、战斗等信息。</div></div></div></div>
-        <div class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" hidden><div class="empty-panel"><span class="pane-icon"><svg class="icon" aria-hidden="true"><use href="#i-tools"></use></svg></span><div class="pane-copy"><div class="pane-title">功能区</div><div class="pane-description">尚未添加功能，可在此继续扩展。</div></div></div></div>
-      </div>
-    </section>
+    </div>
   </div>
   <script>
     (() => {
       "use strict";
-      const $ = id => document.getElementById(id), vp = $("game-viewport"), bridge = window.chrome && window.chrome.webview;
-      const topS = $("status-top"), panelS = $("status-panel"), maxB = document.querySelector('[data-command="maximize"]');
-      const phT = $("placeholder-title"), phC = $("placeholder-copy"), tabs = [...document.querySelectorAll("[data-tab]")];
-      let raf = 0;
-      const post = m => bridge && bridge.postMessage(m);
-      const report = () => {
+      var $ = function(id){ return document.getElementById(id); };
+      var vp = $("game-viewport"), bridge = window.chrome && window.chrome.webview;
+      var app = $("app"), sidePanel = $("side-panel"), sideSlot = $("side-slot"), gameArea = $("game-area");
+      var dot = $("status-dot"), maxB = document.querySelector('[data-command="maximize"]');
+      var phT = $("placeholder-title"), phC = $("placeholder-copy");
+      var segBtns = Array.prototype.slice.call(document.querySelectorAll("[data-seg]"));
+      var segThumb = $("seg-thumb");
+      var toggles = Array.prototype.slice.call(document.querySelectorAll("[data-toggle-panel]"));
+      var sessionList = $("session-list"), addBtn = $("add-session-btn"), socketCard = $("socket-status"), toastEl = $("toast"), toggleLabel = $("toggle-label");
+      var raf = 0, panelRaf = 0, panelTimer = 0, toastTimer = 0, thumbPlaced = false, isMaximized = false, lastSessionCount = -1;
+      var cardById = {};
+      var NS = "http://www.w3.org/2000/svg";
+      var PROF_NAMES = ["", "剑士", "弓箭手", "魔法师", "传教士", "忍者", "狂战士", "黑魔导士", "圣言使", "巫术士"];
+      var post = function(m){ if (bridge) bridge.postMessage(m); };
+      var report = function(){
         raf = 0;
-        const r = vp.getBoundingClientRect(), f = v => (Number.isFinite(v) ? v : 0).toFixed(2);
-        const dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
-        post(`viewport ${f(r.left)} ${f(r.top)} ${f(Math.max(0, r.width))} ${f(Math.max(0, r.height))} ${dpr.toFixed(4)}`);
+        var r = vp.getBoundingClientRect();
+        var f = function(v){ return (Number.isFinite(v) ? v : 0).toFixed(2); };
+        var dpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+        post("viewport " + f(r.left) + " " + f(r.top) + " " + f(Math.max(0, r.width)) + " " + f(Math.max(0, r.height)) + " " + dpr.toFixed(4));
       };
-      const sched = () => { if (!raf) raf = requestAnimationFrame(report); };
-      const setStatus = m => {
-        const s = String(m.state || "loading"), v = s === "error" || s === "failed" ? "error" : s === "ready" || s === "running" ? "ready" : s === "stopped" ? "stopped" : "loading";
-        const t = typeof m.message === "string" && m.message ? m.message : {error:"客户端加载失败",ready:"客户端已启动",stopped:"客户端已停止",loading:"正在准备客户端"}[v];
-        document.body.dataset.state = v;
-        topS.textContent = topS.title = panelS.textContent = panelS.title = t;
-        [phT.textContent, phC.textContent] = v === "error" ? ["游戏画面中断", t] :
-          v === "stopped" ? ["游戏画面已关闭", "点击“重新加载”可再次打开客户端。"] : ["正在准备游戏画面", "请稍候，客户端将自动载入。"];
-      };
-      const pickTab = tab => {
-        tabs.forEach(x => { const on = x === tab; x.setAttribute("aria-selected", String(on)); x.tabIndex = on ? 0 : -1; $(x.getAttribute("aria-controls")).hidden = !on; });
+      var sched = function(){ if (!raf) raf = requestAnimationFrame(report); };
+      var panelLoop = function(){ report(); panelRaf = requestAnimationFrame(panelLoop); };
+      var stopPanelLoop = function(){
+        if (panelTimer) { clearTimeout(panelTimer); panelTimer = 0; }
+        if (panelRaf) { cancelAnimationFrame(panelRaf); panelRaf = 0; }
+        if (app) app.classList.remove("animating-sidebar");
         sched();
       };
-      tabs.forEach(t => {
-        t.addEventListener("click", () => pickTab(t));
-        t.addEventListener("keydown", e => {
-          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-          e.preventDefault();
-          const n = tabs[(tabs.indexOf(t) + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
-          pickTab(n); n.focus();
+      var markSidebarAnimating = function(){
+        if (app) app.classList.add("animating-sidebar");
+        if (panelTimer) clearTimeout(panelTimer);
+        panelTimer = setTimeout(stopPanelLoop, 900);
+      };
+      var startPanelLoop = function(){
+        markSidebarAnimating();
+        if (!panelRaf) panelRaf = requestAnimationFrame(panelLoop);
+      };
+      var setSidebarClass = function(open){
+        if (app) app.classList.toggle("panel-collapsed", !open);
+        if (sidePanel) { sidePanel.inert = !open; sidePanel.setAttribute("aria-hidden", String(!open)); }
+        toggles.forEach(function(b){ b.setAttribute("aria-expanded", String(open)); b.title = open ? "收起面板" : "展开面板"; b.setAttribute("aria-label", open ? "收起面板" : "展开面板"); });
+        sched();
+      };
+      var requestSidebar = function(open){
+        if (!isMaximized && gameArea && app) app.style.setProperty("--anim-game-w", gameArea.getBoundingClientRect().width + "px");
+        if (isMaximized) startPanelLoop();
+        else markSidebarAnimating();
+        setSidebarClass(open);
+        post("command setSidebar " + (open ? "1" : "0"));
+      };
+      toggles.forEach(function(b){ b.addEventListener("click", function(){ requestSidebar(!!(app && app.classList.contains("panel-collapsed"))); }); });
+      var placeThumb = function(btn, animate){
+        if (!segThumb || !btn) return;
+        if (!animate || !thumbPlaced) segThumb.style.transition = "none";
+        segThumb.style.transform = "translateX(" + Math.max(0, btn.offsetLeft - 2) + "px)";
+        if (!animate || !thumbPlaced) { void segThumb.offsetWidth; segThumb.style.transition = ""; }
+        thumbPlaced = true;
+      };
+      var retrigger = function(el){ if (!el) return; el.classList.remove("panel-in"); void el.offsetWidth; el.classList.add("panel-in"); };
+      var pickSeg = function(btn, animate){
+        segBtns.forEach(function(x){
+          var on = x === btn;
+          x.setAttribute("aria-selected", String(on)); x.tabIndex = on ? 0 : -1;
+          var p = $(x.getAttribute("aria-controls"));
+          p.hidden = !on;
+          if (on) retrigger(p);
         });
+        placeThumb(btn, animate);
+      };
+      segBtns.forEach(function(b){ b.addEventListener("click", function(){ pickSeg(b, true); }); });
+      var setStatus = function(m){
+        var s = String(m.state || "loading");
+        var v = s === "error" || s === "failed" ? "error" : s === "ready" || s === "running" ? "ready" : s === "stopped" ? "stopped" : "loading";
+        var t = typeof m.message === "string" && m.message ? m.message : {error:"客户端加载失败",ready:"客户端已启动",stopped:"客户端已停止",loading:"正在准备客户端"}[v];
+        document.body.dataset.state = v;
+        if (dot) dot.title = t;
+        if (v === "error") { phT.textContent = "游戏画面中断"; phC.textContent = t; }
+        else if (v === "stopped") { phT.textContent = "游戏画面已关闭"; phC.textContent = "点击“重新加载”可再次打开客户端。"; }
+        else { phT.textContent = "正在准备游戏画面"; phC.textContent = "请稍候，客户端将自动载入。"; }
+      };
+      var showToast = function(msg){
+        if (!toastEl || !msg) return;
+        toastEl.textContent = msg;
+        toastEl.classList.add("show");
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function(){ toastEl.classList.remove("show"); }, 3200);
+      };
+      var iconEl = function(id){
+        var svg = document.createElementNS(NS, "svg");
+        svg.setAttribute("class", "icon"); svg.setAttribute("aria-hidden", "true");
+        var u = document.createElementNS(NS, "use");
+        u.setAttribute("href", "#" + id);
+        svg.appendChild(u);
+        return svg;
+      };
+      var statusText = function(s){
+        var map = {loading:"准备中",ready:"已就绪",running:"运行中",stopped:"已停止",error:"异常"};
+        return map[s] || s || "准备中";
+      };
+      var avatarPlaceholder = function(){
+        var p = el("div", "avatar-placeholder");
+        p.appendChild(iconEl("i-users"));
+        return p;
+      };
+      var updateAvatar = function(refs, s){
+        var url = typeof s.avatar === "string" ? s.avatar : "";
+        if (url) {
+          refs.placeholder.style.display = "none";
+          refs.img.style.display = "block";
+          var fitAvatar = function(){
+            refs.img.style.objectFit = "contain";
+            refs.img.style.objectPosition = "center bottom";
+          };
+          if (refs.img.getAttribute("src") !== url) {
+            refs.img.style.opacity = "0";
+            refs.img.onload = function(){ refs.img.style.opacity = "1"; fitAvatar(); };
+            refs.img.onerror = function(){ refs.img.style.opacity = "0"; };
+            refs.img.style.objectFit = "contain";
+            refs.img.style.objectPosition = "center bottom";
+            refs.img.setAttribute("src", url);
+            fitAvatar();
+          }
+        } else {
+          refs.img.style.display = "none";
+          refs.img.removeAttribute("src");
+          refs.placeholder.style.display = "grid";
+        }
+      };
+      var createCard = function(s){
+        var card = el("div", "session-card");
+        card.dataset.sessionId = String(s.id);
+        var wrap = el("div", "avatar-wrap");
+        var img = document.createElement("img");
+        img.className = "avatar-img"; img.alt = ""; img.style.display = "none";
+        var placeholder = avatarPlaceholder();
+        wrap.appendChild(img); wrap.appendChild(placeholder);
+        card.appendChild(wrap);
+        var txt = el("div", "session-text");
+        var row1 = el("div", "session-row1");
+        var title = el("span", "session-title");
+        var dot = el("span", "session-dot");
+        row1.appendChild(title); row1.appendChild(dot);
+        var row2 = el("div", "session-row2");
+        var lv = el("span", "session-lv");
+        var prof = el("span", "session-prof");
+        row2.appendChild(lv); row2.appendChild(prof);
+        var row3 = el("div", "session-row3");
+        var idnum = el("span", "session-idnum");
+        row3.appendChild(idnum);
+        txt.appendChild(row1); txt.appendChild(row2); txt.appendChild(row3);
+        card.appendChild(txt);
+        var acts = el("div", "card-actions");
+        var rb = el("button", "session-icon-btn"); rb.type = "button";
+        rb.dataset.sessionRestart = String(s.id); rb.title = "重载此窗口"; rb.setAttribute("aria-label", "重载窗口 " + s.id);
+        rb.appendChild(iconEl("i-reload"));
+        var ab = el("button", "session-icon-btn"); ab.type = "button";
+        ab.dataset.sessionAvatarRefresh = String(s.id); ab.title = "刷新头像"; ab.setAttribute("aria-label", "刷新头像 " + s.id);
+        ab.appendChild(iconEl("i-camera"));
+        var cb = el("button", "session-icon-btn danger"); cb.type = "button";
+        cb.dataset.sessionClose = String(s.id); cb.title = "关闭此窗口"; cb.setAttribute("aria-label", "关闭窗口 " + s.id);
+        cb.appendChild(iconEl("i-close"));
+        acts.append(rb, ab, cb);
+        row3.appendChild(acts);
+        card._refs = {wrap:wrap, img:img, placeholder:placeholder, lv:lv, title:title, dot:dot, prof:prof, idnum:idnum, closeBtn:cb};
+        return card;
+      };
+      var updateCard = function(card, s, total){
+        var refs = card._refs;
+        card.classList.toggle("active", !!s.active);
+        card.dataset.sessionId = String(s.id);
+        var logged = !!(s.loggedIn && s.userID > 0);
+        refs.lv.style.display = logged ? "" : "none";
+        refs.lv.textContent = logged ? ("Lv." + s.level) : "";
+        refs.title.textContent = logged && s.nick ? s.nick : ("窗口 #" + s.id);
+        refs.dot.className = "session-dot" + (s.connected ? " on" : "");
+        if (logged) {
+          var profIdx = Math.max(0, Math.min(9, s.profession | 0));
+          refs.prof.textContent = profIdx > 0 ? PROF_NAMES[profIdx] : "";
+          refs.idnum.textContent = String(s.userID);
+        } else {
+          refs.prof.textContent = statusText(s.status);
+          refs.idnum.textContent = "";
+        }
+        refs.closeBtn.style.display = total <= 1 ? "none" : "";
+        updateAvatar(refs, s);
+      };
+      var el = function(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+      var applyState = function(m){
+        var sessions = m.sessions || [];
+        if (typeof m.sidebarOpen === "boolean") {
+          var collapsed = !!(app && app.classList.contains("panel-collapsed"));
+          if (m.sidebarOpen === collapsed) setSidebarClass(m.sidebarOpen);
+        }
+        if (toggleLabel) toggleLabel.textContent = "多开 " + sessions.length;
+        if (sessionList) {
+          var seen = {};
+          var newIndex = 0;
+          sessions.forEach(function(s, idx){
+            seen[String(s.id)] = true;
+            var card = cardById[String(s.id)];
+            if (!card) {
+              card = createCard(s);
+              cardById[String(s.id)] = card;
+              card.classList.add("card-in");
+              card.style.animationDelay = (newIndex * 45) + "ms";
+              newIndex++;
+              card.addEventListener("animationend", function(){ card.classList.remove("card-in"); card.style.animationDelay = ""; });
+            }
+            updateCard(card, s, sessions.length);
+            var refNode = sessionList.children[idx] || null;
+            if (refNode !== card) sessionList.insertBefore(card, refNode);
+          });
+          Object.keys(cardById).forEach(function(id){
+            if (!seen[id]) { cardById[id].remove(); delete cardById[id]; }
+          });
+        }
+        if (addBtn) {
+          addBtn.disabled = sessions.length >= 6;
+          addBtn.textContent = "+ 新增多开窗口（" + sessions.length + "/6）";
+        }
+        document.querySelectorAll("[data-option]").forEach(function(sw){
+          sw.setAttribute("aria-checked", String(!!(m.options && m.options[sw.dataset.option])));
+        });
+        if (socketCard && m.socket) {
+          socketCard.textContent = m.socket.listening
+            ? ("本地多开服务 " + m.socket.ip + ":" + m.socket.port + " · 已连接 " + m.socket.connectedCount + " 个")
+            : (m.socket.error ? ("本地多开服务未监听（" + m.socket.error + "）") : "本地多开服务未监听");
+        }
+      };
+      document.addEventListener("click", function(e){
+        var ab = e.target.closest("[data-session-avatar-refresh]");
+        if (ab) { post("command refreshAvatar " + ab.dataset.sessionAvatarRefresh); return; }
+        var rb = e.target.closest("[data-session-restart]");
+        if (rb) { post("command restartSession " + rb.dataset.sessionRestart); return; }
+        var cb = e.target.closest("[data-session-close]");
+        if (cb) { if (cb.style.display !== "none") post("command closeSession " + cb.dataset.sessionClose); return; }
+        var sw = e.target.closest("[data-option]");
+        if (sw) { var cur = sw.getAttribute("aria-checked") === "true"; post("command setOption " + sw.dataset.option + " " + (cur ? "0" : "1")); return; }
+        var card = e.target.closest(".session-card");
+        if (card) { post("command switchSession " + card.dataset.sessionId); return; }
+        var b = e.target.closest("button[data-command]");
+        if (!b) return;
+        if (b.dataset.command === "restart") { b.classList.remove("spinning"); void b.offsetWidth; b.classList.add("spinning"); }
+        post("command " + b.dataset.command);
       });
-      document.addEventListener("click", e => { const b = e.target.closest("button[data-command]"); if (b) post("command " + b.dataset.command); });
-      if (bridge) bridge.addEventListener("message", e => {
-        let m = e.data;
-        if (typeof m === "string") { try { m = JSON.parse(m); } catch { return; } }
+      if (bridge) bridge.addEventListener("message", function(e){
+        var m = e.data;
+        if (typeof m === "string") { try { m = JSON.parse(m); } catch (err) { return; } }
         if (!m || typeof m !== "object") return;
         if (m.type === "status") setStatus(m);
-        else if (m.type === "windowState") { const l = m.maximized ? "还原" : "最大化"; maxB.setAttribute("aria-pressed", String(Boolean(m.maximized))); maxB.setAttribute("aria-label", l); maxB.title = l; }
+        else if (m.type === "windowState") { isMaximized = !!m.maximized; var l = m.maximized ? "还原" : "最大化"; maxB.setAttribute("aria-pressed", String(Boolean(m.maximized))); maxB.setAttribute("aria-label", l); maxB.title = l; }
+        else if (m.type === "state") applyState(m);
+        else if (m.type === "toast") showToast(typeof m.message === "string" ? m.message : "");
+        else if (m.type === "sidebarAnim") {
+          if (m.active) { if (isMaximized) startPanelLoop(); else markSidebarAnimating(); }
+          else { stopPanelLoop(); setSidebarClass(!!m.open); }
+        }
         else if (m.type === "requestViewport") sched();
       });
-      addEventListener("resize", sched); addEventListener("scroll", sched, true); document.addEventListener("visibilitychange", sched);
-      if (typeof ResizeObserver !== "undefined") new ResizeObserver(sched).observe(vp);
+      addEventListener("resize", sched);
+      addEventListener("resize", function(){ var cur = document.querySelector('[data-seg][aria-selected="true"]'); if (cur) placeThumb(cur, false); });
+      addEventListener("scroll", sched, true);
+      document.addEventListener("visibilitychange", sched);
+      if (typeof ResizeObserver !== "undefined") {
+        var ro = new ResizeObserver(sched);
+        ro.observe(vp);
+        if (gameArea) ro.observe(gameArea);
+      }
+      requestAnimationFrame(function(){
+        var cur = document.querySelector('[data-seg][aria-selected="true"]');
+        if (cur) placeThumb(cur, false);
+      });
       sched();
     })();
   </script>

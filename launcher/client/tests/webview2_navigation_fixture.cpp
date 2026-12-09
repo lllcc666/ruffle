@@ -25,6 +25,7 @@ ShellNavigationGuard guard_;
 std::wstring logPath_, profilePath_;
 bool completed_ = false, gotVp_ = false, secReq_ = false, secRej_ = false, secDone_ = false;
 bool gotPostRejVp_ = false, gotWide_ = false, gotTall_ = false, gotCaption_ = false;
+bool gotDefault_ = false, defaultRequested_ = false;
 unsigned cmds_ = 0;
 UINT64 rejId_ = 0;
 
@@ -60,7 +61,7 @@ void MaybeDone() {
         Log(L"attempt second data navigation hr=" + std::to_wstring(static_cast<long>(hr)));
         if (FAILED(hr)) PostQuitMessage(2);
     }
-    if (completed_ && gotVp_ && secRej_ && secDone_ && gotPostRejVp_ && gotWide_ && gotTall_ && gotCaption_ && cmds_ == 7) {
+    if (completed_ && gotVp_ && secRej_ && secDone_ && gotPostRejVp_ && gotWide_ && gotTall_ && gotCaption_ && gotDefault_ && cmds_ == 7) {
         Log(L"PASS"); PostQuitMessage(0);
     }
 }
@@ -86,9 +87,21 @@ bool ValidateViewport(const wchar_t* t, bool& fillsWidth) {
     RECT cr{}; ShellViewport v;
     if (kind != L"viewport" || !GetClientRect(hwnd_, &cr) || !ParseShellViewport(in, cr, v)) return false;
     const bool ok = std::abs(v.width - v.height * 990.0 / 560.0) < 0.1;
-    fillsWidth = std::abs(v.x - 11.0) < 0.1;
+    fillsWidth = std::abs(v.x - 10.0) < 0.5;
     Log(L"viewport x=" + std::to_wstring(v.x) + L" y=" + std::to_wstring(v.y) + L" width=" + std::to_wstring(v.width) +
         L" height=" + std::to_wstring(v.height) + L" dpr=" + std::to_wstring(v.dpr) + L" valid=" + std::to_wstring(ok));
+    return ok;
+}
+
+bool ValidateDefaultViewport(const wchar_t* t) {
+    if (!t || wcslen(t) > 512) return false;
+    std::wistringstream in{std::wstring(t)}; in.imbue(std::locale::classic());
+    std::wstring kind; in >> kind;
+    const RECT bounds{0, 0, 1264, 618};
+    ShellViewport v;
+    if (kind != L"viewport" || !ParseShellViewport(in, bounds, v)) return false;
+    const bool ok = std::abs(v.width - 990.0) < 0.5 && std::abs(v.height - 560.0) < 0.5 && std::abs(v.x - 10.0) < 0.5 && std::abs(v.y - 48.0) < 0.5;
+    Log(L"default viewport width=" + std::to_wstring(v.width) + L" height=" + std::to_wstring(v.height) + L" valid=" + std::to_wstring(ok));
     return ok;
 }
 
@@ -142,7 +155,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 2;
     WNDCLASSW wc{}; wc.hInstance = inst; wc.lpfnWndProc = WndProc; wc.lpszClassName = L"MoleHero.NavFixture";
     RegisterClassW(&wc);
-    hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP, -32000, -32000, 700, 500, nullptr, nullptr, inst, nullptr);
+    hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_POPUP, -32000, -32000, 1200, 480, nullptr, nullptr, inst, nullptr);
     if (!hwnd_) { CoUninitialize(); return 2; }
     ShowWindow(hwnd_, SW_HIDE); ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
     if (!SetTimer(hwnd_, 1, 25000, nullptr)) { DestroyWindow(hwnd_); CoUninitialize(); return 2; }
@@ -158,7 +171,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                 FAILED(view_->get_Settings(s.GetAddressOf())) || FAILED(s.As(&s9)) || FAILED(s9->put_IsNonClientRegionSupportEnabled(TRUE))) {
                 PostQuitMessage(2); return S_OK;
             }
-            ctrl_ = c; ctrl_->put_Bounds(RECT{0, 0, 700, 500});
+            ctrl_ = c; ctrl_->put_Bounds(RECT{0, 0, 1200, 480});
             EventRegistrationToken tok{};
             auto onStart = Callback<ICoreWebView2NavigationStartingEventHandler>([](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* a) -> HRESULT {
                 LPWSTR u = nullptr; BOOL usr = FALSE, redir = FALSE; UINT64 id = 0;
@@ -212,12 +225,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                         }
                         auto done = Callback<ICoreWebView2ExecuteScriptCompletedHandler>([](HRESULT r, LPCWSTR val) -> HRESULT {
                             if (FAILED(r) || !val || wcscmp(val, L"true") != 0) { Log(L"caption styles or restore state failed"); PostQuitMessage(3); }
-                            else { gotCaption_ = true; MaybeDone(); }
+                            else {
+                                gotCaption_ = true;
+                                defaultRequested_ = true;
+                                const RECT def{0, 0, 1264, 618};
+                                if (FAILED(ctrl_->put_Bounds(def)) || FAILED(view_->PostWebMessageAsJson(LR"({"type":"requestViewport"})"))) { PostQuitMessage(2); return S_OK; }
+                                MaybeDone();
+                            }
                             return S_OK;
                         });
-                        constexpr wchar_t js[] = LR"JS((()=>{const b=document.querySelector('.topbar'),c=[...document.querySelectorAll('.caption-button')],r=e=>getComputedStyle(e).getPropertyValue('app-region')||getComputedStyle(e).getPropertyValue('-webkit-app-region');if(r(b)!=='drag'||r(c[0].parentElement)!=='no-drag'||c.length!==3||c[1].getAttribute('aria-label')!=='还原')return false;c.forEach(x=>x.click());return true;})())JS";
+                        constexpr wchar_t js[] = LR"JS((()=>{const b=document.querySelector('.topbar'),c=[...document.querySelectorAll('.caption-button')],r=e=>getComputedStyle(e).getPropertyValue('app-region')||getComputedStyle(e).getPropertyValue('-webkit-app-region');if(r(b)!=='drag'||r(c[0].parentElement)!=='no-drag'||c.length!==3||c[1].getAttribute('aria-label')!=='还原')return false;if(document.querySelector('[data-command="logs"]')||document.querySelector('[data-command="licenses"]'))return false;if(b.textContent.indexOf('990')>=0)return false;if(!document.querySelector('.side-panel')||!document.querySelector('.side-slot')||!document.querySelector('.seg-thumb'))return false;if(!document.querySelector('.topbar [data-command="fastEscape"]')||!document.querySelector('.topbar [data-command="quickTeam"]')||!document.querySelector('.topbar [data-command="openWebsite"]'))return false;c.forEach(x=>x.click());return true;})())JS";
                         if (!done || FAILED(view_->ExecuteScript(js, done.Get()))) PostQuitMessage(2);
                     } else if (gotPostRejVp_ && fillsW) gotTall_ = true;
+                    if (defaultRequested_ && !gotDefault_ && ValidateDefaultViewport(msg.c_str())) gotDefault_ = true;
                 }
                 MaybeDone(); return S_OK;
             });

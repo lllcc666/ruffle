@@ -1,7 +1,11 @@
 use crate::gui::MENU_HEIGHT;
 use ruffle_render_wgpu::descriptors::Descriptors;
-use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame};
+use ruffle_render_wgpu::target::{
+    RegionCaptureCallback, RegionCaptureRequest, RenderTarget, RenderTargetFrame,
+    submit_region_capture,
+};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -153,15 +157,27 @@ impl MovieViewRenderer {
     }
 }
 
-#[derive(Debug)]
 pub struct MovieView {
     renderer: Arc<MovieViewRenderer>,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    pending_capture: RefCell<Option<RegionCaptureRequest>>,
     #[cfg(feature = "tracy_images")]
     tracy_frame_captures: crate::tracy::FrameCapturesHolder,
 }
 
+impl std::fmt::Debug for MovieView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("MovieView");
+        s.field("renderer", &self.renderer)
+            .field("texture", &self.texture)
+            .field("bind_group", &self.bind_group)
+            .field("pending_capture", &self.pending_capture.borrow().is_some());
+        #[cfg(feature = "tracy_images")]
+        s.field("tracy_frame_captures", &self.tracy_frame_captures);
+        s.finish()
+    }
+}
 impl MovieView {
     pub fn new(
         renderer: Arc<MovieViewRenderer>,
@@ -181,7 +197,9 @@ impl MovieView {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -205,11 +223,29 @@ impl MovieView {
             renderer,
             texture,
             bind_group,
+            pending_capture: RefCell::new(None),
             #[cfg(feature = "tracy_images")]
             tracy_frame_captures,
         }
     }
 
+    pub fn request_region_capture(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        callback: RegionCaptureCallback,
+    ) -> bool {
+        let mut slot = self.pending_capture.borrow_mut();
+        if slot.is_some() {
+            drop(slot);
+            callback(None);
+            return false;
+        }
+        *slot = Some(RegionCaptureRequest { x, y, width, height, callback });
+        true
+    }
     pub fn render(
         &self,
         renderer: &MovieViewRenderer,
@@ -226,6 +262,7 @@ impl RenderTarget for MovieView {
     type Frame = MovieViewFrame;
 
     fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let pending = self.pending_capture.borrow_mut().take();
         *self = MovieView::new(
             self.renderer.clone(),
             device,
@@ -234,6 +271,7 @@ impl RenderTarget for MovieView {
             #[cfg(feature = "tracy_images")]
             self.tracy_frame_captures.clone(),
         );
+        *self.pending_capture.borrow_mut() = pending;
     }
 
     fn format(&self) -> wgpu::TextureFormat {
@@ -266,14 +304,26 @@ impl RenderTarget for MovieView {
 
     fn submit_timed<I: IntoIterator<Item = wgpu::CommandBuffer>>(
         &self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         command_buffers: I,
         _frame: Self::Frame,
         counter: &AtomicU64,
     ) -> wgpu::SubmissionIndex {
+        let pending = self.pending_capture.borrow_mut().take();
         let start = Instant::now();
-        let submission = queue.submit(command_buffers);
+        let submission = match pending {
+            None => queue.submit(command_buffers),
+            Some(req) => submit_region_capture(
+                device,
+                queue,
+                command_buffers,
+                None,
+                &self.texture,
+                self.texture.format(),
+                req,
+            ),
+        };
         counter.fetch_add(start.elapsed().as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         submission
     }

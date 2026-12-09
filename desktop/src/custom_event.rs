@@ -48,4 +48,8 @@ pub enum RuffleEvent {
 
     /// Export Ruffle Bundle from currently playing content and open save dialog.
     ExportBundle,
+
+    /// The MoleHero host requested a one-off capture of the right-hand
+    /// strip of the current frame (Windows hosted mode).
+    HostCaptureRightStrip,
 }

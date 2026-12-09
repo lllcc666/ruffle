@@ -2,6 +2,7 @@ use crate::Error;
 use crate::buffer_pool::PoolEntry;
 use crate::utils::{BufferDimensions, remove_srgb};
 use ruffle_render::bitmap::PixelRegion;
+use std::cell::RefCell;
 use std::fmt::Debug;
 use std::ops::Deref;
 use std::sync::atomic::AtomicU64;
@@ -45,12 +46,133 @@ pub trait RenderTarget: Debug + 'static {
     }
 }
 
-#[derive(Debug)]
 pub struct SwapChainTarget {
     window_surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
+    can_copy_src: bool,
+    pending_capture: RefCell<Option<RegionCaptureRequest>>,
 }
 
+impl Debug for SwapChainTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwapChainTarget")
+            .field("window_surface", &self.window_surface)
+            .field("surface_config", &self.surface_config)
+            .field("can_copy_src", &self.can_copy_src)
+            .field("pending_capture", &self.pending_capture.borrow().is_some())
+            .finish()
+    }
+}
+
+
+pub type RegionCaptureCallback = Box<dyn FnOnce(Option<(u32, u32, Vec<u8>)>) + Send>;
+
+pub struct RegionCaptureRequest {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub callback: RegionCaptureCallback,
+}
+
+/// Submit pending rendering commands plus one region copy from `source`,
+/// then synchronously read the copied region back as tightly packed RGBA8.
+/// `counter` selects timed submission when present (swap-chain frames).
+pub fn submit_region_capture<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    command_buffers: I,
+    counter: Option<&AtomicU64>,
+    source: &wgpu::Texture,
+    format: wgpu::TextureFormat,
+    req: RegionCaptureRequest,
+) -> wgpu::SubmissionIndex {
+    let RegionCaptureRequest { x, y, width, height, callback } = req;
+    let source_w = source.width();
+    let source_h = source.height();
+    let cx = x.min(source_w);
+    let cy = y.min(source_h);
+    let w = width.min(source_w.saturating_sub(cx));
+    let h = height.min(source_h.saturating_sub(cy));
+    if w == 0 || h == 0 {
+        callback(None);
+        return match counter {
+            Some(counter) => crate::timed_submit(queue, command_buffers, counter),
+            None => queue.submit(command_buffers),
+        };
+    }
+    let dimensions = BufferDimensions::new(w as usize, h as usize, format);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("MoleHero region capture buffer"),
+        size: dimensions.padded_bytes_per_row as u64 * dimensions.height as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("MoleHero region capture encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: source,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: cx, y: cy, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(dimensions.padded_bytes_per_row),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    let buffers = command_buffers.into_iter().chain(Some(encoder.finish()));
+    let index = match counter {
+        Some(counter) => crate::timed_submit(queue, buffers, counter),
+        None => queue.submit(buffers),
+    };
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    let poll_ok = device
+        .poll(wgpu::PollType::Wait { submission_index: Some(index.clone()), timeout: None })
+        .is_ok();
+    let mapped_ok = poll_ok && matches!(receiver.recv(), Ok(Ok(())));
+    if !mapped_ok {
+        callback(None);
+        return index;
+    }
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    {
+        if let Ok(mapped) = slice.get_mapped_range() {
+            let padded = dimensions.padded_bytes_per_row as usize;
+            let unpadded = dimensions.unpadded_bytes_per_row;
+            for row in 0..h as usize {
+                let start = row * padded;
+                let end = start + unpadded;
+                if end <= mapped.len() {
+                    rgba.extend_from_slice(&mapped[start..end]);
+                }
+            }
+        }
+    }
+    buffer.unmap();
+    if rgba.len() != w as usize * h as usize * 4 {
+        callback(None);
+        return index;
+    }
+    if matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+    }
+    callback(Some((w, h, rgba)));
+    index
+}
 #[derive(Debug)]
 pub struct SwapChainTargetFrame {
     texture: wgpu::SurfaceTexture,
@@ -68,6 +190,28 @@ impl RenderTargetFrame for SwapChainTargetFrame {
 }
 
 impl SwapChainTarget {
+    pub fn request_region_capture(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        callback: RegionCaptureCallback,
+    ) -> bool {
+        if !self.can_copy_src {
+            callback(None);
+            return false;
+        }
+        let mut slot = self.pending_capture.borrow_mut();
+        if slot.is_some() {
+            drop(slot);
+            callback(None);
+            return false;
+        }
+        *slot = Some(RegionCaptureRequest { x, y, width, height, callback });
+        true
+    }
+
     pub fn new(
         surface: wgpu::Surface<'static>,
         adapter: &wgpu::Adapter,
@@ -94,8 +238,10 @@ impl SwapChainTarget {
             .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
 
         let linear_format = remove_srgb(format);
+        let can_copy_src = capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | if can_copy_src { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
@@ -113,6 +259,8 @@ impl SwapChainTarget {
         Self {
             surface_config,
             window_surface: surface,
+            can_copy_src,
+            pending_capture: RefCell::new(None),
         }
     }
 }
@@ -173,12 +321,30 @@ impl RenderTarget for SwapChainTarget {
     }
 
     fn submit_timed<I: IntoIterator<Item = wgpu::CommandBuffer>>(
-        &self, _device: &wgpu::Device, queue: &wgpu::Queue,
+        &self, device: &wgpu::Device, queue: &wgpu::Queue,
         command_buffers: I, frame: Self::Frame, counter: &AtomicU64,
     ) -> wgpu::SubmissionIndex {
-        let index = crate::timed_submit(queue, command_buffers, counter);
-        queue.present(frame.texture);
-        index
+        let pending = self.pending_capture.borrow_mut().take();
+        match pending {
+            None => {
+                let index = crate::timed_submit(queue, command_buffers, counter);
+                queue.present(frame.texture);
+                index
+            }
+            Some(req) => {
+                let index = submit_region_capture(
+                    device,
+                    queue,
+                    command_buffers,
+                    Some(counter),
+                    &frame.texture.texture,
+                    self.surface_config.format,
+                    req,
+                );
+                queue.present(frame.texture);
+                index
+            }
+        }
     }
 }
 

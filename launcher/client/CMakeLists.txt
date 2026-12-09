@@ -80,11 +80,11 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${_resource_inputs} "${_provenance}")
 set_property(SOURCE "${_rc}" PROPERTY OBJECT_DEPENDS "${_resource_inputs}")
 
-add_executable(MoleHeroDesktop WIN32 molehero_client.cpp shell_navigation.h shell_paths.h shell_viewport.h "${_rc}" "${_generated_header}")
+add_executable(MoleHeroDesktop WIN32 molehero_client.cpp shell_navigation.h shell_paths.h shell_viewport.h shell_multiclients.h shell_avatar.h shell_users_store.h shell_audio.h "${_rc}" "${_generated_header}")
 set_target_properties(MoleHeroDesktop PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO MSVC_RUNTIME_LIBRARY MultiThreaded)
 target_compile_definitions(MoleHeroDesktop PRIVATE UNICODE _UNICODE)
 target_compile_options(MoleHeroDesktop PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/permissive-> $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
 target_include_directories(MoleHeroDesktop PRIVATE "${MOLEHERO_WEBVIEW2_SDK}/build/native/include" "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(MoleHeroDesktop PRIVATE "${_loader}" bcrypt version advapi32 ole32 shell32 shlwapi uuid user32 ntdll)
+target_link_libraries(MoleHeroDesktop PRIVATE "${_loader}" bcrypt version advapi32 ole32 shell32 shlwapi uuid user32 ntdll dwmapi gdi32 ws2_32 iphlpapi windowscodecs)
