@@ -15,7 +15,7 @@
 # a .psm1 split would silently produce an empty module. Callers keep importing
 # this file; nothing outside tools/ needs to know about the split.
 Set-StrictMode -Version Latest
-foreach ($part in @('env', 'logs', 'build', 'deliver', 'test', 'report', 'gc')) {
+foreach ($part in @('env', 'logs', 'build', 'deliver', 'test', 'report', 'gc', 'handoff')) {
     $path = Join-Path $PSScriptRoot "mh/$part.ps1"
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing tooling layer: $path" }
     . $path
@@ -24,5 +24,5 @@ foreach ($part in @('env', 'logs', 'build', 'deliver', 'test', 'report', 'gc')) 
 Export-ModuleMember -Function Import-MhDevEnv, Get-MhSha256, Get-Sha256, Test-MhRuntimeReuse,
     Test-MhCmakeReuse, Get-MhBuildFingerprint, Get-MhLogs, Invoke-MhLocalBuild, Invoke-MhNativeBuild,
     Invoke-MhDesktopDelivery, Install-MhActionsBuild, Test-MhEmbeddedResources, Get-MhDoctor,
-    Invoke-MhTests, Get-MhChangedTestGroups, Invoke-MhReport, Invoke-MhGc, Get-MhGcPlan,
-    Test-MhGcProtected
+    Invoke-MhTests, Get-MhChangedTestGroups, Test-MhDocsOnlyChange, Invoke-MhReport, Invoke-MhGc, Get-MhGcPlan,
+    Test-MhGcProtected, Get-MhHandoff

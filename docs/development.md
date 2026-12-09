@@ -1,15 +1,17 @@
 # 开发与工作流
 
-本机为 Windows + PowerShell 7、VS 2022 C++ x64、JDK、Rust 与 WebView2 SDK。Ruffle 源码直接位于仓库根目录；稀疏检出排除上游测试资源 `tests/tests/swfs/`。红线与边界见 [AGENTS.md](../AGENTS.md)，轮次与指标见 [轮次台账](ROUNDS.md)。
+本机为 Windows + PowerShell 7、VS 2022 C++ x64、JDK、Rust 与 WebView2 SDK。Ruffle 源码直接位于仓库根目录；稀疏检出排除上游测试资源 `tests/tests/swfs/`。红线与边界见 [AGENTS.md](../AGENTS.md)，轮次与指标见 [轮次台账](ROUNDS.md)。新对话先读 [活体交接单](HANDOFF.md)，找源码/文档查 [架构总索引](ARCHITECTURE_MAP.md)；日志分析口径详见 [帧诊断工作流](workflows/frame-diagnostics.md)，本页不再重复其参数说明。
 
 ## 统一入口
 
 ```powershell
-pwsh -NoProfile -File tools/mh.ps1 report [-Session N] [-Baseline <名>] [-Json]
+pwsh -NoProfile -File tools/mh.ps1 handoff
+pwsh -NoProfile -File tools/mh.ps1 help
+pwsh -NoProfile -File tools/mh.ps1 report [-Last 3] [-Timeline] [-Session N] [-Baseline <名>] [-Json]
 pwsh -NoProfile -File tools/mh.ps1 logs [-Session 1] [-AllSessions] [-Json]
 pwsh -NoProfile -File tools/mh.ps1 env [-Refresh]
 pwsh -NoProfile -File tools/mh.ps1 doctor
-pwsh -NoProfile -File tools/mh.ps1 test -Changed
+pwsh -NoProfile -File tools/mh.ps1 test -Changed [-TouchChanged]
 pwsh -NoProfile -File tools/mh.ps1 test -Scripts
 pwsh -NoProfile -File tools/mh.ps1 test -Core -Audio -Wgpu -Dx12 -Host
 pwsh -NoProfile -File tools/mh.ps1 build [-KeepOld] [-Force] [-RefreshEnv] [-CheckReuse]
@@ -19,15 +21,15 @@ pwsh -NoProfile -File tools/mh.ps1 verify ...
 pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 ```
 
-模块拆分在 `tools/mh/`：`env.ps1`、`logs.ps1`、`report.ps1`、`test.ps1`、`build.ps1`、`deliver.ps1`、`gc.ps1`，由 `tools/mh.psm1` 聚合加载并保留为兼容入口。**子文件统一使用 `.ps1` 扩展名**：Windows PowerShell 对 `.psm1` 的 dot-source 会回落到文件关联并弹出记事本，禁止把子模块改回 `.psm1`。
+模块拆分在 `tools/mh/`：`handoff.ps1`、`logs.ps1`、`report.ps1`、`test.ps1`、`build.ps1`、`deliver.ps1`、`env.ps1`、`gc.ps1`，由 `tools/mh.psm1` 聚合加载并保留为兼容入口（入口全集见 [架构总索引](ARCHITECTURE_MAP.md) §2.6）。**子文件统一使用 `.ps1` 扩展名**：Windows PowerShell 对 `.psm1` 的 dot-source 会回落到文件关联并弹出记事本，禁止把子模块改回 `.psm1`。
 
-### report —— 一键跨轮回归
+### handoff —— 活体交接提取
 
-读取最近会话，按阶段汇总并与已保存基线做同名阶段差异；基线位于 `tools/perf/baselines/<轮次>-<提交前8位>.json`，当前权威基线为 `r6-08e828b9.json`。免去此前多次手跑 `summarize`/`compare` 才能对齐的工作。未指定 `-Baseline` 时自动使用最近一次交付的基线。
+输出 [活体交接单](HANDOFF.md) §1 快照（分支/基线、最新交付、已达成果、下一步首选、待决事项）。新对话冷启动第一条命令；快照由里程碑收尾时人工同步（见活体交接单 §5），命令本身只读不写。
 
-### logs —— 会话级解析
+### report / logs —— 一键解析（详见帧诊断工作流）
 
-按 host 记录的北京时间会话边界过滤 UTC 日志，输出 SHA、退出码、全部内存样本、慢帧 Top 10、错误模板与可定时的 panic；默认最近会话，`-Session 4` 为倒数第四个。重叠会话、缺少结束记录及无时间戳 panic 不可可靠归属；只有一个内存样本时增量为空。URL 的 `mm=` 被脱敏，分享前仍须核对其他敏感信息。
+日常查实机用 `mh.ps1 report -Last 3 -Timeline`，会话级明细用 `mh.ps1 logs`；`GPU live`、`Private VM`、`gc_debt`、`evicted_*` 与图形后端已由二者原生解析，无需手工 grep `ruffle.log`。基线、窗口口径与脱敏边界的唯一详述在 [帧诊断工作流](workflows/frame-diagnostics.md)，本节不再重复参数长说明。
 
 ### test —— 分组与增量
 
@@ -36,6 +38,7 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 - `-Core` 覆盖音频时不重复运行该子集；`-Dx12` 选择标为 ignored 的 `gpu_` 测试。
 - 前四组调用离线 Cargo 测试；`-Host` 运行 `launcher/client/tests/` 的两个夹具；`-Scripts` 依次运行 `tools/tests/` 下三个脚本。
 - `-Changed` 依据改动文件自动选择分组（例如只改 `launcher/client/` 时不跑 Cargo），避免"全量兜底"式浪费。
+- `-TouchChanged`：程序化修改 `.rs` 后若怀疑 Cargo 复用了旧测试二进制，`test -Changed -TouchChanged` 强制刷新改动文件时间戳后再测，避免误读旧结果。
 - `test -Scripts` 固定运行 `tools/tests/` 下的 `test-mh.ps1`、`test-frame-diagnostics.ps1`、`test-client-resources.ps1`，任一组失败即中止。
 
 ### env —— 环境注入
@@ -45,6 +48,8 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 ### build —— 复用判定
 
 可复用已有直接本机构建：工作树无未提交项、提交、Rust 版本、MSVC/JDK 等工具路径、大小与时间戳及构建环境变量指纹相同，来源声明为干净且实际运行时 SHA 匹配。任一条件不满足则构建；`-Force` 禁用跳过，`-CheckReuse` 只报告判定且不编译。旧来源没有构建环境指纹时不复用；该指纹覆盖记录的工具和变量，不能证明全部依赖或工具链文件未发生变化。
+
+**脏树复用新鲜度**：工作区有未提交改动时不要凭提交号判断可复用性，先跑 `mh.ps1 build -CheckReuse` 只看判定（复用 / 须构建）再决定是否 `-Force` 或直接构建；命令入口见上方统一入口，判定条件以上段为准。
 
 ### deliver —— 交付
 
@@ -95,7 +100,7 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 
 - 格式：`molehero-opt-r<N>-<YYYYMMDD>.exe`（`N` 为轮次，日期为交付当天，不含时分）。
 - **绝不覆盖**已有 EXE；同日多轮递增 `N`，不要用 `-1`/`-final` 之类的后缀。
-- 交付后立即在 [docs/ROUNDS.md](ROUNDS.md) 登记提交、字节数、EXE SHA 与运行时 SHA；缺失字段写 `— 未留存`。
+- 交付后立即在 [docs/ROUNDS.md](ROUNDS.md) 登记提交、字节数、EXE SHA 与运行时 SHA（缺失字段写 `— 未留存`），并同步 [活体交接单](HANDOFF.md) §1 快照与待决事项。
 - 客户端目录与 `artifacts/MoleHeroDesktop.exe` 保持一致；轮转由 `mh.ps1 gc` 负责，不手工删。
 
 ## 缓存契约
@@ -133,7 +138,7 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 
 | 目录 | 内容 |
 |---|---|
-| `tools/mh.ps1`、`tools/mh/*.psm1` | 统一入口与按职责拆分的模块 |
+| `tools/mh.ps1`、`tools/mh/*.ps1` | 统一入口与按职责拆分的模块（入口全集见架构总索引 §2.6） |
 | `tools/perf/` | 帧诊断汇总/对比、CPU 与内存采样、`baselines/` 基线 JSON |
 | `tools/tests/` | `test-mh.ps1`、`test-frame-diagnostics.ps1`、`test-client-resources.ps1` |
 | `tools/fixtures/` | 离线回归夹具（`ruffle-currentlabels-identity/`、`ruffle-event-dispatch-mutation/`、`hardlight/`） |

@@ -1,4 +1,4 @@
-# 轮次台账（R1–R6）
+# 轮次台账（R1–R9.1）
 
 本文件是交付轮次、提交、产物 SHA 与实测指标的**唯一权威台账**。任何性能结论必须先在此登记对应轮次、运行时 SHA 与采样窗口，否则只算临时观察。指标口径与复现方法见 [帧诊断工作流](workflows/frame-diagnostics.md)；问题与证据边界见 [运行时兼容基线](runtime-compatibility.md)。
 
@@ -14,8 +14,11 @@
 | R4 | `a81cbc1356b0a116c2849a8df51ee1a8e216adaa` | 22:08:04–22:10:15 | 131 s | `molehero-opt-r4-20261208.exe` | 28,968,960 | `aa540413673316f8507d895f772b9dd3d2be8419e316cea4a4d60f78b2f85c76` | `dfdc4a6babcbf4fb33a9b8d461259686f93f970bf7570d750c320a25bfa32549` |
 | R5 | `35b1992257b40818e5ff6e441bc8bf6c6978b2ea` | 22:53:33–22:54:44 | 71 s | `molehero-opt-r5-20261208.exe` | 28,969,472 | `960c0a5413dbca0563c8ee9c1a53a78ee79b66bf6856db87729013f9db9977c6` | `6e3efd1d4407c0115cda08afe4aed59e18a84e4ab486b7d4e353e591db5037e8` |
 | **R6（当前基线）** | `08e828b908084df841264489d3c0446dfcb5502e` | 23:32:24–23:38:55 | **391 s** | `molehero-opt-r6-20261208.exe` | **28,995,584** | `7366c41ca89c050f4a50cc06086971700df12dba76dc4bba6ce73ebf790582cd` | `01842a40a7fac6ed1493cf691f2ea44a92eb1174d58322094888ef0b842f32b6` |
+| R8 | `f923a1f3847138b592d8aa62aad3dd4490d07c48` + 脏树（`source_dirty: true`，交付时 17 个文件，后演进为与 R9/R9.1 累计 25 个文件，未提交） | 2026-12-09 18:25:49–18:27:06 +08:00 | 77 s（单点采样 @63 s） | `molehero-opt-r8-20261209.exe` | 29,070,336 | `b2545cb69fb73d94fb69e14d18909413abbf670f6aacd5bd409bb3ed0528bc98` | `4afce1a2f2a2b69f52775702eab9c110f1992cda30938ef0b280dbdfe1ea1d41` |
+| R9 | `f923a1f3847138b592d8aa62aad3dd4490d07c48` + 脏树（`source_dirty: true`，25 个文件未提交） | 2026-12-09 18:57:56–19:00:38 +08:00 | 162 s（2 点采样 @64 s/124 s） | `molehero-opt-r9-20261209.exe` | 29,078,016 | `2d7f515a9af449be4d4a17c42778fb6103160245fe4906a115d2ddde22aad155` | `798038645ec1847e8909fda8516d8ec796037bf9b08f69a3445b498e7879097c` |
+| R9.1 | `f923a1f3847138b592d8aa62aad3dd4490d07c48` + 脏树（`source_dirty: true`，25 个文件未提交） | 2026-12-09 19:45:01–19:47:26 +08:00 | 145 s（2 点采样 @63 s/124 s） | `molehero-opt-r9.1-20261209.exe` | 29,097,984 | `fdae6bcf7b326462e6594165b1c14ae3cc8a7292150f00fea7cb3f811b9fc48e` | `4db585eaa27d33b8cdfce55b3f84790eac1f3e41947d9e29828685f09cb8b59c` |
 
-R1 基于脏树构建，提交号不代表完整源码，不能作为可复现基线；R2–R6 均为干净提交。产物落在客户端目录，**绝不覆盖已有 EXE**。
+R1 基于脏树构建，提交号不代表完整源码，不能作为可复现基线；R2–R6 均为干净提交。R8 基于脏树构建（`source_dirty: true`，交付时 17 个文件，后演进为与 R9/R9.1 累计 25 个文件），提交号仅为基线、未提交改动不在该提交内；R8 已完成 77 s 实机短跑（见 §9），但正式基线仍为 R6，未固化提交前不替代 R6。R9 同样基于脏树构建（`source_dirty: true`，25 个文件未提交），提交号仅为基线；R9 已完成 162 s 实机核查（见 §10，含三项回归），正式基线仍为 R6。R7 为实验链会话（`b2ea3078`，DX12 01:04 / 295 s、Vulkan+HeapStats 15:52 / 327 s），其 EXE 字节与完整 SHA — 未留存，实测摘要见 §11 四代简表。R9.1 同样基于脏树构建（`source_dirty: true`，25 个文件未提交），提交号仅为基线；R9.1 已完成 145 s 实机验收（见 §11），且已修复 R9 三项回归，正式基线仍为 R6。产物落在客户端目录，**绝不覆盖已有 EXE**。
 
 ## 2. 等长前 71 s 启动窗口对照
 
@@ -132,6 +135,9 @@ R5 只有单点，无法计算斜率；R6 的 0.284 MiB/s 是六个采样点的�
 | `DynamicMap` 改 `Box` + `reserve_exact(1)` | R4/R5 | 分配与扩容模式变差，缓存局部性下降 | R6 回退为紧凑布局 |
 | WGPU `MemoryHints::Manual` 4..8 MiB 默认 + 30 帧老化 | R5 | `render_total` 均值反升到 5.100 ms（p95 12.0、max 137.6），慢帧 2941 ms | R6 把 Manual 改为 **opt-in**（`MOLEHERO_WGPU_BLOCK_MIB`），默认回到驱动调优的 `MemoryUsage` |
 | 未门控的 `TrackingAllocator` 原子计数 | R5 | 每次分配都走原子操作，热路径被污染 | R6 改为默认关闭，仅调试时开启 |
+| `BitmapCache` 600 帧冷却 + `loaded_bitmaps` 无休眠轮转 | R9 | `evict_scans 150624→281952`、`evict_rej_shared 68170→177637`、`evicted_bitmaps 0→4`，600 帧窗口过激且空转 | R9.1 保守化：3600/1800 帧、扫描上限 8/16、Bitmap 通道独立游标 + 60 帧休眠；扫描降至 `2239→4061`（−98.6%） |
+| 路线 B：换 `mimalloc` / 压 `<1M` 活堆 | R7 Vulkan HeapStats 核算 | `rust_heap 569.1→689.7 MiB`（`peak 643.4→736.7 MiB`，末点 live = 93.6% peak，回落差中位 ~70 MiB）；堆桶 `32K=153.7M / 256B=102.3M / >256K=89.8M` | 活堆占比过高，期望收益被实测否定，不作主路线；`32K` 桶仅保留可选定向采样 |
+| 继续微调资产冷淘汰 | R9.1 后 | 三项回归已修复，但第二分钟重场景 `Private 1454.4 / WS 982.6 / GPU 194.7 MiB`（`16-64M 271.7→555.8M`、`<1M 469.5→622.9M`），慢帧改由三类旧瓶颈主导 | 冷淘汰边际收益见底，下一阶段转路线 A（见 §7） |
 
 结论：**分配策略与显存提示的"更省内存"直觉不等于更快**；在缺少同场景 A/B 时，优先保留驱动默认值，把激进策略做成可回滚的开关。
 
@@ -139,11 +145,11 @@ R5 只有单点，无法计算斜率；R6 的 0.284 MiB/s 是六个采样点的�
 
 | # | 瓶颈 | 规模 | 方向 |
 |---|---|---|---|
-| 1 | `MovieClip/gotoAndStop()` | 累计 6.13 s | 场景切换时重复遍历与重排；评估增量失效标记与帧内合并 |
-| 2 | `pick` 六连卡顿 | 单次 86.8 ms | 六次连续命中测试疑似重复扫描；评估空间索引或结果缓存 |
-| 3 | 大位图 | `ub` 449 MiB、`BitmapData/draw` 1.74 s、`tp` 2888 次 | 大图分块与上传去重，确认是否可复用纹理而非每帧重建 |
-| 4 | `sock` | 321.7 ms | 已有 `MOLEHERO_SOCKET_BUDGET_MS` / `MOLEHERO_SOCKET_MAX_ACTIONS` 预算，需量化单帧动作数与解码成本 |
-| 5 | 原生大块内存地板 | 约 2.4 GiB | `>=64M` 段仍占 832 MiB；确认分配来源后设定可验证的上限目标 |
+| 1 | 单帧 ~43,400 KiB 纹理上传 | R9.1 重复单帧大上传，慢帧 `16 / 16.86 ms/s` 的首要嫌疑 | 路线 A：查 `render/wgpu/src/` 上传去重路径，确认是否同纹理重复上传；同场景 A/B 验证 |
+| 2 | `sock` 同步阻塞 | R9.1 慢帧归因 `sock 785.9 ms`，单帧尖峰 98–173 ms | 路线 A：`core/src/socket.rs` 预算（`MOLEHERO_SOCKET_BUDGET_MS` / `MOLEHERO_SOCKET_MAX_ACTIONS`）下先量化单帧动作数与解码成本 |
+| 3 | `render_record` 纯 CPU 尖峰 + present 残差 | R9.1 慢帧归因 `render_record 580.7 ms`，尖峰 112–119 ms，present 残差 6–11 ms | 路线 A：记录路径（`render/wgpu/src/lib.rs`、`backend.rs`）与帧维护纯 CPU 部分；残差单列，不得混算 |
+| 4 | `avm2` 帧维护 | R9.1 慢帧归因 `avm2 695.3 ms`，与 `sock`、`render_record` 并列前三 | 次级：`core/src/player.rs` 帧维护与 AVM2 热点（按 [帧诊断工作流](workflows/frame-diagnostics.md) 分阶段口径），路线 A 三尖峰收口后再排 |
+| 5 | 固化提交与 `32K` 桶采样（可选） | 当前 25 个未提交文件；R7 第一大堆桶 `32K=153.7M` | 经授权先固化 R8–R9.1 里程碑；`32K` 仅 `MOLEHERO_HEAP_STATS=1` 定向采样，不据此换分配器（见 §6 路线 B） |
 
 上述均为**候选**，未经同场景 A/B 不得声称已解决。
 
@@ -153,3 +159,53 @@ R5 只有单点，无法计算斜率；R6 的 0.284 MiB/s 是六个采样点的�
 2. 指标只登记已按 [帧诊断工作流](workflows/frame-diagnostics.md) 明确窗口与 `player_id` 的汇总值。
 3. 回退的改动必须写进「6. 已回退的负优化」，避免下一轮重复踩坑。
 4. 会话时长、路线、窗口或后台负载不一致时，只能作方向性比较，不能写"提升 N%"。
+
+## 9. R8 改动摘要（未提交、已实测 77 s）
+
+R8 交付 EXE `molehero-opt-r8-20261209.exe`（29,070,336 字节，EXE SHA-256 `4afce1a2f2a2b69f52775702eab9c110f1992cda30938ef0b280dbdfe1ea1d41`，运行时 SHA-256 `b2545cb69fb73d94fb69e14d18909413abbf670f6aacd5bd409bb3ed0528bc98`，见「1. 轮次与产物」）；基线提交 `f923a1f3847138b592d8aa62aad3dd4490d07c48`，工作区为未提交脏树（`source_dirty: true`，共 17 个改动文件），已完成 77 s 实机短跑（见本节实测摘要），正式性能基线仍为 R6，不得以短跑替代基线。交付前以 `-RunTests` 运行宿主测试（`shell_paths_test` 全项 PASS、`webview2_navigation_fixture` PASS）；此前 `tools/mh.ps1 test -Changed` 结果为宿主 C++、ruffle_core 204/204、ruffle_render_wgpu 58/58、ruffle_desktop 75/75，0 failed。
+
+- **图形后端选择**：Vulkan 优先，全链路回退 DX12/GL；修复 `--graphics auto` 的解析与透传（`launcher/client/shell_paths.h` 及渲染后端）。
+- **`GraphicShared` 懒解析**：冷路径丢弃已解析态 AST；`RETESSELLATION_CACHE_SIZE` 由 4 降为 2。
+- **自适应 GC**：偿债步长自适应；冷位图扫描跳过未解码条目；去除每秒 `VirtualQuery` 调用。
+- **Vulkan 专属空闲纹理池**：30 帧 / 16 MiB 上限；补全 `GpuLiveBreakdown` / `PrivateVmBreakdown` 诊断与 `MOLEHERO_GPU_REPORT=1` 报告入口。
+
+**R8 实测摘要（2026-12-09 18:25:49–18:27:06 +08:00，77 s，单点采样 @63 s，运行时 `b2545cb6…`）**：默认 `--graphics auto` 零环境变量直达 Vulkan 独显；`Private 1510.5 MiB`、`WS 887.1 MiB`、`<1M 548.9 MiB`、`16-64M 698.9 MiB`、`>=64M 0.0`、`GPU 220.2 MiB`（`empty=329/84.5M`）、`shape_cpu 14.0 MiB`（−80%）、`gc_debt=0`；`render_total 4.233/8.318/27.183/190.942 ms`，慢帧 `20 / 42.35 ms/s`。
+
+## 10. R9 改动摘要（未提交、已实测 162 s）
+
+R9 交付 EXE `molehero-opt-r9-20261209.exe`（29,078,016 字节，EXE SHA-256 `798038645ec1847e8909fda8516d8ec796037bf9b08f69a3445b498e7879097c`，运行时 SHA-256 `2d7f515a9af449be4d4a17c42778fb6103160245fe4906a115d2ddde22aad155`，见「1. 轮次与产物」）；基线提交 `f923a1f3847138b592d8aa62aad3dd4490d07c48`，工作区为未提交脏树（`source_dirty: true`，共 25 个改动文件），已完成 162 s 实机核查（见本节实测摘要，含三项回归），正式性能基线仍为 R6。交付前以 `-RunTests` 运行宿主测试（`shell_paths_test` 全项 PASS、`webview2_navigation_fixture` PASS）；此前 `tools/mh.ps1 test -Changed` 结果为宿主 C++、ruffle_core 211/211、ruffle_render_wgpu 58/58、ruffle_desktop 75/75，0 failed。
+
+- **BitmapCache 帧间冷释放**：零 `unsafe`，挂在 `GcRootData` + `RenderContext` 弱引用登记，1800/600 帧冷却释放纹理并标记脏态，下次绘制无损重建；`GpuLiveLine` 拆分 `empty_pool` 诊断计数。
+- **MorphShapeShared.frames 有界 LRU**：上限 8，连同 CPU Shape 与 GPU `shape_handle` 一并淘汰。
+- **修复 BitmapData 冷 CPU 像素淘汰两漏洞**：`overwrite_cpu_pixels_from_gpu` 的 `u64::MAX` 改为真实帧号；`sync`/`read_area`/`pixels`/`pixels_rgba`/`set_cpu_dirty` 接入 `touch_cpu_pixels`。
+- **冷位图扫描索引化**：`MovieLibrary.loaded_bitmaps` 仅收已解码位图，`cold_resources` 仅收 Graphic，消除 89% `Unloaded` 空扫与双通道互抢。
+- **顺手堆削减**：`VerifiedMethodInfo` `shrink_to_fit`、`MovieClipData.queued_tags` 释放空桶、`DictionaryObject` 弱键死条目直接物理删除。
+
+**R9 实测摘要（2026-12-09 18:57:56–19:00:38 +08:00，162 s，2 点采样 @64 s/124 s，运行时 `2d7f515a…`）**：`Private 1376.6→1435.3 MiB`、`WS 893.9→950.2 MiB`、`GPU 134.2→124.0 MiB`（`empty 46→59 / 17.4→29.1M`，较 R8 的 220.2 MiB −44%）、`evicted_caches 473→594`；`render_total` 全窗 `4.427/10.242/16.417/111.739 ms`（71 s 对齐 `3.789/5.307`），慢帧 `9 / 8.74 ms/s`。同时暴露三项回归：`evict_scans 150624→281952`、`evict_rej_shared 68170→177637`、`evicted_bitmaps 0→4`，且 `BitmapCache` 600 帧窗口过激——为下方 R9.1 三项纠偏的动因（见 §6）。
+
+## 11. R9.1 改动摘要（未提交、已实测 145 s）
+
+R9.1 交付 EXE `molehero-opt-r9.1-20261209.exe`（29,097,984 字节，EXE SHA-256 `4db585eaa27d33b8cdfce55b3f84790eac1f3e41947d9e29828685f09cb8b59c`，运行时 SHA-256 `fdae6bcf7b326462e6594165b1c14ae3cc8a7292150f00fea7cb3f811b9fc48e`，见「1. 轮次与产物」）；基线提交 `f923a1f3847138b592d8aa62aad3dd4490d07c48`，工作区为未提交脏树（`source_dirty: true`，共 25 个改动文件），已完成 145 s 实机验收（见本节实测摘要，已修复 R9 三项回归），正式性能基线仍为 R6。交付前以 `-RunTests` 运行宿主测试（`shell_paths_test` 全项 PASS、`webview2_navigation_fixture` PASS）；此前 `tools/mh.ps1 test -Changed` 结果为宿主 C++、ruffle_core 213/213、ruffle_render_wgpu 58/58 + 2 ignored、ruffle_desktop 75/75，0 failed。
+
+- **BitmapCache 冷却保守化**：独立 `cold_bitmap_cache_frames` 计数，常态 3600 帧（≈120 s）/ 压力 1800 帧（≈60 s），废弃 600 帧窗口；每帧扫描上限收紧至 8/16；命中淘汰时置 `tracked = false` 并移出登记表，待下次重建有效纹理再重新入队。
+- **`loaded_bitmaps` 扫描空转消除与 `Graphic → Bitmap` 解锁链恢复**：`Library::evict_cold_resources_step` 中 Graphic 通道每步独立先行用满 `max_items`，Bitmap 通道独立游标 + `max_items.min(16)` 限额 + 绕完完整一圈后休眠 `BITMAP_EVICT_PASS_COOLDOWN_FRAMES = 60` 帧。
+- **`MorphShapeShared.frames` 有界 LRU 上限放宽**：由 8 防御性放宽至 32。
+- **离线验证摘要**：`tools/mh.ps1 test -Changed`（宿主 C++、ruffle_core 213/213、ruffle_render_wgpu 58/58 + 2 ignored、ruffle_desktop 75/75，0 failed）与交付 `-RunTests` 均通过。
+### R9.1 实机验收摘要（145 s）
+
+- **成功修掉 R9 三项回归**：`evict_scans 2239→4061`（−98.6%）、`evict_rej_shared 827→1843`、`evicted_shapes/bitmaps 1071/84` 恢复正常；全窗 `render_total 3.717/9.110/13.012/124.053 ms`（0 窗触碰 16.6 ms）。修复手段见上：`BitmapCache` 3600/1800 帧冷却、扫描上限 8/16 与移出登记表，`loaded_bitmaps` 独立游标 + `max_items.min(16)` 限额 + 60 帧休眠，`MorphShapeShared.frames` LRU 上限放宽至 32。
+- **首分钟创四代最低**：`Private 930.0 MiB`、`WS 701.4 MiB`、`GPU 94.4 MiB`。
+- **第二分钟进重场景后回升**：`Private 1454.4 MiB`、`WS 982.6 MiB`、`GPU 194.7 MiB`（`16-64M 271.7→555.8M`、`<1M 469.5→622.9M`）。
+- **慢帧由三类未治旧瓶颈主导**：`16 / 16.86 ms/s`，归因 `sock 785.9 ms` + 重复单帧 `~43,400 KiB` 纹理上传、`avm2 695.3 ms`、`render_record 580.7 ms` + present 残差 6–11 ms。下一阶段按 §7 路线 A 排查，不再微调冷淘汰（见 §6）。
+
+### R7→R9.1 四代简表
+
+| 代次 | 会话 | Private / WS（MiB） | GPU 与关键堆（MiB） | `render_total` mean/p95/p99/max（ms） | 慢帧 |
+|---|---|---|---|---|---|
+| R7 DX12 | `b2ea3078` 01:04，295 s（日期 — 未留存） | Private `2492.2→3229.3` / WS `1499.7→1785.3` | `>=64M 896→1472` | `3.992/4.753/15.703/189.351` | `33 / 18.73 ms/s` |
+| R7 Vulkan+HeapStats | `b2ea3078` 15:52，327 s（日期 — 未留存） | Private `1294.4→1770.5` / WS `952.7→1173.9` | GPU `125.5→178.6`；`<1M 619.8→820.4`；`16-64M 405.5→687.3`；`shape_cpu 65.6→74.9`；`rust_heap 569.1→689.7`（peak `643.4→736.7`，末点 live = 93.6% peak，回落差中位 ~70 MiB；堆桶 `32K=153.7M / 256B=102.3M / >256K=89.8M`） | `3.835/9.024/11.498/120.425` | `23 / 10.56 ms/s` |
+| R8 | 2026-12-09 18:25:49–18:27:06 +08:00，77 s（单点采样 @63 s） | Private `1510.5` / WS `887.1` | GPU `220.2`（`empty=329/84.5M`）；`<1M 548.9`；`16-64M 698.9`；`>=64M 0.0`；`shape_cpu 14.0`（−80%）；`gc_debt=0` | `4.233/8.318/27.183/190.942` | `20 / 42.35 ms/s` |
+| R9 | 2026-12-09 18:57:56–19:00:38 +08:00，162 s（2 点采样 @64 s/124 s） | Private `1376.6→1435.3` / WS `893.9→950.2` | GPU `134.2→124.0`（`empty 46→59 / 17.4→29.1M`，较 R8 −44%）；`evicted_caches 473→594` | 全窗 `4.427/10.242/16.417/111.739`（71 s 对齐 `3.789/5.307`） | `9 / 8.74 ms/s` |
+| R9.1 | 2026-12-09 19:45:01–19:47:26 +08:00，145 s（2 点采样 @63 s/124 s） | 首分钟 Private `930.0` / WS `701.4`；第二分钟 `1454.4 / 982.6` | GPU 首分钟 `94.4`，第二分钟 `194.7`；`evict_scans 2239→4061`（−98.6%）、`evict_rej_shared 827→1843`、`evicted_shapes/bitmaps 1071/84` | `3.717/9.110/13.012/124.053`（0 窗触碰 16.6 ms） | `16 / 16.86 ms/s` |
+
+注：R7 的 EXE 字节与完整 SHA — 未留存（仅留存 `b2ea3078` 与上表时段/时长）；R8–R9.1 的字节、EXE SHA 与运行时 SHA 见 §1 表。正式性能基线仍为 R6（`08e828b9`）。

@@ -17,6 +17,19 @@ function Get-MhChangedTestGroups {
     return @($groups.Keys)
 }
 
+function Test-MhDocsOnlyChange {
+    [CmdletBinding()]
+    param([string[]]$Paths)
+    $norm = @($Paths | Where-Object { $_ } | ForEach-Object { (([string]$_ -replace '\\', '/').Trim() -replace '^\./', '') })
+    if (!$norm.Count) { return $false }
+    foreach ($p in $norm) {
+        if ($p -ieq 'AGENTS.md') { continue }
+        if ($p -like 'docs/*') { continue }
+        return $false
+    }
+    return $true
+}
+
 function Get-MhChangedPaths {
     $root = $script:Repo
     Push-Location -LiteralPath $root
@@ -38,13 +51,19 @@ function Invoke-MhTests {
     [CmdletBinding()]
     param(
         [switch]$Core, [switch]$Audio, [switch]$Wgpu, [switch]$Dx12, [switch]$HostTests,
-        [switch]$Scripts, [switch]$All, [switch]$Desktop, [switch]$Changed, [switch]$RefreshEnv
+        [switch]$Scripts, [switch]$All, [switch]$Desktop, [switch]$Changed, [switch]$RefreshEnv, [switch]$TouchChanged
     )
     $root = $script:Repo
     if ($Changed) {
         $paths = @(Get-MhChangedPaths)
         $groups = @(Get-MhChangedTestGroups -Paths $paths)
-        if (!$groups.Count) { throw 'No changed file maps to a test group.' }
+        if (!$groups.Count) {
+            if (@(Get-MhChangedPaths).Count -gt 0 -and (Test-MhDocsOnlyChange -Paths $paths)) {
+                Write-Output '仅文档改动，无需跑测试。'
+                return
+            }
+            throw 'No changed file maps to a test group.'
+        }
         Write-Output ('Changed test groups: ' + ($groups -join ', '))
         foreach ($group in $groups) {
             switch ($group) {
@@ -66,6 +85,18 @@ function Invoke-MhTests {
         foreach ($name in 'run-shell-paths-test.ps1', 'run-webview2-fixture.ps1') { & (Join-Path $root "launcher/client/tests/$name"); if (!$?) { throw "Test failed: $name" } }
     }
     if ($Core -or $Audio -or $Wgpu -or $Dx12 -or $Desktop) {
+        if ($TouchChanged) {
+            $rsFiles = @(Get-MhChangedPaths | Where-Object { $_ -like '*.rs' })
+            $touched = 0
+            foreach ($rel in $rsFiles) {
+                $full = Join-Path $root $rel
+                if (Test-Path -LiteralPath $full -PathType Leaf) {
+                    [IO.File]::SetLastWriteTimeUtc($full, [DateTime]::UtcNow)
+                    $touched++
+                }
+            }
+            Write-Output ('Touched ' + $touched + ' changed .rs file(s).')
+        }
         Import-MhDevEnv -Refresh:$RefreshEnv | Out-Null
         Push-Location -LiteralPath $root
         try {

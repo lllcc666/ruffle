@@ -1,10 +1,17 @@
 # 项目维护规范
 
-仓库根目录直接维护 Ruffle v0.8.0 及 MoleHero 改动；非 cone 稀疏检出排除 `tests/tests/swfs/`。桌面端是 `launcher/client/` 的 C++20 WebView2 宿主，运行时、页面和许可证内嵌 EXE。详见 [开发指南](docs/development.md)、[轮次台账](docs/ROUNDS.md) 与 [帧诊断工作流](docs/workflows/frame-diagnostics.md)。
+仓库根目录直接维护 Ruffle v0.8.0 及 MoleHero 改动；非 cone 稀疏检出排除 `tests/tests/swfs/`。桌面端是 `launcher/client/` 的 C++20 WebView2 宿主，运行时、页面和许可证内嵌 EXE。新对话先读 [活体交接单](docs/HANDOFF.md) 并跑 `mh.ps1 handoff`，找代码查 [架构总索引](docs/ARCHITECTURE_MAP.md)；详见 [开发指南](docs/development.md)、[轮次台账](docs/ROUNDS.md) 与 [帧诊断工作流](docs/workflows/frame-diagnostics.md)。
+
+## 新对话 / 中断续跑（10 秒冷启动）
+
+- 先读 `docs/HANDOFF.md` 并跑 `pwsh -NoProfile -File tools/mh.ps1 handoff`；其 §1 为当前状态唯一活体源。
+- 找代码先查 `docs/ARCHITECTURE_MAP.md`，不要盲扫仓库；分析日志直接跑 `mh.ps1 report -Last 3 -Timeline` 或 `mh.ps1 logs`，禁止手工 grep `ruffle.log`。
+- 严禁重踩 `docs/HANDOFF.md` §3 已证伪禁区；路线与下一步以其 §4 为准，数字以 `docs/ROUNDS.md` 为准。
 
 ## 日常入口
 
 ```powershell
+pwsh -NoProfile -File tools/mh.ps1 handoff
 pwsh -NoProfile -File tools/mh.ps1 report
 pwsh -NoProfile -File tools/mh.ps1 logs
 pwsh -NoProfile -File tools/mh.ps1 test -Changed
@@ -24,3 +31,9 @@ pwsh -NoProfile -File tools/mh.ps1 gc -Keep 2
 - 变更 UI 或宿主路径相关代码时交付前加 `-RunTests`；按需用 `-VerifyGameInputs` 核对 12 项原版输入。
 - 区分源码分析、离线测试和用户实机验证。游戏原为 25 FPS，锁定 30 FPS 的时序影响须由用户验证。
 - 有明确授权时才提交或推送；不要在仍需人工核验的任务中提前提交。
+
+## 阶段收尾与防中断纪律
+
+- 每完成一个里程碑（测试收绿 / EXE 交付 / 实机复盘）必须同步更新 `docs/HANDOFF.md` §1 快照与待决事项，再结束回合。
+- 程序化修改 `.rs` 后若怀疑 Cargo 复用旧测试二进制，测试命令加 `-TouchChanged`。
+- 修改 `tools/mh/` 后必跑 `mh.ps1 test -Scripts`。

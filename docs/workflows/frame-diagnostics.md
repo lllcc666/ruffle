@@ -16,15 +16,18 @@
 日常优先使用统一入口；`report` 读取最近会话、按阶段汇总，并与已保存基线做同名阶段差异，免去多次手跑脚本：
 
 ```powershell
-pwsh -NoProfile -File tools/mh.ps1 report
+pwsh -NoProfile -File tools/mh.ps1 report -Last 3
+pwsh -NoProfile -File tools/mh.ps1 report -Timeline
 pwsh -NoProfile -File tools/mh.ps1 report -Session 2 -Baseline r6-08e828b9 -Json
 ```
 
 基线存放于 `tools/perf/baselines/<轮次>-<提交前 8 位>.json`，当前权威基线为 `tools/perf/baselines/r6-08e828b9.json`。未指定 `-Baseline` 时使用最近一次交付的基线。
 
+R8/R9/R9.1 新增的结构化字段——`GPU live`、`Private VM`、`gc_debt`、`evicted_*`（如 `evict_scans`、`evicted_shapes/bitmaps`）与图形后端选择结果——已由 `mh.ps1 logs` / `mh.ps1 report` 原生解析输出，**彻底无需手工 grep `ruffle.log`**，也不要手写 UTF-16LE 临时解析。字段缺失时按 [轮次台账](../ROUNDS.md) 规则写 `— 未留存`，不得倒推。
+
 ## 单次区间汇总
 
-对单次运行、单个稳定场景执行：
+仅当需要自定义区间、且一键命令不覆盖时，对单个稳定场景执行原汇总脚本；日常分析直接用上节 `report -Last 3` / `-Timeline`：
 
 ```powershell
 pwsh -NoProfile -File tools/perf/summarize-frame-diagnostics.ps1 `

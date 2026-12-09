@@ -221,3 +221,110 @@ try {
 }
 Write-Output 'Tooling report/gc/changed tests passed.'
 
+# --- Toolchain upgrade: logs R8/R9 fields, report -Last/-Timeline, handoff, routing ---
+$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+Import-Module (Join-Path $repo 'tools/mh.psm1') -Force
+$sandbox2 = Join-Path $env:TEMP ('mh-upgrade-test-' + [guid]::NewGuid().ToString('N'))
+$fake2 = Join-Path $sandbox2 'LocalAppData'
+$logDir2 = Join-Path $fake2 'MoleHeroRuffle/Desktop/cache/log'
+New-Item -ItemType Directory -Force -Path $logDir2 | Out-Null
+$previousLocalAppData2 = $env:LOCALAPPDATA
+try {
+    $sha2 = 'c' * 64
+    $host2 = @(
+        ('[2026-12-07 23:00:00] runtime-sha256=' + $sha2 + ' host=D:\sandbox2\h.exe'),
+        ('[2026-12-07 23:01:00] runtime-sha256=' + $sha2 + ' host=D:\sandbox2\h.exe exit-code-dec=0 exit-code=0x0'),
+        ('[2026-12-07 23:02:00] runtime-sha256=' + $sha2 + ' host=D:\sandbox2\h.exe'),
+        ('[2026-12-07 23:03:00] runtime-sha256=' + $sha2 + ' host=D:\sandbox2\h.exe exit-code-dec=0 exit-code=0x0')
+    )
+    [IO.File]::WriteAllLines((Join-Path $logDir2 'host.log'), $host2, [Text.Encoding]::Unicode)
+    $diagSessions = @(
+        @{ times = @('2026-12-07T15:00:05.000000Z', '2026-12-07T15:00:15.000000Z', '2026-12-07T15:00:25.000000Z'); render_total = @(10, 12, 14); render_record = @(4, 5, 6); wgpu_submit = @(1, 2, 3); avm2_frame = @(2, 3, 4); gc_step = @(0.5, 0.6, 0.7) },
+        @{ times = @('2026-12-07T15:02:05.000000Z', '2026-12-07T15:02:15.000000Z'); render_total = @(20, 22); render_record = @(8, 9); wgpu_submit = @(2, 3); avm2_frame = @(4, 5); gc_step = @(0.8, 0.9) }
+    )
+    $log2 = @()
+    foreach ($ds in $diagSessions) {
+        for ($wi = 0; $wi -lt $ds.times.Count; $wi++) {
+            foreach ($stage in 'render_total', 'render_record', 'wgpu_submit', 'avm2_frame', 'gc_step') {
+                $mean = [double]$ds[$stage][$wi]
+                $stageOffsets = @{ render_total = '000000'; render_record = '003000'; wgpu_submit = '006000'; avm2_frame = '001000'; gc_step = '002000' }
+                $stageTs = $ds.times[$wi] -replace '\.000000Z$', ('.' + $stageOffsets[$stage] + 'Z')
+                $log2 += ('{0}  INFO ruffle_core::player: frame diagnostics: CPU player_id=1 stage="{1}" n=100 mean_ms={2} p95_ms={3} min_ms=1.000 max_ms={4} discarded=0 p99_ms={5}' -f $stageTs, $stage, $mean, ($mean + 2), ($mean + 10), ($mean + 4))
+            }
+        }
+    }
+    $log2 += '2026-12-07T15:00:10Z INFO x: Memory stats: proc_private_mib=100.0 proc_ws_mib=50.0 shape_cpu_bytes=1000 gc_debt=1 evicted_shapes=1 evicted_bitmaps=1 evicted_caches=1 evict_scans=1 evict_rej_shared=0 gc_objects=10 movies=1'
+    $log2 += '2026-12-07T15:00:20Z WARN x: Slow frame: total=120.0ms update=100.0ms render=20.0ms frames=1 player_id=1 seq=1'
+    $log2 += '2026-12-07T15:00:30Z INFO x: GPU live: bmp=5(log=0.5MiB/64k=1.0MiB) empty=10(log=1.0MiB/64k=2.0MiB) pool=2(log=2.0MiB/al=2.5MiB) pb_tex=0(0.0MiB) mesh_buf=1(0.5MiB) other_buf=1(0.5MiB) total_log=4.5MiB total_al=5.0MiB pool_idle_mib=3.0 pool_active_mib=0.5 deferred_tex_count=1 deferred_tex_mib=0.1 deferred_buf_count=1 deferred_buf_mib=0.1 empty_pool=2(0.4MiB)'
+    $log2 += '2026-12-07T15:00:40Z INFO x: Private VM breakdown: priv=100.0MiB(regs=40) mapped=8.0MiB img=4.0MiB [<1M=1.0 1-16M=2.0 16-64M=3.0 >=64M=4.0 top=32.0MiB] large_regs=5 huge_regs=1 top8=[32,16]'
+    $log2 += '2026-12-07T15:00:50Z INFO x: Memory stats: proc_private_mib=110.0 proc_ws_mib=55.0 shape_cpu_bytes=2000 gc_debt=2 evicted_shapes=2 evicted_bitmaps=2 evicted_caches=2 evict_scans=2 evict_rej_shared=1 gc_objects=20 movies=2'
+    $log2 += '2026-12-07T15:02:01Z INFO wgpu_core::instance: Using preferred backend: DX12'
+    $log2 += '2026-12-07T15:02:01Z INFO wgpu_core::instance: Using fallback backend: GL'
+    $log2 += '2026-12-07T15:02:02Z INFO wgpu_hal::dx12::adapter: Using graphics API: Vulkan'
+    $log2 += '2026-12-07T15:02:02Z INFO wgpu_core::instance: Using surface format: Bgra8UnormSrgb'
+    $log2 += '2026-12-07T15:02:10Z INFO x: Memory stats: proc_private_mib=200.0 proc_ws_mib=80.0 shape_cpu_bytes=5000 gc_debt=5 evicted_shapes=10 evicted_bitmaps=20 evicted_cpu_bitmaps=3 evicted_caches=3 evict_scans=100 evict_rej_shared=40 evict_rej_unloaded=2 gc_objects=10 movies=1'
+    $log2 += '2026-12-07T15:02:12Z INFO x: GPU live: bmp=10(log=1.0MiB/64k=2.0MiB) empty=20(log=3.0MiB/64k=4.0MiB) pool=5(log=5.0MiB/al=6.0MiB) pb_tex=1(0.5MiB) mesh_buf=2(1.5MiB) other_buf=3(2.5MiB) total_log=15.5MiB total_al=17.5MiB pool_idle_mib=7.0 pool_active_mib=1.0 deferred_tex_count=4 deferred_tex_mib=0.7 deferred_buf_count=2 deferred_buf_mib=0.3 empty_pool=6(1.2MiB)'
+    $log2 += '2026-12-07T15:02:14Z INFO x: Private VM breakdown: priv=200.0MiB(regs=50) mapped=10.0MiB img=5.0MiB [<1M=1.0 1-16M=2.0 16-64M=3.0 >=64M=4.0 top=64.0MiB] large_regs=7 huge_regs=1 top8=[64,32,16]'
+    $log2 += '2026-12-07T15:02:30Z WARN x: Slow frame: total=130.0ms update=110.0ms render=20.0ms frames=1 player_id=1 seq=2'
+    $log2 += '2026-12-07T15:02:50Z INFO x: Memory stats: proc_private_mib=260.0 proc_ws_mib=95.0 shape_cpu_bytes=8000 gc_debt=9 evicted_shapes=14 evicted_bitmaps=26 evicted_cpu_bitmaps=6 evicted_caches=8 evict_scans=115 evict_rej_shared=47 evict_rej_unloaded=5 gc_objects=30 movies=3'
+    $log2 += '2026-12-07T15:02:55Z INFO x: GPU live: bmp=12(log=1.5MiB/64k=2.5MiB) empty=30(log=4.0MiB/64k=5.0MiB) pool=6(log=6.0MiB/al=7.0MiB) pb_tex=2(1.0MiB) mesh_buf=3(2.0MiB) other_buf=4(3.0MiB) total_log=20.5MiB total_al=22.5MiB pool_idle_mib=9.5 pool_active_mib=2.0 deferred_tex_count=8 deferred_tex_mib=1.4 deferred_buf_count=3 deferred_buf_mib=0.6 empty_pool=9(1.8MiB)'
+    $log2 += '2026-12-07T15:02:57Z INFO x: Private VM breakdown: priv=260.0MiB(regs=60) mapped=12.0MiB img=6.0MiB [<1M=2.5 1-16M=4.0 16-64M=9.0 >=64M=20.0 top=64.0MiB] large_regs=11 huge_regs=2 top8=[64,48,32,16]'
+    [IO.File]::WriteAllLines((Join-Path $logDir2 'ruffle.log'), $log2, [Text.UTF8Encoding]::new($false))
+    $env:LOCALAPPDATA = $fake2
+    $tool2 = Join-Path $repo 'tools/mh.ps1'
+    $lres = @(& $tool2 logs -Session 1 -Json | ConvertFrom-Json)[0]
+    if ($lres.graphics_backend.preferred -cne 'DX12' -or $lres.graphics_backend.fallback -cne 'GL' -or $lres.graphics_backend.api -cne 'Vulkan' -or $lres.graphics_backend.surface_format -cne 'Bgra8UnormSrgb') { throw 'graphics backend parsing wrong.' }
+    if (@($lres.gpu_live).Count -ne 2) { throw 'gpu_live count wrong.' }
+    $gpuLast2 = @($lres.gpu_live)[1]
+    if ($gpuLast2.empty -ne 30 -or $gpuLast2.empty_pool -ne 9 -or $gpuLast2.pool_idle -ne 9.5 -or $gpuLast2.pool_active -ne 2 -or $gpuLast2.deferred_tex -ne 8 -or $gpuLast2.total_al -ne 22.5 -or $gpuLast2.mesh_buf_mib -ne 2) { throw 'gpu_live parsing wrong.' }
+    if (@($lres.private_vm).Count -ne 2) { throw 'private_vm count wrong.' }
+    $vmLast2 = @($lres.private_vm)[1]
+    if ($vmLast2.priv_mib -ne 260 -or $vmLast2.regs -ne 60 -or $vmLast2.lt1m -ne 2.5 -or $vmLast2.b1_16m -ne 4 -or $vmLast2.b16_64m -ne 9 -or $vmLast2.ge64m -ne 20 -or $vmLast2.top_mib -ne 64 -or $vmLast2.large_regs -ne 11 -or $vmLast2.huge_regs -ne 2) { throw 'private_vm parsing wrong.' }
+    if (@($vmLast2.top8).Count -ne 4 -or @($vmLast2.top8)[1] -ne 48) { throw 'private_vm top8 wrong.' }
+    if ($lres.memory_delta.gc_debt -ne 4 -or $lres.memory_delta.evicted_caches -ne 5 -or $lres.memory_delta.evict_scans -ne 15 -or $lres.memory_delta.evict_rej_shared -ne 7 -or $lres.memory_delta.evicted_shapes -ne 4) { throw 'new memory_delta fields wrong.' }
+    $logsText = (& $tool2 logs -Session 1) -join "`n"
+    if ($logsText -notmatch 'graphics_backend:' -or $logsText -notmatch 'gpu_live:' -or $logsText -notmatch 'private_vm:') { throw 'logs text missing new sections.' }
+    $lastText = (& $tool2 report -Last 2) -join "`n"
+    if ($lastText -notmatch 'report -Last 2' -or $lastText -notmatch 'render_total=') { throw 'report -Last text wrong.' }
+    $lastRows = @(@(& $tool2 report -Last 2 -Json | ConvertFrom-Json))
+    if ($lastRows.Count -ne 2) { throw ('report -Last count wrong: ' + $lastRows.Count) }
+    $row2 = $lastRows[1]
+    if ($row2.runtime_sha256_short -cne 'cccccccc' -or $row2.private_last_mib -ne 260 -or $row2.gpu_total_al_mib -ne 22.5 -or $row2.lt1m_mib -ne 2.5 -or $row2.b16_64m_mib -ne 9 -or $row2.evict_scans -ne 115 -or $row2.evicted_caches -ne 8 -or $row2.evicted_shapes -ne 14 -or $row2.render_total_mean_ms -ne 22) { throw 'report -Last row wrong.' }
+    $tlText = (& $tool2 report -Session 2 -Timeline) -join "`n"
+    if ($tlText -notmatch 'timeline:' -or $tlText -notmatch 'residual') { throw 'report timeline text wrong.' }
+    $tlJson = @(& $tool2 report -Session 2 -Timeline -Json | ConvertFrom-Json)[0]
+    if (@($tlJson.timeline).Count -ne 3) { throw ('timeline count wrong: ' + @($tlJson.timeline).Count) }
+    $tl0 = @($tlJson.timeline)[0]
+    if ($tl0.render_total -ne 10 -or $tl0.render_record -ne 4 -or $tl0.wgpu_submit -ne 1 -or $tl0.residual -ne 5) { throw 'timeline residual wrong.' }
+    $rep = @(& $tool2 report -Session 1 -Json | ConvertFrom-Json)[0]
+    if ($rep.graphics_backend.api -cne 'Vulkan' -or $rep.gpu_live_last.total_al -ne 22.5 -or $rep.private_vm_last.large_regs -ne 11 -or $rep.memory.gc_debt -ne 9 -or $rep.memory.evicted_caches -ne 8) { throw 'report single-session new fields wrong.' }
+    $repText = (& $tool2 report -Session 1) -join "`n"
+    if ($repText -notmatch 'graphics backend:' -or $repText -notmatch 'gpu live:' -or $repText -notmatch 'private vm structured:' -or $repText -notmatch 'gc/evict:') { throw 'report text missing new sections.' }
+    $hj = @(& $tool2 handoff -Json | ConvertFrom-Json)[0]
+    if (-not $hj.branch) { throw 'handoff branch missing.' }
+    if (@($hj.handoff_points).Count -gt 10) { throw 'handoff points exceed 10.' }
+    if (-not $hj.latest_session -or $hj.latest_session.runtime_sha256_short -cne 'cccccccccccc' -or $hj.latest_session.private_last_mib -ne 260) { throw 'handoff latest session wrong.' }
+    $hLines = @(& $tool2 handoff)
+    if ($hLines.Count -gt 35) { throw ('handoff text too long: ' + $hLines.Count) }
+    $hText = $hLines -join "`n"
+    if ($hText -match 'SECRET' -or $hText -notmatch 'branch=') { throw 'handoff text wrong.' }
+    $helpText2 = (& $tool2 help) -join "`n"
+    if ($helpText2 -notmatch 'handoff' -or $helpText2 -notmatch 'report -Last 4') { throw 'help text wrong.' }
+    $helpText3 = (& $tool2 -Help) -join "`n"
+    if ($helpText3 -notmatch 'handoff') { throw '-Help routing wrong.' }
+    if (!(Get-Command Invoke-MhTests).Parameters.ContainsKey('TouchChanged')) { throw 'test -TouchChanged param missing.' }
+    if (!(Get-Command Invoke-MhReport).Parameters.ContainsKey('Last')) { throw 'report -Last param missing.' }
+    if (!(Get-Command Invoke-MhReport).Parameters.ContainsKey('Timeline')) { throw 'report -Timeline param missing.' }
+    if (!(Get-Command Get-MhHandoff -ErrorAction SilentlyContinue)) { throw 'Get-MhHandoff missing.' }
+    if (!(Test-MhDocsOnlyChange -Paths @('docs/HANDOFF.md'))) { throw 'docs-only detection failed.' }
+    if (!(Test-MhDocsOnlyChange -Paths @('docs/a.md', 'AGENTS.md'))) { throw 'docs+AGENTS detection failed.' }
+    if (Test-MhDocsOnlyChange -Paths @('docs/a.md', 'core/src/lib.rs')) { throw 'mixed change misdetected as docs-only.' }
+    if (Test-MhDocsOnlyChange -Paths @()) { throw 'empty change misdetected as docs-only.' }
+    if (@(Get-MhChangedTestGroups -Paths @('docs/HANDOFF.md')).Count) { throw 'docs change mapped to a test group.' }
+    Write-Output 'Toolchain upgrade tests passed.'
+} finally {
+    $env:LOCALAPPDATA = $previousLocalAppData2
+    if (Test-Path -LiteralPath $sandbox2) { Remove-Item -LiteralPath $sandbox2 -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+
