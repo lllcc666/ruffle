@@ -1,1 +1,0 @@
-RustError("Cannot set attribute Multiname { ns: Multiple([Namespace(Some(Public(\"\", SWF_38))), Namespace(Some(Private(\"\"))), Namespace(Some(Public(\"http://adobe.com/AS3/2006/builtin\", SWF_38)))]), name: None, param: None, flags: MultinameFlags(ATTRIBUTE | HAS_MULTIPLE_NS) } without a local name")

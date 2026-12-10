@@ -27,7 +27,7 @@
 
 ## 2. 核心热点源码速查表
 
-路径均相对仓库根目录。先按组定位文件，再看关键符号；组内文件互有交叉时以首要组为准。
+路径约定：**无前缀路径相对本仓（MoleHero）根目录；引擎仓路径一律以 `../new-ruffle/` 为前缀**，如 `../new-ruffle/core/src/player.rs`（引擎仓默认同级位置，可用 `MOLEHERO_RUFFLE_ROOT` 覆盖）。先按组定位文件，再看关键符号；组内文件互有交叉时以首要组为准。引擎侧环境开关已统一更名：宿主协议为 `RUFFLE_HOST_*`（父窗口/标题/panic 日志/条带捕获路径与矩形，见开发指南环境变量表），调优诊断开关为 `RUFFLE_*`，旧 `MOLEHERO_*` 引擎侧旧名废弃（宿主侧 `MOLEHERO_GRAPHICS` 与 CMake 构建期 `MOLEHERO_*` 不变）；panic 单行日志新格式 `[ruffle-host-panic]`，历史 `[molehero-panic]` 仍兼容解析；宿主协议消息号 `WM_APP+0x431..0x435` 不变。共享 Cargo 缓存（`build/ruffle-cargo-home`、`build/ruffle-final-fresh-check`）仍保留在本仓 `build/` 下由双仓共用。
 
 ### 2.1 桌面宿主（`launcher/client/`）与图形后端选择
 
@@ -46,25 +46,25 @@
 | `ui/index.html` | 内嵌 Fluent UI（990×560 视口、侧栏滑移、设置面板含「仅当前窗口播放声音」开关） |
 | `assets/molehero.ico` | 摩尔勇士 7 帧主题图标（16–256 PNG-in-ICO、ID 1）：经 `client_embedded.rc` 以 `1 ICON` 内嵌，窗口类加载大/小图标供任务栏/标题栏/Alt-Tab；交付时逐帧 SHA-256 校验 |
 | `tests/` | 三套离线夹具：`shell_paths_test`、`webview2_navigation_fixture`（含 Layer A 全 DPI/窗宽侧栏几何属性测试 + Layer B 真实 WebView2 侧栏收起/展开端到端像素一致测试，含 R1-a 还原格与逐边 ≤1px 断言）、`shell_multiclients_test`（269 项协议/头像/账号存储/省运存状态机断言，多开套件运行时通过） |
-- `desktop/src/gui/controller.rs` — 桌面 GUI 控制与图形后端选择衔接
-- `render/wgpu/src/clap.rs` — `--graphics` 参数解析：Vulkan 优先，全链路回退 DX12/GL
+- `../new-ruffle/desktop/src/gui/controller.rs` — 桌面 GUI 控制与图形后端选择衔接
+- `../new-ruffle/render/wgpu/src/clap.rs` — `--graphics` 参数解析：Vulkan 优先，全链路回退 DX12/GL
 
 **Ruffle 按需条带捕获桥**（宿主 `WM_APP+0x431` 请求改窗尺寸 / `+0x432` 请求捕获右侧 194×560 条带 / `+0x433` 捕获完成回执）：
-- `render/wgpu/src/target.rs` — 区域捕获目标与回调
-- `render/wgpu/src/backend.rs` — Vulkan/DX12 后端区捕获分发
-- `desktop/src/gui/movie.rs` — GUI 侧条带捕获受理
-- `desktop/src/custom_event.rs` — `HostCaptureRightStrip` 事件定义
-- `desktop/src/app.rs` — `with_msg_hook` 父窗口校验与事件转发、捕获实现
+- `../new-ruffle/render/wgpu/src/target.rs` — 区域捕获目标与回调
+- `../new-ruffle/render/wgpu/src/backend.rs` — Vulkan/DX12 后端区捕获分发
+- `../new-ruffle/desktop/src/gui/movie.rs` — GUI 侧条带捕获受理
+- `../new-ruffle/desktop/src/custom_event.rs` — `HostCaptureRightStrip` 事件定义
+- `../new-ruffle/desktop/src/app.rs` — `with_msg_hook` 父窗口校验与事件转发、捕获实现
 
 **后台降运存桥（R21：保持正常 30 FPS 与全尺寸 `MovieView`，仅非阻塞降运存）**（宿主 `WM_APP+0x434`：`wParam=1` 后台模式（正常 30 FPS，仅跳过隐藏窗口 swapchain 上屏）+ 运存回收、`0` 前台恢复；宿主 `ApplyBgCpuState` 经 `SetProcessInformation` 动态 `ProcessMemoryPriority`（`MEMORY_PRIORITY_LOW`/`MEMORY_PRIORITY_NORMAL`）协同，112/113 冗余同步。R19 的后台 0 FPS / 1×1 `MovieView` / 阻塞 `poll(Wait)` / EcoQoS 路线已废除，见交接单 §3 第 6 条；其后健壮性加固：`WM_APP+0x435` 双向回执（幂等重发均回执当前生效态）、Ruffle 启动期无锁原子挂起槽 + `main_window` 就绪补应用、宿主 `shell_bgstate.h` 纯状态机（唤醒先恢复 NORMAL 且投递失败/child 失效绝不清已确认态、压制等回执再落 LOW）+ 95 号 250ms 有界对账（12 次上限）与 child 自愈、快速切号迟到回执立即纠偏）：
-- `render/wgpu/src/backend.rs` — `RenderBackend::set_background_memory_mode`：非阻塞 GPU 池收紧（严守 `age>=3` 安全延迟，禁止阻塞式 `device.poll(Wait)`）
-- `core/src/player.rs` — `Player::set_background_memory_mode`：温和增量 GC 债务注入，后台仍正常 tick，socket/定时器保活防 124/125/心跳掉线；前台恢复无黑闪
-- `core/src/display_object.rs` — `DisplayObject::evict_background_invisible_bitmap_cache`：后台不可见子树 `BitmapCache` 有界释放与 mask 豁免
-- `desktop/src/gui/controller.rs` — `GuiController::set_background_memory_mode`：桌面侧降运存模式衔接（全尺寸 `MovieView`，不收缩至 1×1）
-- `desktop/src/app.rs` — `bg_ws_trim_at`：进入后台 3 秒延迟一次性工作集裁剪（`trim_process_working_set` 经 `SetProcessWorkingSetSizeEx`）
-- `desktop/src/app.rs` — 0x435 回执与启动期缓冲：`HostBackground` 每次处理（含幂等重发）均回执当前生效态（经 `GetParent(viewport)` 发往宿主主窗口，`wParam=pid`、`lParam=模式`）；`main_window` 未就绪时期望态存入无锁原子挂起槽，就绪后补应用，杜绝静默丢消息
+- `../new-ruffle/render/wgpu/src/backend.rs` — `RenderBackend::set_background_memory_mode`：非阻塞 GPU 池收紧（严守 `age>=3` 安全延迟，禁止阻塞式 `device.poll(Wait)`）
+- `../new-ruffle/core/src/player.rs` — `Player::set_background_memory_mode`：温和增量 GC 债务注入，后台仍正常 tick，socket/定时器保活防 124/125/心跳掉线；前台恢复无黑闪
+- `../new-ruffle/core/src/display_object.rs` — `DisplayObject::evict_background_invisible_bitmap_cache`：后台不可见子树 `BitmapCache` 有界释放与 mask 豁免
+- `../new-ruffle/desktop/src/gui/controller.rs` — `GuiController::set_background_memory_mode`：桌面侧降运存模式衔接（全尺寸 `MovieView`，不收缩至 1×1）
+- `../new-ruffle/desktop/src/app.rs` — `bg_ws_trim_at`：进入后台 3 秒延迟一次性工作集裁剪（`trim_process_working_set` 经 `SetProcessWorkingSetSizeEx`）
+- `../new-ruffle/desktop/src/app.rs` — 0x435 回执与启动期缓冲：`HostBackground` 每次处理（含幂等重发）均回执当前生效态（经 `GetParent(viewport)` 发往宿主主窗口，`wParam=pid`、`lParam=模式`）；`main_window` 未就绪时期望态存入无锁原子挂起槽，就绪后补应用，杜绝静默丢消息
 - `launcher/client/molehero_client.cpp` — `ApplyProcessMemoryPriority`：宿主 `ProcessMemoryPriority` LOW/NORMAL（`MEMORY_PRIORITY_LOW`/`MEMORY_PRIORITY_NORMAL`），不降 CPU 优先级、不降频
-- 单测规模：`core 218`、`wgpu 61+2i`、`desktop 82`、`multiclients 269`
+- 单测规模：`core 214`、`wgpu 62+2i`、`desktop 87`、`multiclients 269`（引擎仓 `../new-ruffle`）
 
 **本机 MultiClients TCP 协议速查**（服务端 = 宿主 `shell_multiclients.h`，面向原版 Client.swf / Login.swf）：
 
@@ -96,36 +96,36 @@
 
 ### 2.2 内存观测、堆统计与日志台账
 
-- `desktop/src/main.rs` — `MOLEHERO_HEAP_STATS` 门控（`TrackingAllocator` 默认关）、panic 日志、父窗口句柄
-- `desktop/src/backends/ui.rs` — 桌面后端 UI 与观测出口
-- `core/src/player.rs` — GC/位图预算与内存样本来源（与 2.5 共用，改预算先看这里）
-- `render/wgpu/src/live.rs` — `GpuLiveBreakdown` / `GpuLiveLine`、`PrivateVmBreakdown` 诊断字段
-- `render/src/backend.rs` — 渲染后端接口与显存提示（`MemoryHints`）
+- `../new-ruffle/desktop/src/main.rs` — `RUFFLE_HEAP_STATS` 门控（`TrackingAllocator` 默认关）、`[ruffle-host-panic]` 日志（`RUFFLE_HOST_PANIC_LOG`）、`RUFFLE_HOST_PARENT_HWND` 父窗口句柄
+- `../new-ruffle/desktop/src/backends/ui.rs` — 桌面后端 UI 与观测出口（`RUFFLE_HOST_TITLE` 标题注入）
+- `../new-ruffle/core/src/player.rs` — GC/位图预算与内存样本来源（与 2.5 共用，改预算先看这里；开关见 `RUFFLE_GC_BUDGET_MS`/`RUFFLE_BITMAP_BUDGET_MB`/`RUFFLE_COLD_RESOURCE_FRAMES`）
+- `../new-ruffle/render/wgpu/src/live.rs` — `GpuLiveBreakdown` / `GpuLiveLine`、`PrivateVmBreakdown` 诊断字段（周期报告开关 `RUFFLE_GPU_REPORT`）
+- `../new-ruffle/render/src/backend.rs` — 渲染后端接口与显存提示（`MemoryHints`）
 
 ### 2.3 GPU 池、纹理与网格
 
-- `render/wgpu/src/lib.rs` — wgpu 后端入口、`render_record` 记录路径
-- `render/wgpu/src/backend.rs` — 显存块策略（`MOLEHERO_WGPU_BLOCK_MIB`，Manual 仅 opt-in）
-- `render/wgpu/src/buffer_pool.rs` — buffer 池（Vulkan 专属空闲纹理池在这里演进）
-- `render/wgpu/src/descriptors.rs` — 描述符与纹理绑定；单帧大纹理上传排查从这里与 `lib.rs` 入手
-- `render/wgpu/src/mesh.rs` — 网格生成（`shape_cpu` 成本来源）
+- `../new-ruffle/render/wgpu/src/lib.rs` — wgpu 后端入口、`render_record` 记录路径
+- `../new-ruffle/render/wgpu/src/backend.rs` — 显存块策略（`RUFFLE_WGPU_BLOCK_MIB`，Manual 仅 opt-in）
+- `../new-ruffle/render/wgpu/src/buffer_pool.rs` — buffer 池（Vulkan 专属空闲纹理池在这里演进）
+- `../new-ruffle/render/wgpu/src/descriptors.rs` — 描述符与纹理绑定；单帧大纹理上传排查从这里与 `lib.rs` 入手
+- `../new-ruffle/render/wgpu/src/mesh.rs` — 网格生成（`shape_cpu` 成本来源）
 
 ### 2.4 CPU 资产与冷淘汰
 
-- `core/src/display_object.rs` — DisplayObject 资产总根
-- `core/src/display_object/graphic.rs` — `GraphicShared` 懒解析（冷路径丢弃已解析态 AST）
-- `core/src/display_object/morph_shape.rs` — `MorphShapeShared.frames` 有界 LRU（上限 32）
-- `core/src/bitmap/bitmap_data.rs` — BitmapData 冷 CPU 像素（`overwrite_cpu_pixels_from_gpu`、`touch_cpu_pixels`）
-- `core/src/library.rs` — `loaded_bitmaps` 与 `evict_cold_resources_step`：Graphic/Bitmap 双通道游标与休眠
-- `core/src/character.rs` — 角色资产
-- `core/src/tessellation_cache.rs` — 细分缓存（`RETESSELLATION_CACHE_SIZE`）
+- `../new-ruffle/core/src/display_object.rs` — DisplayObject 资产总根
+- `../new-ruffle/core/src/display_object/graphic.rs` — `GraphicShared` 懒解析（冷路径丢弃已解析态 AST）
+- `../new-ruffle/core/src/display_object/morph_shape.rs` — `MorphShapeShared.frames` 有界 LRU（上限 32）
+- `../new-ruffle/core/src/bitmap/bitmap_data.rs` — BitmapData 冷 CPU 像素（`overwrite_cpu_pixels_from_gpu`、`touch_cpu_pixels`；冷淘汰阈值开关 `RUFFLE_EVICT_CPU_BITMAPS`）
+- `../new-ruffle/core/src/library.rs` — `loaded_bitmaps` 与 `evict_cold_resources_step`：Graphic/Bitmap 双通道游标与休眠
+- `../new-ruffle/core/src/character.rs` — 角色资产
+- `../new-ruffle/core/src/tessellation_cache.rs` — 细分缓存（`RETESSELLATION_CACHE_SIZE`）
 
 ### 2.5 AVM2 / GC / 帧维护
 
-- `core/src/player.rs` — 帧维护：`MOLEHERO_GC_BUDGET_MS`、`MOLEHERO_BITMAP_BUDGET_MB`、冷资源帧（与 2.2 共用）
-- `core/src/avm2/verify.rs` — `VerifiedMethodInfo`（含 `shrink_to_fit`）
-- `core/src/avm2/object/dictionary_object.rs` — `DictionaryObject` 弱键死条目物理删除
-- `core/src/display_object/movie_clip.rs` — MovieClip 帧维护、`queued_tags` 空桶释放、BitmapCache 登记衔接
+- `../new-ruffle/core/src/player.rs` — 帧维护：`RUFFLE_GC_BUDGET_MS`、`RUFFLE_BITMAP_BUDGET_MB`、冷资源帧（与 2.2 共用）
+- `../new-ruffle/core/src/avm2/verify.rs` — `VerifiedMethodInfo`（含 `shrink_to_fit`）
+- `../new-ruffle/core/src/avm2/object/dictionary_object.rs` — `DictionaryObject` 弱键死条目物理删除
+- `../new-ruffle/core/src/display_object/movie_clip.rs` — MovieClip 帧维护、`queued_tags` 空桶释放、BitmapCache 登记衔接
 
 ### 2.6 工具链脚本入口
 
@@ -134,9 +134,9 @@
 - `tools/mh/logs.ps1` — 会话级日志解析（`GPU live`、`Private VM`、`gc_debt`、`evicted_*`、图形后端原生解析）
 - `tools/mh/report.ps1` — 一键跨轮报告（`-Last` / `-Timeline` / `-Session` / `-Baseline` / `-Json`）
 - `tools/mh/test.ps1` — 分组与增量测试（`-Changed` 可加 `-TouchChanged`；`-Scripts` 跑脚本回归）
-- `tools/mh/build.ps1` — 本机构建与复用判定（`-CheckReuse` 只报告不编译）
+- `tools/mh/build.ps1` — 本机构建与复用判定（`-CheckReuse` 只报告不编译）；`Invoke-MhLocalBuild` 在 `../new-ruffle` 编译、复用判定只看引擎仓 commit/dirty，`provenance.json` 双仓记录
 - `tools/mh/deliver.ps1` — 独立文件名交付（`-LocalBuild -DeliverName -RunTests`），绝不覆盖已有 EXE；6 输入 `RC_TOUCHED` 增量机制：嵌入资源变更自动感知，免 `-Clean` 增量交付逐帧校验（含 1003 新 UI）
-- `tools/mh/env.ps1` — 开发环境注入（VS x64、JDK、固定 Rust/Cargo 路径；共用 `Get-MhProp`/`Get-MhVsInstallPath` 供各 mh 子脚本去重复用）
+- `tools/mh/env.ps1` — 开发环境注入（VS x64、JDK、固定 Rust/Cargo 路径；共用 `Get-MhProp`/`Get-MhVsInstallPath` 供各 mh 子脚本去重复用）；`Get-MhRuffleRepo` 解析引擎仓 `../new-ruffle`（`MOLEHERO_RUFFLE_ROOT` 可覆盖）
 - `tools/mh/gc.ps1` — 安全清理与交付 EXE 轮转（`-Keep` / `-PinExe`，绝不触碰原版游戏文件）
 - `tools/tests/test-mh.ps1` — 工具链脚本回归（另有 `test-frame-diagnostics.ps1`、`test-client-resources.ps1`）
 
@@ -152,7 +152,7 @@ pwsh -NoProfile -File tools/mh.ps1 build -CheckReuse
 pwsh -NoProfile -File tools/mh.ps1 deliver -LocalBuild -DeliverName 'molehero-opt-r<N>-<YYYYMMDD>.exe' -RunTests
 ```
 
-- 程序化改 `.rs` 后若怀疑 Cargo 复用了旧测试二进制，`test -Changed` 加 `-TouchChanged`；改 `tools/mh/` 后必跑 `test -Scripts`。
+- 程序化改 `.rs` 后若怀疑 Cargo 复用了旧测试二进制，`test -Changed` 加 `-TouchChanged`（双仓下优先在 `../new-ruffle` 解析 `.rs` 路径）；改 `tools/mh/` 后必跑 `test -Scripts`。
 - 脏树怀疑复用时先 `build -CheckReuse` 看判定，不要凭提交号判断；参数细则见 [开发指南](development.md)。
 
 ## 4. 事实源优先级与维护

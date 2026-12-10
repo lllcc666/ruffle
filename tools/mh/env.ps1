@@ -5,6 +5,13 @@
 Set-StrictMode -Version Latest
 $script:Repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 
+function Get-MhRuffleRepo {
+    # Dual-repo layout: the Ruffle engine lives in a sibling repository so the
+    # shared Cargo caches anchored at $script:Repo/build stay byte-identical.
+    if ($env:MOLEHERO_RUFFLE_ROOT) { return [IO.Path]::GetFullPath($env:MOLEHERO_RUFFLE_ROOT) }
+    return [IO.Path]::GetFullPath((Join-Path $script:Repo '../new-ruffle'))
+}
+
 
 function Get-MhSha256([Parameter(Mandatory)][string]$Path) {
     $stream = [IO.File]::OpenRead($Path); $hasher = [Security.Cryptography.SHA256]::Create()
@@ -154,5 +161,17 @@ function Get-MhDoctor {
     $state = @(& git.exe -C $root status --porcelain --untracked-files=normal)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect git status.' }
     $paths = @('build/.env-cache.json','build/ruffle-cargo-home','build/ruffle-final-fresh-check','build/desktop-de2bf33f','runtime/native','artifacts/MoleHeroDesktop.exe')
-    [pscustomobject]@{ Root=$root; PowerShell=$PSVersionTable.PSVersion.ToString(); GitDirty=$state; FixedPaths=@($paths | ForEach-Object { [pscustomobject]@{ Path=$_; Exists=(Test-Path -LiteralPath (Join-Path $root $_)) } }); FreeBytes=(Get-PSDrive -Name ([IO.Path]::GetPathRoot($root).Substring(0,1))).Free }
+    $ruffleRepo = Get-MhRuffleRepo
+    $ruffleExists = [bool](Test-Path -LiteralPath $ruffleRepo -PathType Container)
+    $ruffleCargoToml = [bool](Test-Path -LiteralPath (Join-Path $ruffleRepo 'Cargo.toml') -PathType Leaf)
+    $ruffleState = $null; $ruffleBranch = $null; $ruffleHead = $null
+    if ($ruffleExists -and $ruffleCargoToml) {
+        $rs = @(& git.exe -C $ruffleRepo status --porcelain --untracked-files=normal 2>$null); $rsExit = $LASTEXITCODE
+        if ($rsExit -eq 0) {
+            $ruffleState = $rs
+            $rb = @(& git.exe -C $ruffleRepo branch --show-current 2>$null); if ($rb.Count -and $rb[0]) { $ruffleBranch = [string]$rb[0] }
+            $rh = @(& git.exe -C $ruffleRepo rev-parse --short=8 HEAD 2>$null); if ($LASTEXITCODE -eq 0 -and $rh.Count -and $rh[0]) { $ruffleHead = ([string]$rh[0]).Trim() }
+        }
+    }
+    [pscustomobject]@{ Root=$root; PowerShell=$PSVersionTable.PSVersion.ToString(); GitDirty=$state; FixedPaths=@($paths | ForEach-Object { [pscustomobject]@{ Path=$_; Exists=(Test-Path -LiteralPath (Join-Path $root $_)) } }); FreeBytes=(Get-PSDrive -Name ([IO.Path]::GetPathRoot($root).Substring(0,1))).Free; RuffleRepo=$ruffleRepo; RuffleRepoExists=$ruffleExists; RuffleCargoToml=$ruffleCargoToml; RuffleGitDirty=$ruffleState; RuffleBranch=$ruffleBranch; RuffleHead=$ruffleHead }
 }

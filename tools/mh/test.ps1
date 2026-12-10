@@ -35,20 +35,25 @@ function Test-MhDocsOnlyChange {
 }
 
 function Get-MhChangedPaths {
-    $root = $script:Repo
-    Push-Location -LiteralPath $root
-    try {
-        $rows = @(& git.exe status --porcelain=v1 -- . ':(exclude)build' 2>$null)
-        $paths = @()
-        foreach ($row in $rows) {
-            if ($row.Length -lt 4) { continue }
-            $entry = $row.Substring(3).Trim()
-            $entry = $entry -replace '^.* -> ', ''
-            $paths += $entry.Trim('"')
-        }
-        $paths += @(& git.exe diff --name-only HEAD -- . ':(exclude)build' 2>$null)
-        return @($paths | Where-Object { $_ } | Sort-Object -Unique)
-    } finally { Pop-Location }
+    $roots = @($script:Repo)
+    try { $ruffleRepo = Get-MhRuffleRepo } catch { $ruffleRepo = $null }
+    if ($ruffleRepo -and $ruffleRepo -ine $script:Repo -and (Test-Path -LiteralPath $ruffleRepo -PathType Container)) { $roots += $ruffleRepo }
+    $paths = @()
+    foreach ($root in $roots) {
+        Push-Location -LiteralPath $root
+        try {
+            $rows = @(& git.exe status --porcelain=v1 -- . ':(exclude)build' 2>$null); $rowsExit = $LASTEXITCODE
+            if ($rowsExit -ne 0) { continue }
+            foreach ($row in $rows) {
+                if ($row.Length -lt 4) { continue }
+                $entry = $row.Substring(3).Trim()
+                $entry = $entry -replace '^.* -> ', ''
+                $paths += $entry.Trim('"')
+            }
+            $paths += @(& git.exe diff --name-only HEAD -- . ':(exclude)build' 2>$null)
+        } finally { Pop-Location }
+    }
+    return @($paths | Where-Object { $_ } | Sort-Object -Unique)
 }
 
 function Invoke-MhHostTests {
@@ -140,8 +145,10 @@ function Invoke-MhTests {
         if ($TouchChanged) {
             $rsFiles = @(Get-MhChangedPaths | Where-Object { $_ -like '*.rs' })
             $touched = 0
+            $ruffleRepo = Get-MhRuffleRepo
             foreach ($rel in $rsFiles) {
-                $full = Join-Path $root $rel
+                $full = Join-Path $ruffleRepo $rel
+                if (!(Test-Path -LiteralPath $full -PathType Leaf)) { $full = Join-Path $root $rel }
                 if (Test-Path -LiteralPath $full -PathType Leaf) {
                     [IO.File]::SetLastWriteTimeUtc($full, [DateTime]::UtcNow)
                     $touched++
@@ -150,7 +157,9 @@ function Invoke-MhTests {
             Write-Output ('Touched ' + $touched + ' changed .rs file(s).')
         }
         Import-MhDevEnv -Refresh:$RefreshEnv | Out-Null
-        Push-Location -LiteralPath $root
+        $ruffleRepo = Get-MhRuffleRepo
+        if (!(Test-Path -LiteralPath (Join-Path $ruffleRepo 'Cargo.toml') -PathType Leaf)) { throw "Ruffle engine Cargo.toml not found: $ruffleRepo (set MOLEHERO_RUFFLE_ROOT or create ../new-ruffle)." }
+        Push-Location -LiteralPath $ruffleRepo
         try {
             $packages = @()
             if ($Core) { $packages += '-p', 'ruffle_core' }

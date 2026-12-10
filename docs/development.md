@@ -1,6 +1,6 @@
 # 开发与工作流
 
-本机为 Windows + PowerShell 7、VS 2022 C++ x64、JDK、Rust 与 WebView2 SDK。Ruffle 源码直接位于仓库根目录；稀疏检出排除上游测试资源 `tests/tests/swfs/`。红线与边界见 [AGENTS.md](../AGENTS.md)，轮次与指标见 [轮次台账](ROUNDS.md)。新对话先读 [活体交接单](HANDOFF.md)，找源码/文档查 [架构总索引](ARCHITECTURE_MAP.md)；日志分析口径详见 [帧诊断工作流](workflows/frame-diagnostics.md)，本页不再重复其参数说明。
+本机为 Windows + PowerShell 7、VS 2022 C++ x64、JDK、Rust 与 WebView2 SDK。定制 Ruffle v0.8.0 引擎源码位于同级独立仓 `../new-ruffle`（`MOLEHERO_RUFFLE_ROOT` 可覆盖，`Get-MhRuffleRepo` 解析），本仓保留宿主与工具链；双仓共用本仓 `build/` 下的共享 Cargo 缓存。红线与边界见 [AGENTS.md](../AGENTS.md)，轮次与指标见 [轮次台账](ROUNDS.md)。新对话先读 [活体交接单](HANDOFF.md)，找源码/文档查 [架构总索引](ARCHITECTURE_MAP.md)；日志分析口径详见 [帧诊断工作流](workflows/frame-diagnostics.md)，本页不再重复其参数说明。
 
 ## 统一入口
 
@@ -37,8 +37,8 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 
 - `-Core` 覆盖音频时不重复运行该子集；`-Dx12` 选择标为 ignored 的 `gpu_` 测试。
 - 前四组调用离线 Cargo 测试；`-Host` 运行 `launcher/client/tests/` 的两个夹具；`-Scripts` 依次运行 `tools/tests/` 下三个脚本。
-- `-Changed` 依据改动文件自动选择分组（例如只改 `launcher/client/` 时不跑 Cargo），避免"全量兜底"式浪费。
-- `-TouchChanged`：程序化修改 `.rs` 后若怀疑 Cargo 复用了旧测试二进制，`test -Changed -TouchChanged` 强制刷新改动文件时间戳后再测，避免误读旧结果。
+- `-Changed` 依据改动文件自动选择分组（例如只改 `launcher/client/` 时不跑 Cargo），避免"全量兜底"式浪费。改动路径同时收集本仓与 `../new-ruffle` 两仓的 git 状态（`Get-MhChangedPaths` 双根合并去重），Cargo 测试组在引擎仓执行，`-HostTests`/`-Scripts` 在本仓执行。
+- `-TouchChanged`：程序化修改 `.rs` 后若怀疑 Cargo 复用了旧测试二进制，`test -Changed -TouchChanged` 强制刷新改动文件时间戳后再测（双仓下 `.rs` 优先在 `../new-ruffle` 解析，找不到再回退本仓），避免误读旧结果。
 - `test -Scripts` 固定运行 `tools/tests/` 下的 `test-mh.ps1`、`test-frame-diagnostics.ps1`、`test-client-resources.ps1`，任一组失败即中止。
 
 ### env —— 环境注入
@@ -68,23 +68,31 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 
 ## 环境变量参考
 
-运行时变量（由宿主或用户设置；未设置时使用默认值）：
+运行时变量（由宿主或用户设置；未设置时使用默认值）。位置列为 `../new-ruffle` 引擎仓内的相对路径（宿主注入项除外）。宿主协议于拆仓时统一更名：旧 `MOLEHERO_PARENT_HWND`/`MOLEHERO_PANIC_LOG`/`MOLEHERO_STRIP_CAPTURE_PATH` 与各调优开关的 `MOLEHERO_*` 旧名已废弃，引擎只认下表新名；宿主（`launcher/client/molehero_client.cpp` 的 `ChildEnv`）启动子进程时统一 drop 继承的同名变量（含旧名与 `RUST_LOG`）后注入新协议变量，避免父环境污染。
 
 | 变量 | 默认值 | 位置 | 作用 |
 |---|---|---|---|
-| `MOLEHERO_PARENT_HWND` | 未设置 → 独立窗口 | `desktop/src/app.rs`、`desktop/src/main.rs` | 父窗口句柄；设置后以子窗口嵌入宿主并启用内嵌 panic 记录 |
-| `MOLEHERO_PANIC_LOG` | 未设置 → stderr | `desktop/src/main.rs` | panic 记录追加写入的文件路径（宿主指向 `…\cache\log\runtime-panic.log`） |
-| `MOLEHERO_HEAP_STATS` | 关闭 | `desktop/src/main.rs` | 仅 `1` 或大小写不敏感 `true` 开启分配器分桶统计；其它值一律不启用，避免原子竞争污染热路径 |
-| `MOLEHERO_MAX_LOG_BYTES` | `16 MiB`（`0` 关闭轮转） | `desktop/src/log.rs` | 日志超过阈值时重命名为 `.1` |
-| `MOLEHERO_AVM2_PROFILE` | 关闭 | `core/src/avm2/profiler.rs` | `1` 或 `true` 开启 AVM2 方法级采样 |
-| `MOLEHERO_AVM2_PROFILE_FRAMES` | `1800` | `core/src/avm2/profiler.rs` | 采样窗口帧数；非法或 0 回落到 1800 |
-| `MOLEHERO_GC_BUDGET_MS` | `2.0`（有效区间 0.5–10，超出回落 2.0） | `core/src/player.rs` | 每帧维护性 GC 的时间预算 |
-| `MOLEHERO_BITMAP_BUDGET_MB` | `192` | `core/src/player.rs` | 位图缓存预算（MiB），内部换算为字节 |
-| `MOLEHERO_COLD_RESOURCE_FRAMES` | `1800` | `core/src/player.rs` | 冷资源老化帧数，超过后进入逐出候选 |
-| `MOLEHERO_SOCKET_BUDGET_MS` | `2.5`（约 7% 帧预算） | `core/src/socket.rs` | 单帧 socket 排空时间预算 |
-| `MOLEHERO_SOCKET_MAX_ACTIONS` | `32` | `core/src/socket.rs` | 单帧 socket 排空动作上限 |
-| `MOLEHERO_WGPU_BLOCK_MIB` | 未设置 → `MemoryHints::MemoryUsage`（驱动调优） | `render/wgpu/src/backend.rs` | 显式启用 Manual 子分配块；取值夹在 4–64，块区间为 `max(4, N/2) MiB .. N MiB` |
+| `RUFFLE_HOST_PARENT_HWND` | 未设置 → 独立窗口 | `desktop/src/app.rs` | 父窗口句柄数值（十进制 HWND）；宿主启动时注入，存在时以子窗口嵌入宿主并启用内嵌 panic 记录 |
+| `RUFFLE_HOST_TITLE` | 未设置/空白 → `Ruffle` | `desktop/src/backends/ui.rs` | 窗口/对话框标题（trim 后非空才生效）；宿主注入「摩尔勇士」 |
+| `RUFFLE_HOST_PANIC_LOG` | 未设置 → stderr | `desktop/src/main.rs` | panic 记录追加写入的文件路径（宿主指向 `…\\cache\\log\\runtime-panic.log`）；单行格式 `[ruffle-host-panic] pid=… utc_epoch_seconds=… utc=… local=… location=… message="…"`（`tools/mh/logs.ps1` 同时兼容历史 `[molehero-panic]` 前缀） |
+| `RUFFLE_HOST_CAPTURE_PATH` | 未设置/空 → 不采集并回执失败 | `desktop/src/app.rs` | 条带区域捕获的输出路径（宿主注入 `panel-strip.rgba`） |
+| `RUFFLE_HOST_CAPTURE_RECT` | 未设置/空 → 整幅表面 | `desktop/src/app.rs` | 捕获矩形六元组 `stageW,stageH,x,y,w,h`（舞台逻辑坐标，按表面高度缩放并钳制到表面内）；宿主注入 `990,560,990,0,194,560` |
+| `RUFFLE_HEAP_STATS` | 关闭 | `desktop/src/main.rs` | 仅 `1` 或大小写不敏感 `true` 开启分配器分桶统计；其它值一律不启用，避免原子竞争污染热路径 |
+| `RUFFLE_MAX_LOG_BYTES` | `16 MiB`（`0` 关闭轮转） | `desktop/src/log.rs` | 日志超过阈值时重命名为 `.1` |
+| `RUFFLE_AVM2_PROFILE` | 关闭 | `core/src/avm2/profiler.rs` | `1` 或 `true` 开启 AVM2 方法级采样 |
+| `RUFFLE_AVM2_PROFILE_FRAMES` | `1800` | `core/src/avm2/profiler.rs` | 采样窗口帧数；非法或 0 回落到 1800 |
+| `RUFFLE_GC_BUDGET_MS` | `2.0`（有效区间 0.5–10，超出回落 2.0） | `core/src/player.rs` | 每帧维护性 GC 的时间预算 |
+| `RUFFLE_BITMAP_BUDGET_MB` | `192` | `core/src/player.rs` | 位图缓存预算（MiB），内部换算为字节 |
+| `RUFFLE_COLD_RESOURCE_FRAMES` | `1800` | `core/src/player.rs` | 冷资源老化帧数，超过后进入逐出候选 |
+| `RUFFLE_EVICT_CPU_BITMAPS` | `600` 帧 | `core/src/bitmap/bitmap_data.rs` | GPU 权威位图的 CPU 像素拷贝冷淘汰帧数；`0` 禁用（供 A/B），其它整数覆盖阈值（小于 16 KiB 的缓冲不淘汰） |
+| `RUFFLE_SOCKET_BUDGET_MS` | `2.5`（约 7% 帧预算） | `core/src/socket.rs` | 单帧 socket 排空时间预算 |
+| `RUFFLE_SOCKET_MAX_ACTIONS` | `32` | `core/src/socket.rs` | 单帧 socket 排空动作上限 |
+| `RUFFLE_WGPU_BLOCK_MIB` | 未设置 → `MemoryHints::MemoryUsage`（驱动调优） | `render/wgpu/src/backend.rs` | 显式启用 Manual 子分配块；取值夹在 4–64，块区间为 `max(4, N/2) MiB .. N MiB` |
+| `RUFFLE_GRAPHICS_STRICT` | 关闭 | `desktop/src/gui/controller.rs` | `1` 或 `true` 时探针锁定请求的图形后端，A/B 运行失败即响亮报错而非静默回退 |
+| `RUFFLE_GPU_REPORT` | 关闭 | `render/wgpu/src/backend.rs` | `1` 或 `true` 时每 1800 帧输出一次周期性 wgpu 显存报告（仅读一次环境） |
 | `RUST_LOG` | 宿主固定为 `warn,ruffle=info,avm_trace=off` | `launcher/client/molehero_client.cpp` | 子进程日志级别；宿主启动时会覆盖父进程同名变量 |
+
+> 非运行时变量（不计入上表 18 项）：`RUFFLE_PLAYERGLOBAL_ABC_PATH` 是编译期 playerglobal 产物路径，`RUFFLE_VERSION` 是安装器版本占位。
 
 构建期变量（CMake 缓存，非运行时）：
 
@@ -105,13 +113,14 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 
 ## 缓存契约
 
-固定路径，不得创建平行缓存或源码副本：
+双仓共享、固定路径，不得创建平行缓存或源码副本：引擎源码仓默认 `../new-ruffle`（`Get-MhRuffleRepo` 解析，`MOLEHERO_RUFFLE_ROOT` 可覆盖），而共享 Cargo 缓存仍保留在本仓 `build/` 下由双仓共用——`CARGO_HOME`、`CARGO_TARGET_DIR` 由 `tools/mh/env.ps1` 以本仓为锚计算，绝对路径必须字节不变；禁止在引擎仓另建 `build/` 缓存目录。
 
 | 变量 / 路径 | 值 |
 |---|---|
+| 引擎源码仓 | `../new-ruffle`（`MOLEHERO_RUFFLE_ROOT` 可覆盖；`mh.ps1 build`/`test` 的 Cargo 命令在此仓执行） |
 | `RUSTUP_HOME` | `$env:TEMP/ruffle-pool-UJ6wZSZ6/rustup`（**共享缓存，永久保留**） |
-| `CARGO_HOME` | `build/ruffle-cargo-home` |
-| `CARGO_TARGET_DIR` | `build/ruffle-final-fresh-check` |
+| `CARGO_HOME` | `build/ruffle-cargo-home`（本仓，双仓共用） |
+| `CARGO_TARGET_DIR` | `build/ruffle-final-fresh-check`（本仓，双仓共用） |
 | Rust 工具链 | `D:/Rust/.cargo/bin` |
 | 桌面 CMake 目录 | `build/desktop-de2bf33f` |
 | 环境缓存 | `build/.env-cache.json` |
@@ -134,11 +143,11 @@ pwsh -NoProfile -File tools/mh.ps1 gc [-Keep 2] [-WhatIf]
 
 桌面端迭代的硬不变量与极速循环见 [桌面端迭代 SOP](workflows/desktop-iteration.md)。
 
-`tools/build-ruffle-native.ps1` 仅供授权 GitHub-hosted Windows x64 工作流（`.github/workflows/build-ruffle-native.yml`）使用；其余旧包装脚本已删除收敛至 `tools/mh.ps1`。安装器支持 `-Commit <40位SHA> -ArtifactPath <目录或ZIP>`，校验仓库、提交、目标、PE 和来源哈希；`-RunId` 使用 gh 凭据下载。旧版已安装运行时的 `native-build-provenance.txt` 仍由 CMake 接受，JSON 来源优先。
+CI 原生构建工作流已随引擎迁入 `../new-ruffle` 仓（其根目录 `.github/workflows/build-ruffle-native.yml`，默认仓 `lllcc666/new-ruffle`）；本仓 `mh.ps1 install` 默认从该仓拉取已验运行时，本仓的 `tools/build-ruffle-native.ps1` 包装脚本随拆仓删除。安装器支持 `-Commit <40位SHA> -ArtifactPath <目录或ZIP>`，校验仓库、提交、目标、PE 和来源哈希；`-RunId` 使用 gh 凭据下载。旧版已安装运行时的 `native-build-provenance.txt` 仍由 CMake 接受，JSON 来源优先。
 
 ## 备用构建与排障
 
-[Actions 工作流](../.github/workflows/build-ruffle-native.yml) 以锁定依赖直接构建 Windows x64，上传可校验来源；无需复制源码。环境缓存不可用时先执行 `env -Refresh`，再核对 VS 2022、JDK 与固定 Rust 路径。嵌入资源或 `CMakeLists.txt` 变化时复用校验会自动重配（无需手动 `-Clean`；`-Clean` 仅作强制手段）；现有交付文件必须另取名称。日志和离线证据不足以证明游戏性能或稳定性。
+引擎仓的 Actions 工作流（`../new-ruffle/.github/workflows/build-ruffle-native.yml`）以锁定依赖直接构建 Windows x64，上传可校验来源；无需复制源码。环境缓存不可用时先执行 `env -Refresh`，再核对 VS 2022、JDK 与固定 Rust 路径。嵌入资源或 `CMakeLists.txt` 变化时复用校验会自动重配（无需手动 `-Clean`；`-Clean` 仅作强制手段）；现有交付文件必须另取名称。日志和离线证据不足以证明游戏性能或稳定性。
 
 ## 工具目录分层
 

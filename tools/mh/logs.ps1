@@ -199,7 +199,7 @@ function Finish-LegacyPanic($record) {
 }
 if (Test-Path -LiteralPath $panicPath -PathType Leaf) {
     $legacyHeader = '^Game process \d+ panicked at (?:None|Some\(Location \{ file: "(?:[^"\\]|\\.)*", line: \d+, column: \d+ \}\))$|^thread(?: ''[^''\r\n]*'')? panicked at .+$'
-    $singleLine = '^\[molehero-panic\] pid=(?<pid>\d+) utc_epoch_seconds=(?<epoch>\d+) utc=(?<utc>\S+) local=(?<local>\S+) location=(?<location>.*?) message=(?<message>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")$'
+    $singleLine = '^\[(?:ruffle-host|molehero)-panic\]\s+pid=(?<pid>\d+) utc_epoch_seconds=(?<epoch>\d+) utc=(?<utc>\S+) local=(?<local>\S+) location=(?<location>.*?) message=(?<message>"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")$'
     $pending = $null
     foreach ($line in [IO.File]::ReadLines($panicPath)) {
         $single = [regex]::Match($line, $singleLine)

@@ -8,13 +8,23 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$ruffleRepo = Get-MhRuffleRepo
+if (!(Test-Path -LiteralPath $ruffleRepo -PathType Container)) { throw "Ruffle engine repo not found: $ruffleRepo (set MOLEHERO_RUFFLE_ROOT or create ../new-ruffle)." }
+if (!(Test-Path -LiteralPath (Join-Path $ruffleRepo 'Cargo.toml') -PathType Leaf)) { throw "Ruffle engine Cargo.toml not found: $ruffleRepo" }
 Import-MhDevEnv -Refresh:$RefreshEnv | Out-Null
-$commit = (& git.exe -C $repo rev-parse --verify HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw 'Cannot identify recipe commit.' }
-$short = (& git.exe -C $repo rev-parse --short=8 HEAD).Trim()
-if ($LASTEXITCODE -ne 0 -or $short -notmatch '^[0-9a-f]+$') { throw 'Cannot identify short recipe commit.' }
-$dirty = [bool](@(& git.exe -C $repo status --porcelain --untracked-files=normal).Count)
-if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect source status.' }
+$commitRows = @(& git.exe -C $ruffleRepo rev-parse --verify HEAD 2>$null); $commitExit = $LASTEXITCODE
+$commit = if ($commitExit -eq 0 -and $commitRows.Count) { ([string]$commitRows[0]).Trim() } else { '' }
+if ($commit -notmatch '^[0-9a-f]{40}$') { throw "Cannot identify Ruffle recipe commit in $ruffleRepo (git init + commit the engine repo first)." }
+$shortRows = @(& git.exe -C $ruffleRepo rev-parse --short=8 HEAD 2>$null); $shortExit = $LASTEXITCODE
+$short = if ($shortExit -eq 0 -and $shortRows.Count) { ([string]$shortRows[0]).Trim() } else { '' }
+if ($short -notmatch '^[0-9a-f]+$') { throw 'Cannot identify short Ruffle recipe commit.' }
+$dirtyRows = @(& git.exe -C $ruffleRepo status --porcelain --untracked-files=normal 2>$null); $dirtyExit = $LASTEXITCODE
+if ($dirtyExit -ne 0) { throw 'Cannot inspect Ruffle source status.' }
+$dirty = [bool]$dirtyRows.Count
+$moleheroRows = @(& git.exe -C $repo rev-parse --verify HEAD 2>$null); $moleheroExit = $LASTEXITCODE
+$moleheroCommit = if ($moleheroExit -eq 0 -and $moleheroRows.Count -and ([string]$moleheroRows[0]).Trim() -match '^[0-9a-f]{40}$') { ([string]$moleheroRows[0]).Trim() } else { $null }
+$moleheroDirtyRows = @(& git.exe -C $repo status --porcelain --untracked-files=normal 2>$null)
+$moleheroDirty = [bool]($LASTEXITCODE -eq 0 -and $moleheroDirtyRows.Count)
 $rustc = (& rustc.exe --version | Select-Object -First 1)
 if ($LASTEXITCODE -ne 0 -or -not $rustc) { throw 'Cannot identify rustc version.' }
 $cargoFeatures = @()
@@ -23,9 +33,9 @@ $buildFingerprint = Get-MhBuildFingerprint -Profile:$Profile -CargoFeatures $car
 $runtimeRoot = Join-Path $repo 'runtime/native'
 $runtimeDir = Join-Path $runtimeRoot "local-$short"
 $reused = !$Force -and (Test-MhRuntimeReuse -RuntimeDir $runtimeDir -Commit $commit -Dirty $dirty -Rustc $rustc -BuildFingerprint $buildFingerprint)
-if ($CheckReuse) { [pscustomobject]@{ Reusable=$reused; Dirty=$dirty; RuntimeDir=$runtimeDir; RecipeCommit=$commit }; return }
+if ($CheckReuse) { [pscustomobject]@{ Reusable=$reused; Dirty=$dirty; RuntimeDir=$runtimeDir; RecipeCommit=$commit; RuffleRepo=$ruffleRepo; MoleHeroCommit=$moleheroCommit; MoleHeroDirty=$moleheroDirty }; return }
 if ($reused) {
-    $status = @(& git.exe -C $repo status --porcelain --untracked-files=normal)
+    $status = @(& git.exe -C $ruffleRepo status --porcelain --untracked-files=normal)
     if ($LASTEXITCODE -ne 0 -or $status.Count) { $reused = $false }
 }
 if ($reused) {
@@ -39,9 +49,9 @@ if ($reused) {
     $watch.Stop(); Write-Host 'RUNTIME_REUSED=1'; Write-Host "RUNTIME_PATH=$runtime"; Write-Host "RUNTIME_BYTES=$bytes"; Write-Host "RUNTIME_SHA256=$sha"; Write-Host "ELAPSED_SECONDS=$([Math]::Round($watch.Elapsed.TotalSeconds, 2))"
     [pscustomobject]@{ RuntimeDir=$runtimeDir; RecipeCommit=$commit; RuntimeSha256=$sha; RuntimeBytes=$bytes }; return
 }
-Push-Location -LiteralPath $repo
+Push-Location -LiteralPath $ruffleRepo
 try {
-    $cargoArgs = @('build', '--locked', '--release', '--manifest-path', 'Cargo.toml', '--package', 'ruffle_desktop', '--bin', 'ruffle_desktop', '--target', 'x86_64-pc-windows-msvc')
+    $cargoArgs = @('build', '--locked', '--release', '--manifest-path', (Join-Path $ruffleRepo 'Cargo.toml'), '--package', 'ruffle_desktop', '--bin', 'ruffle_desktop', '--target', 'x86_64-pc-windows-msvc')
     if ($cargoFeatures.Count) { $cargoArgs += '--features', ($cargoFeatures -join ',') }
     & cargo.exe @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed: $LASTEXITCODE" }
@@ -55,10 +65,12 @@ $runtime = Join-Path $runtimeDir 'ruffle.exe'
 [IO.File]::Copy($built, $runtime, $true)
 $sha = Get-MhSha256 $runtime
 $bytes = (Get-Item -LiteralPath $runtime).Length
+$cargoLockSha = if (Test-Path -LiteralPath (Join-Path $ruffleRepo 'Cargo.lock') -PathType Leaf) { (Get-FileHash -LiteralPath (Join-Path $ruffleRepo 'Cargo.lock') -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
 $provenance = [ordered]@{
     source_mode = 'direct-local'; recipe_commit = $commit; source_dirty = $dirty
     profile = [bool]$Profile; cargo_features = @($cargoFeatures)
     rustc_version = $rustc; build_fingerprint = $buildFingerprint; runtime_sha256 = $sha; built_at_utc = [DateTime]::UtcNow.ToString('o')
+    ruffle_commit = $commit; ruffle_dirty = $dirty; molehero_commit = $moleheroCommit; molehero_dirty = $moleheroDirty; ruffle_root = $ruffleRepo; cargo_lock_sha256 = $cargoLockSha
 }
 $provenance | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $runtimeDir 'provenance.json') -Encoding utf8NoBOM
 if (-not $KeepOld) {
@@ -74,7 +86,7 @@ Write-Host "RUNTIME_PATH=$runtime"
 Write-Host "RUNTIME_BYTES=$bytes"
 Write-Host "RUNTIME_SHA256=$sha"
 Write-Host "ELAPSED_SECONDS=$([Math]::Round($watch.Elapsed.TotalSeconds, 2))"
-[pscustomobject]@{ RuntimeDir=$runtimeDir; RecipeCommit=$commit; RuntimeSha256=$sha; RuntimeBytes=$bytes }
+[pscustomobject]@{ RuntimeDir=$runtimeDir; RecipeCommit=$commit; RuntimeSha256=$sha; RuntimeBytes=$bytes; RuffleRepo=$ruffleRepo; RuffleDirty=$dirty; MoleHeroCommit=$moleheroCommit; MoleHeroDirty=$moleheroDirty }
 }
 
 function Invoke-MhNativeBuild {
@@ -82,7 +94,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
     $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
-    $env:GITHUB_REPOSITORY -cne 'lllcc666/ruffle' -or $env:GITHUB_REF -cne 'refs/heads/molehero' -or
+    $env:GITHUB_REPOSITORY -notin @('lllcc666/ruffle', 'lllcc666/new-ruffle') -or $env:GITHUB_REF -cne 'refs/heads/molehero' -or
     $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') {
     throw 'Build requires the authorized GitHub-hosted Windows x64 workflow.'
 }
@@ -177,7 +189,7 @@ param(
     [ValidatePattern('\A([0-9a-fA-F]{40}|)\z')][string]$Commit = '',
     [string]$ArtifactPath = '',
     [string]$RunId = '',
-    [string]$Repo = 'lllcc666/ruffle',
+    [string]$Repo = 'lllcc666/new-ruffle',
     [string]$ArtifactName = 'molehero-ruffle-native-v0.8.0-win64-compile-only',
     [ValidateRange(1, 32)][int]$Chunks = 12,
     [switch]$KeepOld

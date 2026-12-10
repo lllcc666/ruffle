@@ -62,6 +62,7 @@ try {
     }
     $single = '[molehero-panic] pid=123 utc_epoch_seconds={0} utc=2026-12-07T15:00:20Z local=2026-12-07T23:00:20+08:00 location=desktop/src/main.rs:12 message="escaped\nthread ''forged'' panicked at payload"' -f $panicTime
     & $assertPanicCase 'new format and orphan timestamp' @("utc_epoch_seconds: $panicTime", 'prefix Game process 99 panicked at None', $single) 1 0
+    & $assertPanicCase 'new ruffle-host format' @($single.Replace('[molehero-panic]', '[ruffle-host-panic]')) 1 0
     $mismatch = $single.Replace('23:00:20+08:00', '23:00:21+08:00')
     & $assertPanicCase 'mismatched timestamps' @($mismatch) 0 1
     $fractionMismatch = $single.Replace('15:00:20Z', '15:00:20.100Z').Replace('23:00:20+08:00', '23:00:20.200+08:00')
@@ -100,6 +101,20 @@ try {
     if ((Test-MhRuntimeReuse $fixture $commit $true $rustc $fingerprint) -or (Test-MhRuntimeReuse $fixture $commit $false 'other' $fingerprint) -or (Test-MhRuntimeReuse $fixture $commit $false $rustc ('c' * 64))) { throw 'Dirty source or changed toolchain was reused.' }
     [void]$record.Remove('build_fingerprint'); [IO.File]::WriteAllText($provenance, ($record | ConvertTo-Json))
     if (Test-MhRuntimeReuse $fixture $commit $false $rustc $fingerprint) { throw 'Legacy provenance must not be reused.' }
+    # Dual-repo: Get-MhRuffleRepo default + env override; reuse keyed on the Ruffle commit/dirty.
+    $expectedRuffle = [IO.Path]::GetFullPath((Join-Path $repo '../new-ruffle'))
+    if ((Get-MhRuffleRepo) -ine $expectedRuffle) { throw 'Default Ruffle repo path wrong.' }
+    $oldRuffleRoot = $env:MOLEHERO_RUFFLE_ROOT
+    try {
+        $env:MOLEHERO_RUFFLE_ROOT = Join-Path $fixture 'alt-ruffle-root'
+        if ((Get-MhRuffleRepo) -ine [IO.Path]::GetFullPath($env:MOLEHERO_RUFFLE_ROOT)) { throw 'MOLEHERO_RUFFLE_ROOT override ignored.' }
+    } finally { $env:MOLEHERO_RUFFLE_ROOT = $oldRuffleRoot }
+    $record.build_fingerprint = $fingerprint
+    $record['ruffle_commit'] = $commit; $record['ruffle_dirty'] = $false
+    $record['molehero_commit'] = ('d' * 40); $record['molehero_dirty'] = $true
+    [IO.File]::WriteAllText($provenance, ($record | ConvertTo-Json))
+    if (!(Test-MhRuntimeReuse $fixture $commit $false $rustc $fingerprint)) { throw 'Ruffle-commit-keyed reuse failed.' }
+    if (Test-MhRuntimeReuse $fixture $commit $true $rustc $fingerprint) { throw 'Dirty Ruffle source must not be reusable.' }
     $cmake = Join-Path $fixture 'cmake'
     [void][IO.Directory]::CreateDirectory($cmake)
     [IO.File]::WriteAllText((Join-Path $cmake 'MoleHeroDesktop.vcxproj'), '')

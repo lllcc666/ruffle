@@ -218,16 +218,18 @@ std::vector<wchar_t> ChildEnv(HWND parent, const fs::path& panicLog, const fs::p
     LPWCH blk = GetEnvironmentStringsW();
     if (!blk) return {};
     std::vector<std::wstring> entries;
-    constexpr std::wstring_view drop[] = {L"MOLEHERO_PARENT_HWND=", L"MOLEHERO_STRIP_CAPTURE_PATH=", L"MOLEHERO_PANIC_LOG=", L"RUST_LOG="};
+    constexpr std::wstring_view drop[] = {L"MOLEHERO_PARENT_HWND=", L"MOLEHERO_STRIP_CAPTURE_PATH=", L"MOLEHERO_PANIC_LOG=", L"RUFFLE_HOST_PARENT_HWND=", L"RUFFLE_HOST_TITLE=", L"RUFFLE_HOST_PANIC_LOG=", L"RUFFLE_HOST_CAPTURE_PATH=", L"RUFFLE_HOST_CAPTURE_RECT=", L"RUST_LOG="};
     for (const wchar_t* p = blk; *p; p += wcslen(p) + 1) {
         bool skip = false;
         for (auto k : drop) if (_wcsnicmp(p, k.data(), k.size()) == 0) { skip = true; break; }
         if (!skip) entries.emplace_back(p);
     }
     FreeEnvironmentStringsW(blk);
-    entries.push_back(L"MOLEHERO_PARENT_HWND=" + std::to_wstring(reinterpret_cast<intptr_t>(parent)));
-    entries.push_back(L"MOLEHERO_PANIC_LOG=" + panicLog.wstring());
-    entries.push_back(L"MOLEHERO_STRIP_CAPTURE_PATH=" + stripPath.wstring());
+    entries.push_back(L"RUFFLE_HOST_PARENT_HWND=" + std::to_wstring(reinterpret_cast<intptr_t>(parent)));
+    entries.push_back(L"RUFFLE_HOST_TITLE=" + std::wstring(kTitle));
+    entries.push_back(L"RUFFLE_HOST_PANIC_LOG=" + panicLog.wstring());
+    entries.push_back(L"RUFFLE_HOST_CAPTURE_PATH=" + stripPath.wstring());
+    entries.push_back(L"RUFFLE_HOST_CAPTURE_RECT=990,560,990,0,194,560");
     entries.push_back(L"RUST_LOG=warn,ruffle=info,avm_trace=off");
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
     std::vector<wchar_t> out;

@@ -72,6 +72,17 @@ function Get-MhHandoff {
         } catch { }
     } finally { Pop-Location }
 
+    # --- ruffle engine repo snapshot (dual-repo; degrades to nulls) ---
+    $ruffleRepo = $null; $ruffleBranch = $null; $ruffleHeadHash = $null; $ruffleDirtyTotal = $null
+    try {
+        $ruffleRepo = Get-MhRuffleRepo
+        if (Test-Path -LiteralPath $ruffleRepo -PathType Container) {
+            try { $rb = @(& git.exe -C $ruffleRepo branch --show-current 2>$null); if ($rb.Count -and $rb[0]) { $ruffleBranch = [string]$rb[0] } } catch { }
+            try { $rh = @(& git.exe -C $ruffleRepo rev-parse --short=8 HEAD 2>$null); if ($LASTEXITCODE -eq 0 -and $rh.Count -and $rh[0]) { $ruffleHeadHash = ([string]$rh[0]).Trim() } } catch { }
+            try { $rs = @(& git.exe -C $ruffleRepo status --porcelain=v1 -- . ':(exclude)build' 2>$null); if ($LASTEXITCODE -eq 0) { $ruffleDirtyTotal = @($rs | Where-Object { $_.Length -ge 4 }).Count } } catch { }
+        }
+    } catch { }
+
     # --- latest deliverables (metadata only; never launched, never hashed) ---
     $deliverDir = 'D:\new-molehero\Client'
     $deliverItems = @()
@@ -190,6 +201,7 @@ function Get-MhHandoff {
         behind = $behind
         dirty_total = $dirtyTotal
         dirty_by_dir = $dirtyByDir
+        ruffle_repo = [pscustomobject]@{ path = $ruffleRepo; branch = $ruffleBranch; head_hash = $ruffleHeadHash; dirty_total = $ruffleDirtyTotal }
         deliverables = [pscustomobject]@{ dir = $deliverDir; items = @($deliverItems) }
         provenance = $provenance
         caches = $cacheStatus
@@ -204,6 +216,7 @@ function Get-MhHandoff {
     Write-Output ('branch={0} head={1} ahead={2} behind={3} upstream={4}' -f $branch, $headLine, (& $textDash $ahead), (& $textDash $behind), (& $textDash $upstream))
     $dirtyParts = @($dirtyByDir.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value })
     Write-Output ('dirty={0} ({1})' -f $dirtyTotal, ($dirtyParts -join ', '))
+    Write-Output ('ruffle_repo={0} branch={1} head={2} dirty={3}' -f (& $textDash $ruffleRepo), (& $textDash $ruffleBranch), (& $textDash $ruffleHeadHash), (& $textDash $ruffleDirtyTotal))
     Write-Output ('deliverables ({0}):' -f $deliverDir)
     if ($deliverItems.Count) {
         foreach ($it in $deliverItems) { Write-Output ('  {0} {1} bytes {2}' -f $it.name, $it.bytes, $it.modified) }

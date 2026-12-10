@@ -2,7 +2,7 @@
 
 基于 **Ruffle Desktop v0.8.0** 与 **C++20 WebView2** 桌面宿主构建的《摩尔勇士》现代单 EXE 启动器。将 `MoleHeroDesktop.exe` 放入原客户端目录即可自动加载同目录 `Client.swf`，支持原生 TCP 联机并复用既有存档目录。
 
-Ruffle 源码**直接维护在仓库根目录**（稀疏检出排除上游测试资源 `tests/tests/swfs/`），不再维护独立补丁序列或源码副本。
+采用**双仓架构**：本仓维护 MoleHero 桌面宿主（`launcher/client/`）、工具链（`tools/mh.ps1`）与文档；定制 Ruffle v0.8.0 引擎源码位于同级独立仓 `../new-ruffle`（可用 `MOLEHERO_RUFFLE_ROOT` 覆盖路径），双仓共用本仓 `build/` 下的共享 Cargo 缓存（`build/ruffle-cargo-home`、`build/ruffle-final-fresh-check`，绝对路径保持不变）。构建/测试经 `mh.ps1` 自动跨仓编排（`Get-MhRuffleRepo` 解析引擎仓，`provenance.json` 双仓记录）。
 
 ## 新会话 30 秒速览
 
@@ -52,7 +52,7 @@ pwsh -NoProfile -File tools/mh.ps1 gc -Keep 2          # 清理缓存并轮转�
 | [docs/audit-data/](docs/audit-data/README.md) | 原版客户端静态清单、TSV 统计与输入基线 | `.gitignore` 只读数据 |
 | [launcher/client/](launcher/client/README.md) | WebView2 C++20 宿主、HTML UI 与离线导航夹具 | 跟踪 |
 | [tools/](docs/development.md) | 统一入口 `mh.ps1` 与 `mh/` 模块、perf、tests、fixtures、audit | 跟踪 |
-| `core/` `render/` `desktop/` `swf/` `web/` `scanner/` … | Ruffle 上游 crates（本地直接改动） | 跟踪 |
+| `../new-ruffle/`（同级独立仓） | 定制 Ruffle v0.8.0 引擎源码（core/render/desktop/web 等 workspace、CI 工作流与宿主协议实现） | 独立仓跟踪，本仓不复制源码 |
 | `runtime/` `artifacts/` `build/` | 活跃原生运行时、最新单 EXE、MSVC CMake 编译目录 | `.gitignore` 本地产物，**不扫描、不提交** |
 
 ## 文档导航

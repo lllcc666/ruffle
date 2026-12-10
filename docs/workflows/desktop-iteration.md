@@ -1,6 +1,6 @@
 # 桌面端迭代 SOP（一页极速循环）
 
-桌面宿主（`launcher/client/`）迭代专用。先读 [活体交接单](../HANDOFF.md) §1–§2，再按本页执行；轮次数字只认 [轮次台账](../ROUNDS.md)。
+桌面宿主（`launcher/client/`）迭代专用。引擎源码（`desktop/`、`core/`、`render/` 等）位于同级独立仓 `../new-ruffle`，本仓负责宿主快速迭代；涉及 Rust 运行时的改动经 `mh.ps1 deliver -LocalBuild` 跨仓编译（共享 Cargo 缓存仍在本仓 `build/`，由 `Get-MhRuffleRepo` 解析引擎仓）。先读 [活体交接单](../HANDOFF.md) §1–§2，再按本页执行；轮次数字只认 [轮次台账](../ROUNDS.md)。
 
 ## 标准极速循环（~15 秒宿主迭代）
 
