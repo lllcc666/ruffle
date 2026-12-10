@@ -21,6 +21,7 @@ set(_web_license "${MOLEHERO_WEBVIEW2_SDK}/LICENSE.txt")
 set(_web_notice "${MOLEHERO_WEBVIEW2_SDK}/NOTICE.txt")
 set(_runtime_license "${CMAKE_CURRENT_SOURCE_DIR}/RUFFLE-LICENSE.md")
 set(_ui "${CMAKE_CURRENT_SOURCE_DIR}/ui/index.html")
+set(_icon "${CMAKE_CURRENT_SOURCE_DIR}/assets/molehero.ico")
 get_filename_component(_runtime_dir "${MOLEHERO_RUFFLE_EXE}" DIRECTORY)
 set(_provenance "${_runtime_dir}/provenance.json")
 if(NOT EXISTS "${_provenance}")
@@ -28,7 +29,7 @@ if(NOT EXISTS "${_provenance}")
     set(_provenance "${_runtime_dir}/native-build-provenance.txt")
 endif()
 foreach(_path IN ITEMS "${MOLEHERO_RUFFLE_EXE}" "${_header}" "${_loader}" "${_web_license}"
-                       "${_web_notice}" "${_runtime_license}" "${_ui}" "${_provenance}")
+                       "${_web_notice}" "${_runtime_license}" "${_ui}" "${_icon}" "${_provenance}")
     if(NOT EXISTS "${_path}" OR IS_DIRECTORY "${_path}" OR IS_SYMLINK "${_path}" OR
        "${_path}" MATCHES "[;\"\r\n]")
         message(FATAL_ERROR "Expected a safe regular build input: ${_path}")
@@ -59,28 +60,30 @@ endif()
 
 file(SHA256 "${_runtime_license}" _runtime_license_sha)
 file(SHA256 "${_ui}" _ui_sha)
+file(SHA256 "${_icon}" _ico_sha)
 file(SHA256 "${_web_license}" _web_license_sha)
 file(SHA256 "${_web_notice}" _web_notice_sha)
 file(TO_CMAKE_PATH "${MOLEHERO_RUFFLE_EXE}" _runtime_rc)
 file(TO_CMAKE_PATH "${_runtime_license}" _license_rc)
 file(TO_CMAKE_PATH "${_ui}" _ui_rc)
+file(TO_CMAKE_PATH "${_icon}" _ico_rc_path)
 file(TO_CMAKE_PATH "${_web_license}" _web_license_rc)
 file(TO_CMAKE_PATH "${_web_notice}" _web_notice_rc)
 
 set(_rc "${CMAKE_CURRENT_BINARY_DIR}/client_embedded.rc")
 set(_generated_header "${CMAKE_CURRENT_BINARY_DIR}/client_embedded.h")
 file(GENERATE OUTPUT "${_rc}" CONTENT
-    "// sha256: ${_runtime_sha} ${_runtime_license_sha} ${_ui_sha} ${_web_license_sha} ${_web_notice_sha}\n#pragma code_page(65001)\n1001 RCDATA \"${_runtime_rc}\"\n1002 RCDATA \"${_license_rc}\"\n1003 RCDATA \"${_ui_rc}\"\n1004 RCDATA \"${_web_license_rc}\"\n1005 RCDATA \"${_web_notice_rc}\"\n")
+    "// sha256: ${_runtime_sha} ${_runtime_license_sha} ${_ui_sha} ${_web_license_sha} ${_web_notice_sha} ${_ico_sha}\n#pragma code_page(65001)\n1001 RCDATA \"${_runtime_rc}\"\n1002 RCDATA \"${_license_rc}\"\n1003 RCDATA \"${_ui_rc}\"\n1004 RCDATA \"${_web_license_rc}\"\n1005 RCDATA \"${_web_notice_rc}\"\n1 ICON \"${_ico_rc_path}\"\n")
 file(GENERATE OUTPUT "${_generated_header}" CONTENT
     "#pragma once\ninline constexpr wchar_t kRuntimeSha[] = L\"${_runtime_sha}\";\ninline constexpr wchar_t kRuntimeLicenseSha[] = L\"${_runtime_license_sha}\";\ninline constexpr wchar_t kWebLicenseSha[] = L\"${_web_license_sha}\";\ninline constexpr wchar_t kWebNoticeSha[] = L\"${_web_notice_sha}\";\n")
 set_source_files_properties("${_rc}" "${_generated_header}" PROPERTIES GENERATED TRUE)
-set(_resource_inputs "${MOLEHERO_RUFFLE_EXE}" "${_runtime_license}" "${_ui}" "${_web_license}" "${_web_notice}")
+set(_resource_inputs "${MOLEHERO_RUFFLE_EXE}" "${_runtime_license}" "${_ui}" "${_web_license}" "${_web_notice}" "${_icon}")
 # Visual Studio regenerates the RC when an input hash changes; other generators also use OBJECT_DEPENDS.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     ${_resource_inputs} "${_provenance}")
 set_property(SOURCE "${_rc}" PROPERTY OBJECT_DEPENDS "${_resource_inputs}")
 
-add_executable(MoleHeroDesktop WIN32 molehero_client.cpp shell_navigation.h shell_paths.h shell_viewport.h shell_multiclients.h shell_avatar.h shell_users_store.h shell_audio.h "${_rc}" "${_generated_header}")
+add_executable(MoleHeroDesktop WIN32 molehero_client.cpp shell_navigation.h shell_paths.h shell_viewport.h shell_multiclients.h shell_avatar.h shell_users_store.h shell_audio.h shell_bgstate.h "${_rc}" "${_generated_header}")
 set_target_properties(MoleHeroDesktop PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES
     CXX_EXTENSIONS NO MSVC_RUNTIME_LIBRARY MultiThreaded)
 target_compile_definitions(MoleHeroDesktop PRIVATE UNICODE _UNICODE)

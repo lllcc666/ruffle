@@ -52,4 +52,11 @@ pub enum RuffleEvent {
     /// The MoleHero host requested a one-off capture of the right-hand
     /// strip of the current frame (Windows hosted mode).
     HostCaptureRightStrip,
+
+    /// The MoleHero host moved this window to the background (`true`) or
+    /// back to the foreground (`false`). Background keeps the normal frame
+    /// rate and full-size offscreen rendering; only swapchain presents to
+    /// the hidden window are suppressed while background memory/GPU bounds
+    /// are tightened. See `MainWindow::set_background_memory_mode`.
+    HostBackground(bool),
 }

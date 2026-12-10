@@ -159,6 +159,15 @@ pub trait RenderBackend: Any {
         None
     }
 
+    /// Switch GPU idle caches between foreground and background bounds.
+    ///
+    /// The host window keeps rendering at the normal frame rate while
+    /// backgrounded; this only tightens idle-cache bounds so the regular
+    /// per-frame maintenance drains idle resources non-blockingly (never
+    /// by waiting on the GPU). It must never touch resources that are
+    /// still borrowed by a live frame. The default is a no-op.
+    fn set_background_memory_mode(&mut self, _enabled: bool) {}
+
     fn take_submit_cpu_us(&mut self) -> u64 {
         0
     }

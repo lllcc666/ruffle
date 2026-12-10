@@ -23,6 +23,7 @@
 #include <locale>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -34,10 +35,12 @@
 #include "shell_navigation.h"
 #include "shell_paths.h"
 #include "shell_viewport.h"
+#include "shell_sidebar.h"
 #include "shell_multiclients.h"
 #include "shell_avatar.h"
 #include "shell_users_store.h"
 #include "shell_audio.h"
+#include "shell_bgstate.h"
 
 namespace fs = std::filesystem;
 using Microsoft::WRL::Callback;
@@ -53,24 +56,44 @@ constexpr UINT_PTR kTimerBase = 100;
 constexpr UINT_PTR kAvatarCaptureTimer = 98;
 constexpr UINT_PTR kAudioMuteTimer = 97;
 constexpr UINT_PTR kSidebarAnimTimer = 99;
+constexpr UINT_PTR kViewportSyncTimer = 96;
+constexpr UINT_PTR kBgReconcileTimer = 95;
 constexpr int kMaxSessions = 6;
 constexpr UINT kInitialNavigationRejected = WM_APP + 1;
 constexpr UINT kProcessExited = WM_APP + 2;
 constexpr UINT kResizeRuntime = WM_APP + 0x431;
 constexpr UINT kCaptureRightStrip = WM_APP + 0x432;
 constexpr UINT kRightStripCaptured = WM_APP + 0x433;
+constexpr UINT kSetBackgroundMode = WM_APP + 0x434;
+constexpr UINT kBackgroundModeApplied = WM_APP + 0x435;
 constexpr UINT kMultiClientsEvent = WM_APP + 3;
-// Expanded client size in DIP: left padding 10 + side panel 244 + gap 10 +
-// game viewport 990 + right padding 10 = 1264 wide; top resize band 3 +
+constexpr UINT kSyncEvent = WM_APP + 4;
+// Expanded client size in DIP: left padding 10 + side panel 330 + gap 10 +
+// game viewport 990 + right padding 10 = 1350 wide; top resize band 3 +
 // topbar 44 + top gap 4 + game viewport 560 + bottom padding 10 = 621 high
 // (WebView2 surface height 618). Collapsing the sidebar shrinks the window
-// by the sidebar delta (panel 244 + gap 10) to kCollapsedClientW.
-constexpr int kSidebarDeltaW = 254;
-constexpr int kExpandedClientW = 1264;
-constexpr int kCollapsedClientW = 1010;
+// by the sidebar delta (panel 330 + gap 10) to kCollapsedClientW.
+// (kSidebarDeltaW / kExpandedClientW / kCollapsedClientW live in shell_sidebar.h.)
 constexpr int kTopResizeBand = 3;
 constexpr int kDefaultWebViewH = 618;
-constexpr int kDefaultClientH = 621;
+
+// Background memory trimming via dynamically resolved SetProcessInformation
+// (ProcessMemoryPriority, class 0) so every Windows version works: the
+// memory manager ages out cold pages of background windows while hot
+// pages stay resident. CPU scheduling priority is intentionally left
+// untouched so background runtimes keep their normal frame cadence with
+// no switch-back hitch or timer drift. All failures are silent by design.
+void ApplyProcessMemoryPriority(HANDLE proc, bool lowMemoryPriority) {
+    if (!proc || proc == INVALID_HANDLE_VALUE) return;
+    using PFN_SetProcessInformation = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    const auto fn = reinterpret_cast<PFN_SetProcessInformation>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation"));
+    if (!fn) return;
+    static_assert(sizeof(MEMORY_PRIORITY_INFORMATION) == 4);
+    MEMORY_PRIORITY_INFORMATION info{};
+    info.MemoryPriority = lowMemoryPriority ? MEMORY_PRIORITY_LOW : MEMORY_PRIORITY_NORMAL;
+    fn(proc, static_cast<int>(ProcessMemoryPriority), &info, sizeof(info));
+}
 
 // DWM window attributes available since Windows 11 (build 22000).
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
@@ -368,6 +391,7 @@ struct GameSession {
     RECT placedVp{};
     SIZE reqSize{};
     bool stopping = false, restart = false, launched = false, removeOnExit = false;
+    shell_bgstate::BgSyncState bgState;
     ULONGLONG stopTime = 0;
     std::wstring statusState = L"loading", statusMessage = L"正在准备客户端";
 };
@@ -400,17 +424,25 @@ public:
             prewarmOk_ = PrepareRuntime(st, sv, e);
         });
 
-        WNDCLASSEXW cls{sizeof(cls), 0, WindowProc, 0, 0, inst, LoadIconW(nullptr, IDI_APPLICATION),
+        HICON hIcon = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                     GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+                                                     LR_DEFAULTCOLOR | LR_SHARED));
+        if (!hIcon) hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        HICON hIconSm = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                       GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                                       LR_DEFAULTCOLOR | LR_SHARED));
+        if (!hIconSm) hIconSm = LoadIconW(nullptr, IDI_APPLICATION);
+        WNDCLASSEXW cls{sizeof(cls), 0, WindowProc, 0, 0, inst, hIcon,
                         LoadCursorW(nullptr, IDC_ARROW),
                         shellBrush_ ? shellBrush_ : reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1), nullptr, kWindowClass, nullptr};
-        cls.hIconSm = cls.hIcon;
+        cls.hIconSm = hIconSm;
         if (!RegisterClassExW(&cls)) return false;
         HWND w = CreateWindowExW(0, kWindowClass, kTitle, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                  CW_USEDEFAULT, CW_USEDEFAULT, kExpandedClientW, DefaultClientH(), nullptr, nullptr, inst, this);
         if (!w) return false;
         ApplyWindowFrame(true);
         {
-            // Default client area is exactly 1264 x 621 DIP, centered in the
+            // Default client area is exactly 1350 x 621 DIP, centered in the
             // current monitor's work area and clamped when the work area is
             // smaller than the requested frame.
             const int wantW = Scale(kExpandedClientW) + 2 * FrameX();
@@ -473,15 +505,29 @@ private:
     bool sidebarAnimRunning_ = false, sidebarAnimTargetOpen_ = true;
     ULONGLONG sidebarFreezeUntilMs_ = 0;
     bool vpForceSync_ = true;
-    int animStartW_ = 0, animTargetW_ = 0, animStartX_ = 0, animTargetX_ = 0, animY_ = 0, animH_ = 0;
+    bool wasIconic_ = false;
+    int sidebarBaseCollapsedW_ = 0;
+    bool wasZoomed_ = false;
+    bool sidebarOpenBeforeZoom_ = true;
+    bool sidebarBypassTrackClamp_ = false;
+    int sidebarBypassMinW_ = 0, sidebarBypassMaxW_ = 0;
+    SIZE sizeMoveStart_{};
+    std::map<int, std::wstring> lastSentAvatarBySession_;
+    RECT pendingVpRect_{};
+    bool hasPendingVp_ = false;
+    ULONGLONG audioBurstUntilMs_ = 0;
+    int animStartW_ = 0, animTargetW_ = 0, sidebarAnimStartX_ = 0, sidebarAnimTargetX_ = 0, animY_ = 0, animH_ = 0;
     LARGE_INTEGER animStartPerf_{}, animPerfFreq_{};
     unsigned int suspendGeneration_ = 0;
     RECT vpRect_{}, webBounds_{};
     int nextSessionId_ = 1;
     int activeSessionId_ = 1;
+    bool bgReconcileTimerActive_ = false;
     std::vector<std::unique_ptr<GameSession>> sessions_;
     shell_multiclients::MultiClientsServer multiServer_;
-    bool multiStarted_ = false;
+    bool multiCallbacksWired_ = false;
+    std::mutex syncToastMutex_;
+    std::vector<std::wstring> pendingSyncToasts_;
     bool optSyncCrystal_ = true, optSyncChangeCard_ = true, optBgCpuSave_ = true, optAlwaysOnTop_ = false;
     bool optClearedRuffleAccounts_ = false;
     bool optMuteBgAudio_ = true;
@@ -497,7 +543,7 @@ private:
         PostMessageW(ctx->window, kProcessExited, static_cast<WPARAM>(ctx->sessionId), 0);
         delete ctx;
     }
-    void KillAllSessionTimers() { for (auto& sp : sessions_) if (sp->timerId) KillTimer(window_, sp->timerId); KillTimer(window_, kAvatarCaptureTimer); KillTimer(window_, kSidebarAnimTimer); }
+    void KillAllSessionTimers() { for (auto& sp : sessions_) { if (sp->timerId) KillTimer(window_, sp->timerId); sp->timerId = 0; } KillTimer(window_, kAvatarCaptureTimer); KillTimer(window_, kSidebarAnimTimer); KillTimer(window_, kAudioMuteTimer); KillTimer(window_, kViewportSyncTimer); audioBurstUntilMs_ = 0; }
     GameSession* FindSession(int id) { for (auto& sp : sessions_) if (sp->id == id) return sp.get(); return nullptr; }
     GameSession* FindByTimer(UINT_PTR id) { for (auto& sp : sessions_) if (sp->timerId == id) return sp.get(); return nullptr; }
     GameSession* FindByProcessId(DWORD pid) { if (!pid) return nullptr; for (auto& sp : sessions_) if (sp->processId == pid) return sp.get(); return nullptr; }
@@ -520,9 +566,19 @@ private:
     // Physical-pixel composition keeps the WebView >= 618 CSS px tall
     // (>= 560 CSS px game area) at every DPI, exactly 621 at 100%.
     int DefaultClientH() const { return Scale(kTopResizeBand) + Scale(kDefaultWebViewH); }
-    int SidebarDeltaPx() const { return Scale(kExpandedClientW) - Scale(kCollapsedClientW); }
+    int SidebarDeltaPx() const { return Scale(kSidebarDeltaW); }
+    int HardMinCollapsedW() const { return 2 * FrameX() + Scale(120); }
+    // Programmatic sidebar SetWindowPos must never be truncated by the
+    // window track-size clamp: briefly widen the WM_GETMINMAXINFO limits.
+    void SetWindowPosBypassClamp(int x, int y, int w, int h, int minW, int maxW) {
+        sidebarBypassTrackClamp_ = true;
+        sidebarBypassMinW_ = minW;
+        sidebarBypassMaxW_ = maxW;
+        SetWindowPos(window_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        sidebarBypassTrackClamp_ = false;
+    }
     bool SidebarFrozen() const {
-        return window_ && !IsZoomed(window_) && vpReady_ &&
+        return window_ && vpReady_ &&
                (sidebarAnimRunning_ || (sidebarFreezeUntilMs_ != 0 && GetTickCount64() < sidebarFreezeUntilMs_));
     }
     int FrameX() const {
@@ -547,7 +603,7 @@ private:
         DwmSetWindowAttribute(window_, DWMWA_BORDER_COLOR, &border, sizeof(border));
     }
     void FatalWebView(const wchar_t* s) { if (IsWindow(window_)) { MessageBoxW(window_, s, kTitle, MB_OK | MB_ICONERROR); BeginShutdown(); } }
-    void SendJson(const std::wstring& j) { if (web_ && navReady_) web_->PostWebMessageAsJson(j.c_str()); }
+    bool SendJson(const std::wstring& j) { return web_ && navReady_ && SUCCEEDED(web_->PostWebMessageAsJson(j.c_str())); }
     void SendStatus() {
         GameSession* s = ActiveSession();
         const std::wstring st = s ? s->statusState : L"loading";
@@ -662,6 +718,7 @@ private:
             FatalWebView(txt.c_str()); return;
         }
         nav_.Finish(true);
+        lastSentAvatarBySession_.clear();
         navReady_ = true;
         SendStatus(); SendWindowState(); SendState(); RequestViewport();
         if (auto* s = ActiveSession()) MaybeStartSession(*s);
@@ -685,16 +742,17 @@ private:
         if (kind == L"viewport") {
             ShellViewport vp;
             if (!ParseShellViewport(in, webBounds_, vp)) return;
-            if (SidebarFrozen()) return;
-            if (vpReady_ && !IsZoomed(window_) && !vpForceSync_) {
-                const RECT& n = vp.rect;
-                const RECT& o = vpRect_;
-                // 2-physical-pixel dead zone: swallow rounding jitter so the
-                // game viewport and child surface never churn a pixel at a time.
-                if (std::abs(n.left - o.left) <= 2 && std::abs(n.top - o.top) <= 2 &&
-                    std::abs(n.right - o.right) <= 2 && std::abs(n.bottom - o.bottom) <= 2) return;
+            if (sidebarAnimRunning_) return;
+            if (SidebarFrozen()) {
+                pendingVpRect_ = vp.rect;
+                hasPendingVp_ = true;
+                SetTimer(window_, kViewportSyncTimer, 50, nullptr);
+                return;
             }
-            vpRect_ = vp.rect; vpReady_ = true; vpForceSync_ = false;
+            // 2-physical-pixel dead zone, maximized included: swallow rounding
+            // jitter so the game viewport and child surface never churn a pixel at a time.
+            if (vpReady_ && !vpForceSync_ && RectWithinDeadZone(vp.rect, vpRect_)) return;
+            vpRect_ = vp.rect; vpReady_ = true; hasPendingVp_ = false; KillTimer(window_, kViewportSyncTimer);
             if (auto* s = ActiveSession()) { LayoutViewport(*s); MaybeStartSession(*s); }
             return;
         }
@@ -730,6 +788,33 @@ private:
             const auto r = multiServer_.TriggerQuickTeam(s ? s->processId : 0);
             SendToast(WideFromUtf8(r.message));
         }
+        else if (cmd == L"cancelChangeCard") {
+            if (!noMoreArgs()) return;
+            GameSession* s = ActiveSession();
+            const auto r = multiServer_.TriggerCancelChangeCard(s ? s->processId : 0);
+            SendToast(WideFromUtf8(r.message));
+            SendState();
+        }
+        else if (cmd == L"resyncCrystal") {
+            if (!noMoreArgs()) return;
+            GameSession* s = ActiveSession();
+            const auto r = multiServer_.TriggerResyncLastCrystal(s ? s->processId : 0);
+            SendToast(WideFromUtf8(r.message));
+            SendState();
+        }
+        else if (cmd == L"resyncChangeCard") {
+            if (!noMoreArgs()) return;
+            GameSession* s = ActiveSession();
+            const auto r = multiServer_.TriggerResyncLastChangeCard(s ? s->processId : 0);
+            SendToast(WideFromUtf8(r.message));
+            SendState();
+        }
+        else if (cmd == L"retryMultiServer") {
+            if (!noMoreArgs()) return;
+            StartMultiClientsServer();
+            SendToast(multiServer_.Listening() ? L"本地多开服务已启动" : L"本地多开服务启动失败，请稍后重试");
+            SendState();
+        }
         else if (cmd == L"setSidebar") {
             std::wstring arg;
             if (!(in >> arg)) return;
@@ -749,7 +834,16 @@ private:
                 std::wstring extra;
                 if (in >> extra) return;
             }
+            lastSentAvatarBySession_.erase(id);
             RefreshAvatar(id);
+        }
+        else if (cmd == L"resendAvatar") {
+            int id = 0;
+            if (!(in >> id)) return;
+            std::wstring extra;
+            if (in >> extra) return;
+            lastSentAvatarBySession_.erase(id);
+            SendState();
         }
         else if (cmd == L"addSession") { if (!noMoreArgs()) return; AddSession(); }
         else if (cmd == L"switchSession" || cmd == L"restartSession" || cmd == L"closeSession") {
@@ -844,17 +938,31 @@ private:
     void LayoutViewport(GameSession& s) {
         if (!s.viewport || !vpReady_) return;
         if (!s.process || &s != ActiveSession()) { ShowWindow(s.viewport, SW_HIDE); SetRectEmpty(&s.placedVp); return; }
-        if ((!IsWindowVisible(s.viewport) || !EqualRect(&s.placedVp, &vpRect_)) &&
+        const bool forceSync = vpForceSync_;
+        bool placed = false;
+        if ((forceSync || !IsWindowVisible(s.viewport) || !EqualRect(&s.placedVp, &vpRect_)) &&
             SetWindowPos(s.viewport, HWND_TOP, vpRect_.left, vpRect_.top, vpRect_.right - vpRect_.left, vpRect_.bottom - vpRect_.top,
                          SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING | SWP_SHOWWINDOW)) {
             s.placedVp = vpRect_;
-            if (!s.stopping && !IsIconic(window_)) ResizeChild(s);
+            placed = true;
         }
+        if (!s.stopping && !IsIconic(window_) && (placed || forceSync)) {
+            // After a minimize-restore the size may be unchanged; clearing
+            // reqSize forces ResizeChild to re-post it to the child.
+            if (forceSync) s.reqSize = {};
+            ResizeChild(s);
+        }
+        if ((placed || forceSync) && !IsIconic(window_)) vpForceSync_ = false;
     }
 
     void ResizeChild(GameSession& s) {
         if (!s.child || !IsWindow(s.child) || !s.viewport) return;
-        const long vpW = s.placedVp.right - s.placedVp.left, h = s.placedVp.bottom - s.placedVp.top;
+        // A newly attached background child has no placed viewport yet
+        // (LayoutViewport hides non-active viewports and clears placedVp);
+        // fall back to the shared viewport rect so its first size is never
+        // skipped and it cannot stall waiting for its first resize.
+        const RECT& vp = !IsRectEmpty(&s.placedVp) ? s.placedVp : vpRect_;
+        const long vpW = vp.right - vp.left, h = vp.bottom - vp.top;
         // The visible viewport stays vpW x vpH, but the child surface is
         // widened to the full 1184-wide stage so the right-side original
         // panel renders offscreen inside the clipped viewport.
@@ -876,59 +984,67 @@ private:
 
     void StartMovie(GameSession& s) {
         if (s.process || closing_) return;
-        if (!EnsureSessionViewport(s.id)) return ReportError(L"无法创建游戏画面区域。");
+        s.processId = 0;
+        auto fail = [this, &s](std::wstring msg) {
+            s.processId = 0; s.bgState.Reset(); s.restart = false; s.removeOnExit = false;
+            if (s.timerId) { KillTimer(window_, s.timerId); s.timerId = 0; }
+            PostSessionStatus(&s, L"error", std::move(msg));
+        };
+        if (!EnsureSessionViewport(s.id)) { fail(L"无法创建游戏画面区域。"); return; }
         const fs::path cache = CacheDirFor(s.id);
         const fs::path saves = SavesDirFor(s.id);
         std::wstring err;
         if (!ValidateMovie(movie_, err) || !SeparateGameAndState(movie_, state_, err) ||
-            !SeparateGameAndState(movie_, saves, err)) return ReportError(err);
+            !SeparateGameAndState(movie_, saves, err)) { fail(err); return; }
         PostSessionStatus(&s, L"loading", L"正在准备游戏组件");
         const fs::path rt = state_ / L"runtime" / kRuntimeSha / L"runtime.exe";
         const fs::path cfg = state_ / L"config";
         JoinPrewarm();
-        if (!prewarmOk_ && !PrepareRuntime(state_, saves_, err)) return ReportError(err);
+        if (!prewarmOk_ && !PrepareRuntime(state_, saves_, err)) { fail(err); return; }
         prewarmOk_ = false; // Re-verify on any future manual restart.
-        if (!EnsureDirectory(cache / L"log", err) || !EnsureDirectory(saves, err)) return ReportError(err);
+        if (!EnsureDirectory(cache / L"log", err) || !EnsureDirectory(saves, err)) { fail(err); return; }
         WriteSessionBanner(cache / L"log");
 
         Handle job(CreateJobObjectW(nullptr, nullptr));
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
         lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (!job || !SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &lim, sizeof(lim))) {
-            ReportError(L"无法创建游戏运行环境：" + SystemMessage(GetLastError())); return;
+            fail(L"无法创建游戏运行环境：" + SystemMessage(GetLastError())); return;
         }
         std::wstring cmd = QuoteArg(rt.wstring()) + L" --no-gui --align top_left --force-align --letterbox off --graphics " + shell_paths::GraphicsBackend() + L" --frame-rate 30 --storage disk --config " + QuoteArg(cfg.wstring()) +
             L" --cache-directory " + QuoteArg(cache.wstring()) + L" --save-directory " + QuoteArg(saves.wstring()) +
             L" --tcp-connections allow --filesystem-access-mode deny " + QuoteArg(movie_.wstring());
         auto env = ChildEnv(s.viewport, cache / L"log" / L"runtime-panic.log", cache / L"panel-strip.rgba");
-        if (env.empty()) { ReportError(L"无法准备游戏运行环境。"); return; }
+        if (env.empty()) { fail(L"无法准备游戏运行环境。"); return; }
         STARTUPINFOW si{sizeof(si)};
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(rt.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
                             env.data(), movie_.parent_path().c_str(), &si, &pi)) {
-            ReportError(L"无法启动游戏组件：" + SystemMessage(GetLastError())); return;
+            fail(L"无法启动游戏组件：" + SystemMessage(GetLastError())); return;
         }
         Handle proc(pi.hProcess), th(pi.hThread);
         if (!AssignProcessToJobObject(job.h, proc.h)) {
             const DWORD f = GetLastError(); TerminateProcess(proc.h, 1);
-            ReportError(L"无法管理游戏组件：" + SystemMessage(f)); return;
+            fail(L"无法管理游戏组件：" + SystemMessage(f)); return;
         }
         if (ResumeThread(th.h) == static_cast<DWORD>(-1)) {
             const DWORD f = GetLastError(); TerminateJobObject(job.h, 1);
-            ReportError(L"无法启动游戏组件：" + SystemMessage(f)); return;
+            fail(L"无法启动游戏组件：" + SystemMessage(f)); return;
         }
         s.process.reset(proc.release()); s.job.reset(job.release());
         s.processId = pi.dwProcessId; s.child = nullptr; s.reqSize = {}; s.stopping = false;
+        s.bgState.Reset(); s.restart = false; s.removeOnExit = false;
         auto* wctx = new (std::nothrow) WaitContext{window_, s.id};
         const bool kernelWait = wctx && RegisterWaitForSingleObject(&s.wait, s.process.h, OnProcessWait, wctx, INFINITE, WT_EXECUTEONLYONCE) != FALSE;
         if (!kernelWait) delete wctx;
         s.timerId = kTimerBase + static_cast<UINT_PTR>(s.id);
         // Fast 16ms timer only until child HWND attaches (then stopped: 0 idle wakeups/sec).
         if (!SetTimer(window_, s.timerId, kernelWait ? 16 : 100, nullptr)) {
-            UnregisterSessionWait(s); TerminateJobObject(s.job.h, 1); s.process.reset(); s.job.reset();
-            ReportError(L"无法监测游戏组件，请重新加载。"); return;
+            UnregisterSessionWait(s); TerminateJobObject(s.job.h, 1); s.process.reset(); s.job.reset(); s.child = nullptr;
+            fail(L"无法监测游戏组件，请重新加载。"); return;
         }
         LayoutViewport(s);
+        ScheduleAudioBurst();
         PostSessionStatus(&s, L"loading", L"正在载入游戏画面　运行时 " + std::wstring(kRuntimeSha, 8));
         SendState();
     }
@@ -945,13 +1061,15 @@ private:
                 if (WaitForSingleObject(s.process.h, 1000) == WAIT_OBJECT_0) HandleProcessExit(s);
                 else if (closing_) DestroyWindow(window_);
                 else {
-                    UnregisterSessionWait(s); KillTimer(window_, s.timerId); s.job.reset(); s.process.reset(); s.child = nullptr;
-                    s.stopping = false; s.restart = false; LayoutViewport(s);
-                    ReportError(L"无法监测游戏组件，请重新加载。");
+                    UnregisterSessionWait(s); KillTimer(window_, s.timerId); s.job.reset(); s.process.reset(); s.child = nullptr; s.processId = 0; s.timerId = 0;
+                    s.stopping = false; s.restart = false; s.bgState.Reset(); LayoutViewport(s);
+                    PostSessionStatus(&s, L"error", L"无法监测游戏组件，请重新加载。");
+                    SendState();
                 }
                 return;
             }
             PostSessionStatus(&s, L"loading", L"正在关闭游戏画面");
+            SendState();
         }
     }
 
@@ -964,8 +1082,11 @@ private:
             WriteSessionBanner(CacheDirFor(s.id) / L"log", exitCode);
         }
         UnregisterSessionWait(s); KillTimer(window_, s.timerId);
-        s.process.reset(); s.job.reset(); s.child = nullptr; s.timerId = 0;
+        s.process.reset(); s.job.reset(); s.child = nullptr; s.timerId = 0; s.processId = 0;
+        s.bgState.Reset();
         LayoutViewport(s);
+        ApplyBgCpuState();
+        SyncSessionAudioMute();
         if (closing_) { if (NoActiveProcesses() && IsWindow(window_)) DestroyWindow(window_); return; }
         if (s.removeOnExit) { RemoveSession(s.id); SendState(); return; }
         const bool wantRestart = s.restart; s.restart = false;
@@ -978,7 +1099,7 @@ private:
     }
 
     void OnTimer(GameSession& s) {
-        if (!s.process) { KillTimer(window_, s.timerId); return; }
+        if (!s.process) { KillTimer(window_, s.timerId); s.timerId = 0; s.processId = 0; return; }
         if (WaitForSingleObject(s.process.h, 0) == WAIT_OBJECT_0) { HandleProcessExit(s); return; }
         if (!s.child) {
             ChildSearch cs{s.processId, s.viewport, nullptr};
@@ -988,7 +1109,11 @@ private:
                 if (s.stopping) PostMessageW(s.child, WM_CLOSE, 0, 0);
                 else {
                     PostSessionStatus(&s, L"running", L"游戏画面已打开");
-                    if (!IsIconic(window_) && &s == ActiveSession()) ResizeChild(s);
+                    if (!IsIconic(window_)) ResizeChild(s); // first size reaches every new child, background included, before bg mode below
+                    ScheduleAudioBurst();
+                    s.bgState.retryCount = 0;
+                    ApplyBgCpuState(); // newly attached window enters background mode at once
+                    SendState();
                     if (s.wait) KillTimer(window_, s.timerId); // Zero idle polling once attached.
                 }
             }
@@ -1129,7 +1254,7 @@ private:
         for (const auto& cs : snap.clients) {
             // The 117 rearrange guarantees panelSlotIndex is the exact
             // mc_bar index in every window panel - use it directly.
-            if (!cs.loggedIn || !cs.userID || cs.panelSlotIndex < 0 || cs.loginState != 1) continue;
+            if (!cs.loggedIn || !cs.userID || cs.panelSlotIndex < 0 || cs.panelSlotIndex >= totalBars || cs.loginState != 1) continue;
             std::vector<uint8_t> bgra;
             uint32_t ow = 0, oh = 0;
             if (!shell_avatar::ProcessBarAvatarRgba(rgba.data(), w, h, cs.panelSlotIndex, totalBars, ow, oh, bgra)) continue;
@@ -1162,7 +1287,15 @@ private:
              L",\"ip\":" + JsonStr(WideFromUtf8(snap.ip)) +
              L",\"port\":" + std::to_wstring(snap.port) +
              L",\"connectedCount\":" + std::to_wstring(snap.clients.size()) +
-             L",\"error\":" + JsonStr(WideFromUtf8(snap.error)) + L"}";
+             L",\"error\":" + JsonStr(WideFromUtf8(snap.error)) +
+             L",\"syncCrystalCount\":" + std::to_wstring(snap.syncCrystalForwarded) +
+             L",\"syncChangeCardCount\":" + std::to_wstring(snap.syncChangeCardForwarded) +
+             L",\"syncCrystalBlocked\":" + std::to_wstring(snap.syncCrystalBlocked) +
+             L",\"syncChangeCardBlocked\":" + std::to_wstring(snap.syncChangeCardBlocked) +
+             L",\"hasLastCrystal\":" + std::wstring(snap.hasLastCrystal ? L"true" : L"false") +
+             L",\"hasLastChangeCard\":" + std::wstring(snap.hasLastChangeCard ? L"true" : L"false") +
+             L",\"lastSyncSummary\":" + JsonStr(WideFromUtf8(snap.lastSyncSummary)) +
+             L",\"enteredMapCount\":" + std::to_wstring(snap.enteredMapCount) + L"}";
         j += L",\"options\":{\"syncCrystal\":" + std::wstring(optSyncCrystal_ ? L"true" : L"false") +
              L",\"syncChangeCard\":" + std::wstring(optSyncChangeCard_ ? L"true" : L"false") +
              L",\"bgCpuSave\":" + std::wstring(optBgCpuSave_ ? L"true" : L"false") +
@@ -1170,12 +1303,28 @@ private:
              L",\"muteBgAudio\":" + std::wstring(optMuteBgAudio_ ? L"true" : L"false") + L"}";
         j += L",\"sessions\":[";
         bool first = true;
+        std::map<int, std::wstring> pendingAvatarUpdates;
+        std::vector<int> pendingAvatarErases;
         for (const auto& sp : sessions_) {
             const GameSession& s = *sp;
             const shell_multiclients::ClientSnapshot* cs = nullptr;
             for (const auto& c : snap.clients) if (c.pid == s.processId) { cs = &c; break; }
             if (!first) j += L",";
             first = false;
+            const std::wstring avatarUrl = cs && cs->userID ? GetAvatarDataUrl(cs->userID) : std::wstring{};
+            std::wstring avatarField;
+            if (!avatarUrl.empty()) {
+                const auto it = lastSentAvatarBySession_.find(s.id);
+                if (it != lastSentAvatarBySession_.end() && it->second == avatarUrl) {
+                    avatarField = L",\"avatarUnchanged\":true";
+                } else {
+                    avatarField = L",\"avatar\":" + JsonStr(avatarUrl);
+                    pendingAvatarUpdates[s.id] = avatarUrl;
+                }
+            } else {
+                avatarField = L",\"avatar\":" + JsonStr(avatarUrl);
+                pendingAvatarErases.push_back(s.id);
+            }
             j += L"{\"id\":" + std::to_wstring(s.id) +
                  L",\"active\":" + std::wstring(s.id == activeSessionId_ ? L"true" : L"false") +
                  L",\"pid\":" + std::to_wstring(s.processId) +
@@ -1187,20 +1336,41 @@ private:
                  L",\"level\":" + std::to_wstring(cs ? cs->level : 0) +
                  L",\"loginState\":" + std::to_wstring(cs ? cs->loginState : 0) +
                  L",\"loggedIn\":" + std::wstring(cs && cs->loggedIn ? L"true" : L"false") +
+                 L",\"stopping\":" + std::wstring(s.stopping ? L"true" : L"false") +
+                 L",\"bgSuspended\":" + std::wstring(s.bgState.confirmed ? L"true" : L"false") +
+                 L",\"removing\":" + std::wstring(s.removeOnExit && s.stopping ? L"true" : L"false") +
+                 L",\"restarting\":" + std::wstring(s.restart && s.stopping ? L"true" : L"false") +
                 L",\"color\":" + std::to_wstring(cs ? cs->color : -1) +
                 L",\"profession\":" + std::to_wstring(cs ? cs->profession : 0) +
-                L",\"clothesCount\":" + std::to_wstring(cs ? cs->clothesCount : 0) + L",\"avatar\":" + JsonStr(cs && cs->userID ? GetAvatarDataUrl(cs->userID) : std::wstring{}) + L"}";
+                L",\"clothesCount\":" + std::to_wstring(cs ? cs->clothesCount : 0) + avatarField + L"}";
         }
         j += L"]}";
-        SendJson(j);
+        if (SendJson(j)) {
+            for (const auto& kv : pendingAvatarUpdates) lastSentAvatarBySession_[kv.first] = kv.second;
+            for (const int id : pendingAvatarErases) lastSentAvatarBySession_.erase(id);
+        }
+    }
+
+    void FinishSidebarAnim(bool sendState, bool snapToTarget) {
+        KillTimer(window_, kSidebarAnimTimer);
+        hasPendingVp_ = false;
+        if (snapToTarget && !IsZoomed(window_))
+            SetWindowPosBypassClamp(sidebarAnimTargetX_, animY_, animTargetW_, animH_, animTargetW_, animTargetW_);
+        sidebarAnimRunning_ = false;
+        if (!IsZoomed(window_)) {
+            sidebarFreezeUntilMs_ = GetTickCount64() + 120;
+            SendSidebarAnim(false, sidebarAnimTargetOpen_);
+            SetTimer(window_, kViewportSyncTimer, 140, nullptr);
+        } else {
+            sidebarFreezeUntilMs_ = 0;
+            SendSidebarAnim(false, sidebarAnimTargetOpen_);
+        }
+        if (sendState) SendState();
     }
 
     void AbortSidebarAnim() {
         if (!sidebarAnimRunning_) return;
-        KillTimer(window_, kSidebarAnimTimer);
-        sidebarAnimRunning_ = false;
-        sidebarFreezeUntilMs_ = 0;
-        SendSidebarAnim(false, sidebarAnimTargetOpen_);
+        FinishSidebarAnim(false, true);
     }
 
     void StepSidebarAnim() {
@@ -1215,42 +1385,42 @@ private:
         const double u = 1.0 - t;
         const double ease = 1.0 - u * u * u * u;
         const int curW = static_cast<int>(std::lround(animStartW_ + (animTargetW_ - animStartW_) * ease));
-        const int curX = static_cast<int>(std::lround(animStartX_ + (animTargetX_ - animStartX_) * ease));
-        SetWindowPos(window_, nullptr, curX, animY_, curW, animH_, SWP_NOZORDER | SWP_NOACTIVATE);
-        if (t >= 1.0) {
-            KillTimer(window_, kSidebarAnimTimer);
-            sidebarAnimRunning_ = false;
-            sidebarFreezeUntilMs_ = GetTickCount64() + 120;
-            SendSidebarAnim(false, sidebarAnimTargetOpen_);
-            SendState();
-        }
+        const int curX = static_cast<int>(std::lround(sidebarAnimStartX_ + (sidebarAnimTargetX_ - sidebarAnimStartX_) * ease));
+        SetWindowPosBypassClamp(curX, animY_, curW, animH_, (std::min)(animStartW_, animTargetW_), (std::max)(animStartW_, animTargetW_));
+        if (t >= 1.0) FinishSidebarAnim(true, false);
     }
 
     void SetSidebarOpen(bool open) {
         if (sidebarOpen_ == open && !sidebarAnimRunning_) { SendState(); return; }
+        const bool prevOpen = sidebarOpen_;
         sidebarOpen_ = open;
         sidebarAnimTargetOpen_ = open;
-        if (!window_ || IsZoomed(window_)) { sidebarFreezeUntilMs_ = 0; SendSidebarAnim(false, open); SendState(); return; }
+        if (!window_) { SendSidebarAnim(false, open); SendState(); return; }
+        if (IsZoomed(window_)) {
+            sidebarFreezeUntilMs_ = GetTickCount64() + 340;
+            hasPendingVp_ = false;
+            SendSidebarAnim(true, open);
+            SetTimer(window_, kViewportSyncTimer, 340, nullptr);
+            SendState();
+            return;
+        }
         RECT wr{};
         if (!GetWindowRect(window_, &wr)) { SendSidebarAnim(false, open); SendState(); return; }
-        const int expandedW = Scale(kExpandedClientW) + 2 * FrameX();
-        const int collapsedW = expandedW - SidebarDeltaPx();
-        int targetW = open ? expandedW : collapsedW;
-        const int floorW = collapsedW;
-        if (targetW < floorW) targetW = floorW;
-        int targetX = wr.left;
+        const int curX = wr.left;
+        const int curW = wr.right - wr.left;
+        const int deltaPx = SidebarDeltaPx();
+        const int hardMinCollapsedW = HardMinCollapsedW();
         HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{sizeof(mi)};
-        if (GetMonitorInfoW(mon, &mi)) {
-            const int workW = mi.rcWork.right - mi.rcWork.left;
-            if (targetW > workW) targetW = workW;
-            if (targetX + targetW > mi.rcWork.right) targetX = mi.rcWork.right - targetW;
-            if (targetX < mi.rcWork.left) targetX = mi.rcWork.left;
-        }
-        animStartW_ = wr.right - wr.left;
+        const bool hasWorkArea = GetMonitorInfoW(mon, &mi) != FALSE;
+        const SidebarTransition tr = ComputeSidebarTransition(curX, curW, prevOpen, open, sidebarAnimRunning_, sidebarBaseCollapsedW_, deltaPx, hardMinCollapsedW, hasWorkArea, hasWorkArea ? mi.rcWork.left : 0, hasWorkArea ? mi.rcWork.right : 0);
+        sidebarBaseCollapsedW_ = tr.baseCollapsedW;
+        const int targetW = tr.targetW;
+        const int targetX = tr.targetX;
+        animStartW_ = curW;
         animTargetW_ = targetW;
-        animStartX_ = wr.left;
-        animTargetX_ = targetX;
+        sidebarAnimStartX_ = curX;
+        sidebarAnimTargetX_ = targetX;
         animY_ = wr.top;
         animH_ = wr.bottom - wr.top;
         QueryPerformanceCounter(&animStartPerf_);
@@ -1258,17 +1428,112 @@ private:
         sidebarAnimRunning_ = true;
         sidebarFreezeUntilMs_ = UINT64_MAX;
         SendSidebarAnim(true, open);
-        if (!SetTimer(window_, kSidebarAnimTimer, 10, nullptr)) {
-            SetWindowPos(window_, nullptr, animTargetX_, animY_, animTargetW_, animH_, SWP_NOZORDER | SWP_NOACTIVATE);
-            sidebarAnimRunning_ = false;
-            sidebarFreezeUntilMs_ = GetTickCount64() + 120;
-            SendSidebarAnim(false, open);
-            SendState();
+        if (!SetTimer(window_, kSidebarAnimTimer, 10, nullptr)) FinishSidebarAnim(true, true);
+    }
+
+    // Single entry point for background memory saving. Wake pass first
+    // (active / single-window sessions restore MEMORY_PRIORITY_NORMAL and
+    // leave background mode), then the suspend pass posts
+    // kSetBackgroundMode(1) and marks background sessions MEMORY_PRIORITY_LOW
+    // so the memory manager reclaims their idle pages. CPU scheduling
+    // priority is never lowered: background runtimes keep their normal
+    // frame cadence. With the option off or fewer than two live processes
+    // every session is woken, so nothing stays trimmed.
+    void ApplyBgCpuState(bool isRetryTick = false) {
+        int liveCount = 0;
+        for (const auto& sp : sessions_) if (sp->process && !sp->stopping) ++liveCount;
+        auto wantBgOf = [this, liveCount](const GameSession& s) {
+            return shell_bgstate::ComputeWantBackground(shell_bgstate::BgSessionInput{
+                optBgCpuSave_, liveCount, s.id == activeSessionId_, s.process && s.process.h, s.stopping});
+        };
+        // Wake pass first: a foreground session leaves OS memory
+        // pressure at once; its runtime mode flips only on the 0x435 ack.
+        for (auto& sp : sessions_) {
+            GameSession& s = *sp;
+            if (wantBgOf(s)) continue;
+            const bool validChild = s.child && IsWindow(s.child);
+            const auto plan = shell_bgstate::PlanBgSync(s.bgState, false, validChild, isRetryTick);
+            if (plan.prio == shell_bgstate::BgPriorityAction::SetNormal) {
+                if (s.process) ApplyProcessMemoryPriority(s.process.h, false);
+                s.bgState.memPriorityLow = false;
+            }
+            if (plan.msg == shell_bgstate::BgMessageAction::SendWake) {
+                const bool ok = validChild && PostMessageW(s.child, kSetBackgroundMode, 0, 0) != 0;
+                shell_bgstate::RecordBgPostResult(s.bgState, false, ok, isRetryTick);
+            }
+        }
+        // Suspend pass: LOW priority applies only after the runtime
+        // confirms it actually entered background mode.
+        for (auto& sp : sessions_) {
+            GameSession& s = *sp;
+            if (!wantBgOf(s)) continue;
+            const bool validChild = s.child && IsWindow(s.child);
+            const auto plan = shell_bgstate::PlanBgSync(s.bgState, true, validChild, isRetryTick);
+            if (plan.msg == shell_bgstate::BgMessageAction::SendSuspend) {
+                const bool ok = validChild && PostMessageW(s.child, kSetBackgroundMode, 1, 0) != 0;
+                shell_bgstate::RecordBgPostResult(s.bgState, true, ok, isRetryTick);
+            }
+            if (plan.prio == shell_bgstate::BgPriorityAction::SetLow) {
+                ApplyProcessMemoryPriority(s.process.h, true);
+                s.bgState.memPriorityLow = true;
+            }
+        }
+        if (!isRetryTick) {
+            if (auto* s = ActiveSession()) multiServer_.SetClientActiveState(s->processId, optBgCpuSave_);
+        }
+        UpdateBgReconcileTimer();
+    }
+
+    void UpdateBgReconcileTimer() {
+        bool need = false;
+        for (const auto& sp : sessions_) {
+            const GameSession& s = *sp;
+            if (s.process && !s.stopping && s.bgState.NeedsReconcile()) { need = true; break; }
+        }
+        if (need) {
+            if (!bgReconcileTimerActive_ && window_) {
+                if (SetTimer(window_, kBgReconcileTimer, 250, nullptr)) bgReconcileTimerActive_ = true;
+            }
+        } else if (bgReconcileTimerActive_) {
+            KillTimer(window_, kBgReconcileTimer);
+            bgReconcileTimerActive_ = false;
         }
     }
 
-    void ApplyBgCpuState() {
-        if (auto* s = ActiveSession()) multiServer_.SetClientActiveState(s->processId, optBgCpuSave_);
+    void OnBgReconcileTimer() {
+        bgReconcileTimerActive_ = false; // re-armed by UpdateBgReconcileTimer if still needed
+        for (auto& sp : sessions_) {
+            GameSession& s = *sp;
+            if (!s.process || s.stopping || !s.bgState.NeedsReconcile()) continue;
+            if ((!s.child || !IsWindow(s.child)) && s.viewport && s.processId) {
+                ChildSearch search{s.processId, s.viewport, nullptr};
+                EnumChildWindows(s.viewport, FindRuntimeChild, reinterpret_cast<LPARAM>(&search));
+                if (search.found) { s.child = search.found; s.bgState.retryCount = 0; }
+            }
+        }
+        ApplyBgCpuState(true);
+    }
+
+    void HandleBackgroundModeApplied(WPARAM wp, LPARAM lp) {
+        GameSession* s = FindByProcessId(static_cast<DWORD>(wp));
+        if (!s || !s->process || s->stopping) return;
+        const auto res = shell_bgstate::ApplyBgAck(s->bgState, lp != 0);
+        if (res.prio == shell_bgstate::BgPriorityAction::SetLow) {
+            ApplyProcessMemoryPriority(s->process.h, true);
+            s->bgState.memPriorityLow = true;
+        } else if (res.prio == shell_bgstate::BgPriorityAction::SetNormal) {
+            ApplyProcessMemoryPriority(s->process.h, false);
+            s->bgState.memPriorityLow = false;
+        }
+        if (res.needImmediateResend) {
+            // Late ack desynced confirmed from desired: forget the stale
+            // send so PlanBgSync emits the corrective message right now.
+            s->bgState.lastSentValid = false;
+            ApplyBgCpuState(false);
+        } else {
+            UpdateBgReconcileTimer();
+        }
+        if (res.confirmedChanged) SendState();
     }
 
     void ApplyAlwaysOnTop() {
@@ -1280,14 +1545,24 @@ private:
     void LoadLauncherOptions() {
         std::ifstream in(LauncherIniPath(), std::ios::binary);
         if (!in) return;
+        auto TrimOpt = [](std::string s) {
+            size_t b = 0, e = s.size();
+            while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r')) ++b;
+            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r')) --e;
+            return s.substr(b, e - b);
+        };
         std::string line;
+        bool firstLine = true;
         while (std::getline(in, line)) {
+            if (firstLine) {
+                firstLine = false;
+                if (line.size() >= 3 && static_cast<uint8_t>(line[0]) == 0xEF && static_cast<uint8_t>(line[1]) == 0xBB && static_cast<uint8_t>(line[2]) == 0xBF) line.erase(0, 3);
+            }
             const size_t eq = line.find('=');
             if (eq == std::string::npos) continue;
-            std::string v = line.substr(eq + 1);
-            while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
+            const std::string v = TrimOpt(line.substr(eq + 1));
             const bool on = !v.empty() && v[0] == '1';
-            const std::string key = line.substr(0, eq);
+            const std::string key = TrimOpt(line.substr(0, eq));
             if (key == "syncCrystal") optSyncCrystal_ = on;
             else if (key == "syncChangeCard") optSyncChangeCard_ = on;
             else if (key == "bgCpuSave") optBgCpuSave_ = on;
@@ -1311,17 +1586,29 @@ private:
             << "muteBgAudio=" << (optMuteBgAudio_ ? 1 : 0) << "\n";
     }
 
+    int LiveProcessCount() const {
+        int n = 0;
+        for (const auto& sp : sessions_) if (sp->process && sp->processId != 0) ++n;
+        return n;
+    }
+
+    void ScheduleAudioBurst() {
+        audioBurstUntilMs_ = GetTickCount64() + 3000;
+        SyncSessionAudioMute();
+    }
+
     void UpdateAudioMuteTimer() {
         if (!window_) return;
-        if (optMuteBgAudio_ && sessions_.size() >= 2) SetTimer(window_, kAudioMuteTimer, 700, nullptr);
-        else KillTimer(window_, kAudioMuteTimer);
+        const bool burst = audioBurstUntilMs_ != 0 && GetTickCount64() < audioBurstUntilMs_;
+        if (optMuteBgAudio_ && (LiveProcessCount() >= 2 || burst)) SetTimer(window_, kAudioMuteTimer, burst ? 250 : 700, nullptr);
+        else { KillTimer(window_, kAudioMuteTimer); if (!burst) audioBurstUntilMs_ = 0; }
     }
 
     void SyncSessionAudioMute() {
         std::vector<DWORD> pids;
-        for (const auto& sp : sessions_) if (sp->processId) pids.push_back(sp->processId);
+        for (const auto& sp : sessions_) if (sp->process && sp->processId != 0) pids.push_back(sp->processId);
         DWORD activePid = 0;
-        if (auto* a = ActiveSession()) activePid = a->processId;
+        if (auto* a = ActiveSession()) activePid = (a->process && a->processId != 0) ? a->processId : 0;
         shell_audio::SyncManagedProcessAudioMute(pids, activePid, optMuteBgAudio_);
         UpdateAudioMuteTimer();
     }
@@ -1342,22 +1629,27 @@ private:
     }
 
     void StartMultiClientsServer() {
-        if (multiStarted_) return;
-        multiStarted_ = true;
-        multiServer_.onHostAction = [this](const shell_multiclients::HostAction&) {
-            if (IsWindow(window_)) PostMessageW(window_, kMultiClientsEvent, 0, 0);
-        };
-        multiServer_.onStateChanged = [this] {
-            if (IsWindow(window_)) PostMessageW(window_, kMultiClientsEvent, 0, 0);
-        };
-        multiServer_.onTeamFormed = [this](int n) {
-            if (IsWindow(window_)) PostMessageW(window_, kMultiClientsEvent, static_cast<WPARAM>(1000 + n), 0);
-        };
+        if (!multiCallbacksWired_) {
+            multiCallbacksWired_ = true;
+            multiServer_.onHostAction = [this](const shell_multiclients::HostAction&) {
+                if (IsWindow(window_)) PostMessageW(window_, kMultiClientsEvent, 0, 0);
+            };
+            multiServer_.onStateChanged = [this] {
+                if (IsWindow(window_)) PostMessageW(window_, kMultiClientsEvent, 0, 0);
+            };
+            multiServer_.onTeamFormed = [this](int n) {
+                if (IsWindow(window_)) PostMessageW(window_, kMultiClientsEvent, static_cast<WPARAM>(1000 + n), 0);
+            };
+            multiServer_.SetSyncEventCallback([this](const shell_multiclients::SyncEvent& ev) { QueueSyncToast(ev); });
+        }
         multiServer_.SetSyncOptions(optSyncCrystal_, optSyncChangeCard_);
         const auto cfg = shell_multiclients::ReadLocalSocketConfig(movie_.parent_path());
         std::string err;
+        std::wstring dirErr;
+        EnsureDirectory(state_ / L"cache" / L"log", dirErr);
+        multiServer_.SetLogPath(state_ / L"cache" / L"log" / L"multiclients.log");
         multiServer_.SetUsersJsonPath(shell_users::DefaultOriginalUsersJsonPath());
-        multiServer_.Start(cfg.ip, cfg.port, err);  // failure surfaces via snapshot.error in the UI; never blocks the game
+        multiServer_.Start(cfg.ip, cfg.port, err);  // failure surfaces via snapshot.error in the UI; never blocks the game; a failed Start stays retryable via retryMultiServer
     }
 
     void RefreshAvatar(int id) {
@@ -1381,10 +1673,10 @@ private:
         if (!s) return;
         for (auto& sp : sessions_) if (sp->id != id && sp->viewport) { ShowWindow(sp->viewport, SW_HIDE); SetRectEmpty(&sp->placedVp); }
         activeSessionId_ = id;
+        ApplyBgCpuState(); // wake the new active session before showing it
         LayoutViewport(*s);
         SendStatus();
         SendState();
-        ApplyBgCpuState();
         MaybeScheduleAvatarCapture();
         SyncSessionAudioMute();
     }
@@ -1399,6 +1691,7 @@ private:
     }
 
     void RemoveSession(int id) {
+        lastSentAvatarBySession_.erase(id);
         for (size_t i = 0; i < sessions_.size(); ++i) {
             if (sessions_[i]->id != id) continue;
             GameSession& s = *sessions_[i];
@@ -1410,8 +1703,10 @@ private:
         }
         if (!FindSession(activeSessionId_) && !sessions_.empty()) {
             activeSessionId_ = sessions_.front()->id;
+            ApplyBgCpuState(); // wake fallback session before showing it (matches ActivateSession)
             if (auto* a = ActiveSession()) LayoutViewport(*a);
         }
+        ApplyBgCpuState();
         SyncSessionAudioMute();
     }
 
@@ -1443,6 +1738,32 @@ private:
         ActivateSession(raw->id);
         SyncSessionAudioMute();
         MaybeStartSession(*raw);
+        SendState();
+    }
+
+    void QueueSyncToast(const shell_multiclients::SyncEvent& ev) {
+        std::wstring msg = WideFromUtf8(ev.summary);
+        if (msg.empty()) {
+            const bool crystal = ev.kind == shell_multiclients::SyncKind::Crystal;
+            if (!ev.allowed) msg = crystal ? L"换水晶同步已拦截（设置已关闭）" : L"变身卡同步已拦截（设置已关闭）";
+            else if (ev.isCancel) msg = L"已发送取消变身给 " + std::to_wstring(ev.deliveredCount) + L" 个窗口";
+            else msg = (crystal ? L"已同步换水晶给 " : L"已同步变身卡给 ") + std::to_wstring(ev.deliveredCount) + L" 个窗口";
+            if (ev.notEnteredMapCount > 0) msg += L"（其中 " + std::to_wstring(ev.notEnteredMapCount) + L" 个未进图，可能被游戏跳过）";
+        }
+        {
+            std::lock_guard<std::mutex> lock(syncToastMutex_);
+            pendingSyncToasts_.push_back(std::move(msg));
+        }
+        if (window_ && IsWindow(window_)) PostMessageW(window_, kSyncEvent, 0, 0);
+    }
+
+    void HandleSyncEvents() {
+        std::vector<std::wstring> pending;
+        {
+            std::lock_guard<std::mutex> lock(syncToastMutex_);
+            pending.swap(pendingSyncToasts_);
+        }
+        for (const auto& msg : pending) if (!msg.empty()) SendToast(msg);
         SendState();
     }
 
@@ -1515,16 +1836,49 @@ private:
             }
             return DefWindowProcW(window_, m, wp, lp);
         }
-        case WM_SIZE:
+        case WM_SIZE: {
+            const bool wasIconic = wasIconic_;
+            wasIconic_ = (wp == SIZE_MINIMIZED || IsIconic(window_));
             if (wp != SIZE_MINIMIZED && IsZoomed(window_)) AbortSidebarAnim();
-            if (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED) vpForceSync_ = true;
+            if (wp == SIZE_MAXIMIZED) {
+                if (!wasZoomed_) sidebarOpenBeforeZoom_ = sidebarOpen_;
+                wasZoomed_ = true;
+            } else if (wp == SIZE_RESTORED && wasZoomed_ && !IsZoomed(window_)) {
+                wasZoomed_ = false; // clear first: our own corrective SetWindowPos reenters WM_SIZE
+                RECT wr{};
+                if (GetWindowRect(window_, &wr)) {
+                    HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi{sizeof(mi)};
+                    const bool hasWorkArea = GetMonitorInfoW(mon, &mi) != FALSE;
+                    const RestoreZoomTarget rt = ComputeRestoreFromZoomTarget(wr.left, wr.right - wr.left, sidebarOpenBeforeZoom_, sidebarOpen_, SidebarDeltaPx(), HardMinCollapsedW(), hasWorkArea, hasWorkArea ? mi.rcWork.left : 0, hasWorkArea ? mi.rcWork.right : 0);
+                    if (rt.needsAdjust) {
+                        sidebarBaseCollapsedW_ = 0;
+                        if (wasIconic) vpForceSync_ = true;
+                        SetWindowPosBypassClamp(rt.targetX, wr.top, rt.targetW, wr.bottom - wr.top, rt.targetW, rt.targetW);
+                        return 0; // nested WM_SIZE already ran ResizeWebView at the final width
+                    }
+                }
+            }
+            if (wasIconic && wp != SIZE_MINIMIZED) vpForceSync_ = true;
+            if (!sidebarAnimRunning_ && wp == SIZE_RESTORED) sidebarBaseCollapsedW_ = 0;
             if (closing_) ResumeWebView();
             else if (wp == SIZE_MINIMIZED || IsIconic(window_)) SuspendWebView();
             else if (webHidden_ || suspendPending_) ResumeWebView();
             else if (!dpiChanging_) ResizeWebView();
             return 0;
+        }
         case WM_MOVE: if (ctrl_) ctrl_->NotifyParentWindowPositionChanged(); return 0;
-        case WM_GETMINMAXINFO: reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize = POINT{Scale(sidebarOpen_ ? 740 : 520), Scale(460)}; return 0;
+        case WM_GETMINMAXINFO: {
+            auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
+            const LRESULT r = DefWindowProcW(window_, m, wp, lp);
+            if (sidebarBypassTrackClamp_) {
+                mm->ptMinTrackSize.x = (std::min)(mm->ptMinTrackSize.x, static_cast<LONG>(sidebarBypassMinW_));
+                mm->ptMaxTrackSize.x = (std::max)(mm->ptMaxTrackSize.x, static_cast<LONG>(sidebarBypassMaxW_));
+            } else {
+                mm->ptMinTrackSize = POINT{Scale(sidebarOpen_ ? 860 : 520), Scale(460)};
+            }
+            return r;
+        }
         case WM_DPICHANGED: {
             AbortSidebarAnim();
             vpForceSync_ = true;
@@ -1545,19 +1899,53 @@ private:
             }
             if (wp == kSidebarAnimTimer) { StepSidebarAnim(); return 0; }
             if (wp == kAudioMuteTimer) { SyncSessionAudioMute(); return 0; }
+            if (wp == kViewportSyncTimer) {
+                KillTimer(window_, kViewportSyncTimer);
+                if (SidebarFrozen()) { SetTimer(window_, kViewportSyncTimer, 50, nullptr); return 0; }
+                if (IsZoomed(window_) && !sidebarAnimRunning_) SendSidebarAnim(false, sidebarOpen_);
+                if (hasPendingVp_) {
+                    if (vpReady_ && !vpForceSync_ && RectWithinDeadZone(pendingVpRect_, vpRect_)) {
+                        hasPendingVp_ = false;
+                        return 0;
+                    }
+                    vpRect_ = pendingVpRect_;
+                    vpReady_ = true;
+                    hasPendingVp_ = false;
+                    if (auto* s = ActiveSession()) { LayoutViewport(*s); MaybeStartSession(*s); }
+                } else {
+                    RequestViewport();
+                }
+                return 0;
+            }
+            if (wp == kBgReconcileTimer) { OnBgReconcileTimer(); return 0; }
             if (GameSession* s = FindByTimer(wp)) { OnTimer(*s); return 0; }
             break;
         case kRightStripCaptured: HandleRightStripCaptured(wp, lp); return 0;
         case kMultiClientsEvent: HandleMultiClientsEvent(wp); return 0;
+        case kSyncEvent: HandleSyncEvents(); return 0;
+        case kBackgroundModeApplied: HandleBackgroundModeApplied(wp, lp); return 0;
         case kProcessExited: if (auto* s = FindSession(static_cast<int>(wp))) HandleProcessExit(*s); return 0;
         case kInitialNavigationRejected:
             if (!closing_) FatalWebView(wp ? L"无法阻止桌面界面的意外导航。" : L"无法加载桌面界面：首屏导航未通过校验。");
             return 0;
-        case WM_ENTERSIZEMOVE: AbortSidebarAnim(); break;
-        case WM_EXITSIZEMOVE: vpForceSync_ = true; break;
+        case WM_ENTERSIZEMOVE: {
+            RECT wr{};
+            if (GetWindowRect(window_, &wr)) sizeMoveStart_ = SIZE{wr.right - wr.left, wr.bottom - wr.top};
+            AbortSidebarAnim();
+            break;
+        }
+        case WM_EXITSIZEMOVE: {
+            RECT wr{};
+            if (GetWindowRect(window_, &wr) && (wr.right - wr.left != sizeMoveStart_.cx || wr.bottom - wr.top != sizeMoveStart_.cy)) {
+                vpForceSync_ = true;
+                RequestViewport();
+            }
+            break;
+        }
         case WM_CLOSE: BeginShutdown(); return 0;
         case WM_DESTROY:
-            closing_ = true; multiServer_.Stop(); KillAllSessionTimers(); KillTimer(window_, kAvatarCaptureTimer); KillTimer(window_, kSidebarAnimTimer); KillTimer(window_, kAudioMuteTimer);
+            closing_ = true; multiServer_.Stop(); KillAllSessionTimers(); KillTimer(window_, kAvatarCaptureTimer); KillTimer(window_, kSidebarAnimTimer); KillTimer(window_, kAudioMuteTimer); KillTimer(window_, kBgReconcileTimer);
+            bgReconcileTimerActive_ = false;
             for (auto& sp : sessions_) UnregisterSessionWait(*sp);
             JoinPrewarm();
             if (ctrl_) ctrl_->Close();
@@ -1570,14 +1958,85 @@ private:
 };
 } // namespace
 
+namespace {
+struct ExistingWindowSearch {
+    const wchar_t* exePath = nullptr;
+    HWND found = nullptr;
+};
+BOOL CALLBACK FindExistingInstanceWindowProc(HWND w, LPARAM lp) {
+    auto& s = *reinterpret_cast<ExistingWindowSearch*>(lp);
+    if (!IsWindowVisible(w)) return TRUE;
+    wchar_t cls[128]{};
+    if (!GetClassNameW(w, cls, ARRAYSIZE(cls)) || _wcsicmp(cls, L"MoleHero.WebViewDesktop") != 0) return TRUE;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(w, &pid) || !pid) return TRUE;
+    Handle hp(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!hp) return TRUE;
+    std::vector<wchar_t> buf(32768, L'\0');
+    DWORD sz = static_cast<DWORD>(buf.size());
+    if (!s.exePath || !*s.exePath ||
+        (QueryFullProcessImageNameW(hp.h, 0, buf.data(), &sz) && _wcsicmp(buf.data(), s.exePath) == 0)) {
+        s.found = w;
+        return FALSE;
+    }
+    return TRUE;
+}
+std::wstring CurrentExePath() {
+    std::vector<wchar_t> buf(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    return (n && n < buf.size()) ? std::wstring(buf.data(), n) : std::wstring{};
+}
+HWND FindExistingInstanceWindow(const wchar_t* exePath) {
+    ExistingWindowSearch s;
+    s.exePath = exePath;
+    EnumWindows(FindExistingInstanceWindowProc, reinterpret_cast<LPARAM>(&s));
+    return s.found ? s.found : FindWindowW(L"MoleHero.WebViewDesktop", L"摩尔勇士");
+}
+std::wstring InstanceMutexName() {
+    std::wstring key = CurrentExePath();
+    const size_t slash = key.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) key.resize(slash);
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &raw)) && raw) {
+        fs::path st = fs::path(raw) / L"MoleHeroRuffle" / L"Desktop";
+        CoTaskMemFree(raw);
+        std::error_code ec;
+        key += L"|" + fs::weakly_canonical(st, ec).wstring();
+    }
+    uint64_t h = 1469598103934665603ull;
+    for (wchar_t c : key) {
+        const uint64_t v = static_cast<uint64_t>(c >= L'A' && c <= L'Z' ? c + 32 : c);
+        h ^= v & 0xFF; h *= 1099511628211ull;
+        h ^= (v >> 8) & 0xFF; h *= 1099511628211ull;
+    }
+    wchar_t buf[96];
+    swprintf_s(buf, L"Local\\MoleHeroDesktop-%016llX", static_cast<unsigned long long>(h));
+    return buf;
+}
+} // namespace
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    // Single instance per game directory: a second launch would corrupt
+    // the shared WebView2 profile, Users.json and the 8888 socket.
+    const std::wstring exePath = CurrentExePath();
+    HANDLE instanceMutex = CreateMutexW(nullptr, FALSE, InstanceMutexName().c_str());
+    if (!instanceMutex) return 1;  // fail closed: never run unguarded
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND existing = FindExistingInstanceWindow(exePath.c_str())) {
+            ShowWindow(existing, IsIconic(existing) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(existing);
+        }
+        CloseHandle(instanceMutex);
+        return 0;
+    }
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) { if (instanceMutex) CloseHandle(instanceMutex); return 1; }
     auto app = std::make_shared<Application>();
-    if (!app->Create(inst, show)) { app.reset(); CoUninitialize(); return 1; }
+    if (!app->Create(inst, show)) { app.reset(); CoUninitialize(); if (instanceMutex) CloseHandle(instanceMutex); return 1; }
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     app.reset(); CoUninitialize();
+    if (instanceMutex) CloseHandle(instanceMutex);
     return static_cast<int>(msg.wParam);
 }

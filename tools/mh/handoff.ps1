@@ -23,12 +23,6 @@ function Get-MhHandoff {
         if ([double]::TryParse([string]$Value, [Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $d }
         return $null
     }
-    function Get-HandoffProp($Obj, [string]$Name) {
-        if ($null -eq $Obj) { return $null }
-        $prop = $Obj.PSObject.Properties[$Name]
-        if ($null -eq $prop) { return $null }
-        return $prop.Value
-    }
 
     # --- git snapshot (never scans build/) ---
     $branch = $null; $headHash = $null; $headSubject = $null
@@ -107,14 +101,14 @@ function Get-MhHandoff {
                 Sort-Object { [IO.File]::GetLastWriteTimeUtc($_) } -Descending)
             if ($provFiles.Count) {
                 $provData = [IO.File]::ReadAllText($provFiles[0]) | ConvertFrom-Json
-                $provSha = Get-HandoffProp $provData 'runtime_sha256'
+                $provSha = Get-MhProp $provData 'runtime_sha256'
                 $provShort = $null
                 if ($provSha) { $provShaText = [string]$provSha; $provShort = if ($provShaText.Length -gt 12) { $provShaText.Substring(0, 12) } else { $provShaText } }
                 $provenance = [pscustomobject]@{
                     dir = Split-Path -Leaf (Split-Path -Parent $provFiles[0])
-                    recipe_commit = Get-HandoffProp $provData 'recipe_commit'
-                    source_dirty = Get-HandoffProp $provData 'source_dirty'
-                    built_at = (Get-HandoffProp $provData 'built_at_utc') ?? (Get-HandoffProp $provData 'built_at')
+                    recipe_commit = Get-MhProp $provData 'recipe_commit'
+                    source_dirty = Get-MhProp $provData 'source_dirty'
+                    built_at = (Get-MhProp $provData 'built_at_utc') ?? (Get-MhProp $provData 'built_at')
                     runtime_sha256_short = $provShort
                 }
             }
@@ -157,32 +151,32 @@ function Get-MhHandoff {
         $sessList = @($sessJson | ConvertFrom-Json)
         if ($sessList.Count) {
             $sess = $sessList[$sessList.Count - 1]
-            $sessMem = Get-HandoffProp $sess 'memory'
+            $sessMem = Get-MhProp $sess 'memory'
             $memArr = if ($null -eq $sessMem) { @() } else { @($sessMem) }
-            $firstFields = if ($memArr.Count) { Get-HandoffProp $memArr[0] 'fields' } else { $null }
-            $lastFields = if ($memArr.Count) { Get-HandoffProp $memArr[$memArr.Count - 1] 'fields' } else { $null }
+            $firstFields = if ($memArr.Count) { Get-MhProp $memArr[0] 'fields' } else { $null }
+            $lastFields = if ($memArr.Count) { Get-MhProp $memArr[$memArr.Count - 1] 'fields' } else { $null }
             $dur = $null
-            $sStart = Get-HandoffProp $sess 'start'; $sEnd = Get-HandoffProp $sess 'end'
+            $sStart = Get-MhProp $sess 'start'; $sEnd = Get-MhProp $sess 'end'
             if ($sStart -and $sEnd) {
                 try { $dur = [math]::Round(([DateTimeOffset]$sEnd - [DateTimeOffset]$sStart).TotalSeconds, 1) } catch { $dur = $null }
             }
-            $gbObj = Get-HandoffProp $sess 'graphics_backend'
+            $gbObj = Get-MhProp $sess 'graphics_backend'
             $gbText = $null
             if ($gbObj) {
-                $gbText = (Get-HandoffProp $gbObj 'api') ?? (Get-HandoffProp $gbObj 'preferred') ?? (Get-HandoffProp $gbObj 'fallback') ?? (Get-HandoffProp $gbObj 'surface_format')
+                $gbText = (Get-MhProp $gbObj 'api') ?? (Get-MhProp $gbObj 'preferred') ?? (Get-MhProp $gbObj 'fallback') ?? (Get-MhProp $gbObj 'surface_format')
                 if ($gbText) { $gbText = Hide-HandoffSecrets ([string]$gbText) }
             }
-            $shaFull = [string](Get-HandoffProp $sess 'runtime_sha256')
+            $shaFull = [string](Get-MhProp $sess 'runtime_sha256')
             $latestSession = [pscustomobject]@{
                 duration_seconds = $dur
-                exit_code = Get-HandoffProp $sess 'exit_code'
+                exit_code = Get-MhProp $sess 'exit_code'
                 runtime_sha256_short = if ($shaFull.Length -gt 12) { $shaFull.Substring(0, 12) } else { $shaFull }
                 graphics_backend = $gbText
-                panic_count = Get-HandoffProp $sess 'panic_count'
-                private_first_mib = ConvertTo-HandoffDouble (Get-HandoffProp $firstFields 'proc_private_mib')
-                private_last_mib = ConvertTo-HandoffDouble (Get-HandoffProp $lastFields 'proc_private_mib')
-                ws_first_mib = ConvertTo-HandoffDouble (Get-HandoffProp $firstFields 'proc_ws_mib')
-                ws_last_mib = ConvertTo-HandoffDouble (Get-HandoffProp $lastFields 'proc_ws_mib')
+                panic_count = Get-MhProp $sess 'panic_count'
+                private_first_mib = ConvertTo-HandoffDouble (Get-MhProp $firstFields 'proc_private_mib')
+                private_last_mib = ConvertTo-HandoffDouble (Get-MhProp $lastFields 'proc_private_mib')
+                ws_first_mib = ConvertTo-HandoffDouble (Get-MhProp $firstFields 'proc_ws_mib')
+                ws_last_mib = ConvertTo-HandoffDouble (Get-MhProp $lastFields 'proc_ws_mib')
             }
         }
     } catch { $latestSession = $null }

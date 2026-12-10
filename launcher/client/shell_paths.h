@@ -21,7 +21,7 @@ inline bool EnsureDirectory(const fs::path& path, std::wstring& error) {
 }
 
 inline bool SameOrInside(std::wstring_view path, std::wstring_view parent) {
-    if (path.size() < parent.size() || _wcsnicmp(path.data(), parent.data(), parent.size()) != 0) return false;
+    if (parent.empty() || path.size() < parent.size() || _wcsnicmp(path.data(), parent.data(), parent.size()) != 0) return false;
     return path.size() == parent.size() || parent.back() == L'\\' || path[parent.size()] == L'\\';
 }
 

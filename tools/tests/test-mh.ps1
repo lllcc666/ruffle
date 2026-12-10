@@ -107,8 +107,10 @@ try {
     [void][IO.Directory]::CreateDirectory((Join-Path $srcDir 'ui'))
     [IO.File]::WriteAllText((Join-Path $srcDir 'ui/index.html'), 'ui-fixture')
     [IO.File]::WriteAllText((Join-Path $srcDir 'RUFFLE-LICENSE.md'), 'license-fixture')
+    [void][IO.Directory]::CreateDirectory((Join-Path $srcDir 'assets'))
+    [IO.File]::WriteAllText((Join-Path $srcDir 'assets/molehero.ico'), 'icon-fixture')
     [IO.File]::WriteAllText((Join-Path $srcDir 'CMakeLists.txt'), 'cmake fixture')
-    $rcLine = '// sha256: ' + $fingerprint + ' ' + (Get-MhSha256 (Join-Path $srcDir 'RUFFLE-LICENSE.md')) + ' ' + (Get-MhSha256 (Join-Path $srcDir 'ui/index.html')) + ' ' + ('d' * 64) + ' ' + ('e' * 64)
+    $rcLine = '// sha256: ' + $fingerprint + ' ' + (Get-MhSha256 (Join-Path $srcDir 'RUFFLE-LICENSE.md')) + ' ' + (Get-MhSha256 (Join-Path $srcDir 'ui/index.html')) + ' ' + ('d' * 64) + ' ' + ('e' * 64) + ' ' + (Get-MhSha256 (Join-Path $srcDir 'assets/molehero.ico'))
     [IO.File]::WriteAllText((Join-Path $cmake 'client_embedded.rc'), $rcLine + [Environment]::NewLine)
     [IO.File]::SetLastWriteTimeUtc((Join-Path $srcDir 'CMakeLists.txt'), [DateTime]::UtcNow.AddMinutes(-5))
     $cacheLines = @('MOLEHERO_RUFFLE_EXE:FILEPATH=runtime', "MOLEHERO_RUFFLE_SHA:STRING=$fingerprint",
@@ -123,6 +125,9 @@ try {
     [IO.File]::WriteAllText((Join-Path $srcDir 'ui/index.html'), 'ui-fixture-changed')
     if (Test-MhCmakeReuse $cmake $fixture 'runtime' $fingerprint 'sdk' $srcDir) { throw 'Stale embedded UI was reused.' }
     [IO.File]::WriteAllText((Join-Path $srcDir 'ui/index.html'), 'ui-fixture')
+    [IO.File]::WriteAllText((Join-Path $srcDir 'assets/molehero.ico'), 'icon-fixture-changed')
+    if (Test-MhCmakeReuse $cmake $fixture 'runtime' $fingerprint 'sdk' $srcDir) { throw 'Stale embedded icon was reused.' }
+    [IO.File]::WriteAllText((Join-Path $srcDir 'assets/molehero.ico'), 'icon-fixture')
     if (Test-MhCmakeReuse $cmake $fixture 'other' $fingerprint 'sdk' $srcDir) { throw 'Changed CMake inputs were reused.' }
     [IO.File]::AppendAllText($cmakeCache, [Environment]::NewLine + 'CMAKE_SUPPRESS_REGENERATION:BOOL=ON' + [Environment]::NewLine)
     if (Test-MhCmakeReuse $cmake $fixture 'runtime' $fingerprint 'sdk' $srcDir) { throw 'Disabled CMake regeneration was reused.' }
@@ -354,5 +359,67 @@ try {
     $env:LOCALAPPDATA = $previousLocalAppData2
     if (Test-Path -LiteralPath $sandbox2) { Remove-Item -LiteralPath $sandbox2 -Recurse -Force -ErrorAction SilentlyContinue }
 }
+
+# --- Regression: report -Last with 0-sample and 1-sample sessions (Count crash) ---
+$sandbox3 = Join-Path $env:TEMP ('mh-last-count-test-' + [guid]::NewGuid().ToString('N'))
+$fake3 = Join-Path $sandbox3 'LocalAppData'
+$logDir3 = Join-Path $fake3 'MoleHeroRuffle/Desktop/cache/log'
+New-Item -ItemType Directory -Force -Path $logDir3 | Out-Null
+$previousLocalAppData3 = $env:LOCALAPPDATA
+try {
+    $sha3 = 'd' * 64
+    $host3 = @(
+        ('[2026-12-07 23:00:00] runtime-sha256=' + $sha3 + ' host=D:\sandbox3\h.exe'),
+        ('[2026-12-07 23:01:00] runtime-sha256=' + $sha3 + ' host=D:\sandbox3\h.exe exit-code-dec=0 exit-code=0x00000000'),
+        ('[2026-12-07 23:02:00] runtime-sha256=' + $sha3 + ' host=D:\sandbox3\h.exe'),
+        ('[2026-12-07 23:03:00] runtime-sha256=' + $sha3 + ' host=D:\sandbox3\h.exe exit-code-dec=0 exit-code=0x00000000'),
+        ('[2026-12-07 23:04:00] runtime-sha256=' + $sha3 + ' host=D:\sandbox3\h.exe'),
+        ('[2026-12-07 23:05:00] runtime-sha256=' + $sha3 + ' host=D:\sandbox3\h.exe exit-code-dec=0 exit-code=0x00000000')
+    )
+    [IO.File]::WriteAllLines((Join-Path $logDir3 'host.log'), $host3, [Text.Encoding]::Unicode)
+    $memLine = { param($ts, $priv) "$ts INFO x: Memory stats: proc_private_mib=$priv proc_ws_mib=50.0 shape_cpu_bytes=1000 gc_debt=1 evicted_shapes=1 evicted_bitmaps=1 evicted_caches=1 evict_scans=1 evict_rej_shared=0 gc_objects=10 movies=1" }
+    $gpuLine = { param($ts) "$ts INFO x: GPU live: bmp=5(log=0.5MiB/64k=1.0MiB) empty=10(log=1.0MiB/64k=2.0MiB) pool=2(log=2.0MiB/al=2.5MiB) pb_tex=0(0.0MiB) mesh_buf=1(0.5MiB) other_buf=1(0.5MiB) total_log=4.5MiB total_al=5.0MiB pool_idle_mib=3.0 pool_active_mib=0.5 deferred_tex_count=1 deferred_tex_mib=0.1 deferred_buf_count=1 deferred_buf_mib=0.1 empty_pool=2(0.4MiB)" }
+    $vmLine = { param($ts, $priv) "$ts INFO x: Private VM breakdown: priv=${priv}MiB(regs=40) mapped=8.0MiB img=4.0MiB [<1M=1.0 1-16M=2.0 16-64M=3.0 >=64M=4.0 top=32.0MiB] large_regs=5 huge_regs=1 top8=[32,16]" }
+    $diag = { param($stem, $off, $stage, $mean) "$stem$off INFO ruffle_core::player: frame diagnostics: CPU player_id=1 stage=`"$stage`" n=100 mean_ms=$mean p95_ms=2.0 min_ms=1.000 max_ms=10.0 discarded=0 p99_ms=4.0" }
+    $log3 = @(
+        (& $diag '2026-12-07T15:00:05' '.000000Z' 'render_total' 10),
+        '2026-12-07T15:00:20Z WARN x: Slow frame: total=120.0ms update=100.0ms render=20.0ms frames=1 player_id=1 seq=1',
+        (& $memLine '2026-12-07T15:02:10Z' 200),
+        (& $gpuLine '2026-12-07T15:02:12Z'),
+        (& $vmLine '2026-12-07T15:02:14Z' 200),
+        '2026-12-07T15:02:20Z WARN x: Slow frame: total=130.0ms update=110.0ms render=20.0ms frames=1 player_id=1 seq=2',
+        (& $diag '2026-12-07T15:04:05' '.000000Z' 'render_total' 30),
+        (& $diag '2026-12-07T15:04:05' '.003000Z' 'render_record' 8),
+        (& $diag '2026-12-07T15:04:05' '.006000Z' 'wgpu_submit' 2),
+        (& $memLine '2026-12-07T15:04:10Z' 300),
+        (& $gpuLine '2026-12-07T15:04:12Z'),
+        (& $vmLine '2026-12-07T15:04:14Z' 300),
+        (& $memLine '2026-12-07T15:04:50Z' 320),
+        (& $gpuLine '2026-12-07T15:04:52Z'),
+        (& $vmLine '2026-12-07T15:04:54Z' 320)
+    )
+    [IO.File]::WriteAllLines((Join-Path $logDir3 'ruffle.log'), $log3, [Text.UTF8Encoding]::new($false))
+    $env:LOCALAPPDATA = $fake3
+    $tool3 = Join-Path $repo 'tools/mh.ps1'
+    $last3Rows = @(@(& $tool3 report -Last 3 -Json | ConvertFrom-Json))
+    if ($last3Rows.Count -ne 3) { throw ('report -Last 3 regression count wrong: ' + $last3Rows.Count) }
+    if ($null -ne $last3Rows[0].private_first_mib -or $null -ne $last3Rows[0].gpu_total_al_mib -or $null -ne $last3Rows[0].lt1m_mib) { throw 'report -Last 0-sample row should be nulls.' }
+    if ($last3Rows[1].private_first_mib -ne 200 -or $last3Rows[1].private_last_mib -ne 200 -or $last3Rows[1].gpu_total_al_mib -ne 5) { throw 'report -Last 1-sample row wrong.' }
+    if ($last3Rows[2].private_last_mib -ne 320 -or $last3Rows[2].gpu_total_al_mib -ne 5) { throw 'report -Last 2-sample row wrong.' }
+    $last3Text = (& $tool3 report -Last 3 -Timeline) -join "`n"
+    if ($last3Text -notmatch 'report -Last 3' -or $last3Text -notmatch 'timeline:') { throw 'report -Last 3 -Timeline did not emit latest timeline.' }
+    Write-Output 'report -Last 0/1-sample regression tests passed.'
+} finally {
+    $env:LOCALAPPDATA = $previousLocalAppData3
+    if (Test-Path -LiteralPath $sandbox3) { Remove-Item -LiteralPath $sandbox3 -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# --- Regression: deliver RC freshness covers all 6 embedded inputs ---
+$deliverText = [IO.File]::ReadAllText((Join-Path $repo 'tools/mh/deliver.ps1'))
+foreach ($needle in @("Join-Path `$repo 'launcher/client/ui/index.html'", '$rtExe', "Join-Path `$repo 'launcher/client/RUFFLE-LICENSE.md'", "Join-Path `$repo 'launcher/client/assets/molehero.ico'", "Join-Path `$wv2Sdk 'LICENSE.txt'", "Join-Path `$wv2Sdk 'NOTICE.txt'")) {
+    if (!$deliverText.Contains($needle)) { throw ('deliver RC freshness missing embedded input: ' + $needle) }
+}
+if ($deliverText -notmatch 'RC_TOUCHED=1') { throw 'deliver RC touch marker missing.' }
+Write-Output 'deliver RC freshness 6-input coverage tests passed.'
 
 

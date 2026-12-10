@@ -99,9 +99,7 @@ Write-Host "RuntimeDir=$RuntimeDir"; Write-Host "RuntimeSha256=$rtSha"
 $buildName = 'desktop-de2bf33f'; $buildDir = Join-Path $repo "build/$buildName"
 $wv2Sdk = (Resolve-Path (Join-Path $repo 'tools/dependencies/webview2-1.0.3595.46')).Path
 $cmake = if (Get-Command cmake.exe -ErrorAction SilentlyContinue) { 'cmake.exe' } else {
-    $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
-    $vs = (& (Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe') -latest -products * -version '[17.1,18.0)' -property installationPath | Select-Object -First 1).Trim()
-    Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+    Join-Path (Get-MhVsInstallPath) 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
 }
 $rtSlash = $rtExe -replace '\\', '/'; $wv2Slash = $wv2Sdk -replace '\\', '/'
 $sourceSlash = (Join-Path $repo 'launcher/client') -replace '\\', '/'
@@ -110,13 +108,24 @@ if ($configure) {
     & $cmake -S (Join-Path $repo 'launcher/client') -B $buildDir -G 'Visual Studio 17 2022' -A x64 "-DMOLEHERO_RUFFLE_EXE=$rtSlash" "-DMOLEHERO_RUFFLE_SHA=$rtSha" "-DMOLEHERO_WEBVIEW2_SDK=$wv2Slash"
     if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
 } else { Write-Host 'CMAKE_CONFIGURE_REUSED=1' }
+$rcPath = Join-Path $buildDir 'client_embedded.rc'
+if (Test-Path -LiteralPath $rcPath -PathType Leaf) {
+    $rcWriteTime = (Get-Item -LiteralPath $rcPath).LastWriteTimeUtc
+    $rcStale = $configure
+    if (!$rcStale) {
+        foreach ($embeddedInput in @((Join-Path $repo 'launcher/client/ui/index.html'), $rtExe, (Join-Path $repo 'launcher/client/RUFFLE-LICENSE.md'), (Join-Path $repo 'launcher/client/assets/molehero.ico'), (Join-Path $wv2Sdk 'LICENSE.txt'), (Join-Path $wv2Sdk 'NOTICE.txt'))) {
+            if ((Test-Path -LiteralPath $embeddedInput -PathType Leaf) -and (Get-Item -LiteralPath $embeddedInput).LastWriteTimeUtc -gt $rcWriteTime) { $rcStale = $true; break }
+        }
+    }
+    if ($rcStale) { (Get-Item -LiteralPath $rcPath).LastWriteTimeUtc = [DateTime]::UtcNow; Write-Host 'RC_TOUCHED=1' }
+}
 $buildArgs = @('--build', $buildDir, '--config', 'Release', '--target', 'MoleHeroDesktop')
 if ($Clean) { $buildArgs += '--clean-first' }
 & $cmake @buildArgs
 if ($LASTEXITCODE -ne 0) { throw 'cmake build failed' }
 
 $builtExe = Join-Path $buildDir 'Release/MoleHeroDesktop.exe'
-Test-MhEmbeddedResources -Exe $builtExe -RuntimeExe $rtExe -RuntimeSha256 $rtSha -RuntimeLicense (Join-Path $repo 'launcher/client/RUFFLE-LICENSE.md') -UiHtml (Join-Path $repo 'launcher/client/ui/index.html') -WebLicense (Join-Path $wv2Sdk 'LICENSE.txt') -WebNotice (Join-Path $wv2Sdk 'NOTICE.txt')
+Test-MhEmbeddedResources -Exe $builtExe -RuntimeExe $rtExe -RuntimeSha256 $rtSha -RuntimeLicense (Join-Path $repo 'launcher/client/RUFFLE-LICENSE.md') -UiHtml (Join-Path $repo 'launcher/client/ui/index.html') -WebLicense (Join-Path $wv2Sdk 'LICENSE.txt') -WebNotice (Join-Path $wv2Sdk 'NOTICE.txt') -IconIco (Join-Path $repo 'launcher/client/assets/molehero.ico')
 
 $builtSha = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $builtBytes = (Get-Item -LiteralPath $builtExe).Length
@@ -143,7 +152,7 @@ Write-Host "EXE_PATH=$exePath"; Write-Host "EXE_BYTES=$builtBytes"; Write-Host "
 
 function Test-MhEmbeddedResources {
 [CmdletBinding(PositionalBinding = $false)]
-param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$RuntimeExe, [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$RuntimeSha256, [Parameter(Mandatory)][string]$RuntimeLicense, [Parameter(Mandatory)][string]$UiHtml, [Parameter(Mandatory)][string]$WebLicense, [Parameter(Mandatory)][string]$WebNotice)
+param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$RuntimeExe, [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$RuntimeSha256, [Parameter(Mandatory)][string]$RuntimeLicense, [Parameter(Mandatory)][string]$UiHtml, [Parameter(Mandatory)][string]$WebLicense, [Parameter(Mandatory)][string]$WebNotice, [string]$IconIco)
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $native = $null
 foreach ($assembly in [AppDomain]::CurrentDomain.GetAssemblies()) {
@@ -185,6 +194,42 @@ try {
         if ($embedded -ceq $source) { Write-Output "resource $($c.Id) ($($c.Name)) ok sha256=$embedded" }
         else { $failed++; Write-Output "resource $($c.Id) ($($c.Name)) MISMATCH embedded=$embedded source=$source" }
     }
+    $iconInfo = $native::FindResourceW($module, [IntPtr]::new(1), [IntPtr]::new(14))
+    if ($iconInfo -eq [IntPtr]::Zero) { throw 'RT_GROUP_ICON resource 1 (app icon) was not found.' }
+    $iconSize = [int]$native::SizeofResource($module, $iconInfo)
+    if ($iconSize -le 6) { throw 'RT_GROUP_ICON resource 1 (app icon) is malformed (too small).' }
+    $iconPtr = $native::LockResource($native::LoadResource($module, $iconInfo))
+    if ($iconPtr -eq [IntPtr]::Zero) { throw 'RT_GROUP_ICON resource 1 (app icon) could not be read.' }
+    $groupBytes = [byte[]]::new($iconSize); [Runtime.InteropServices.Marshal]::Copy($iconPtr, $groupBytes, 0, $iconSize)
+    $groupCount = [BitConverter]::ToUInt16($groupBytes, 4)
+    if ($groupCount -eq 0 -or $iconSize -ne 6 + 14 * $groupCount) { throw "RT_GROUP_ICON resource 1 is malformed (size $iconSize, frames $groupCount)." }
+    if (!$IconIco) { $IconIco = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../launcher/client/assets/molehero.ico')) }
+    if (!(Test-Path -LiteralPath $IconIco -PathType Leaf)) { throw "Source icon not found: $IconIco" }
+    $icoBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $IconIco).Path)
+    if ($icoBytes.Length -lt 6) { throw "Source icon $IconIco is malformed (too small)." }
+    $srcCount = [BitConverter]::ToUInt16($icoBytes, 4)
+    if ($srcCount -ne $groupCount) { throw "RT_GROUP_ICON frame count $groupCount does not match source icon frame count $srcCount." }
+    $iconFailed = 0
+    for ($i = 0; $i -lt $groupCount; $i++) {
+        $nId = [BitConverter]::ToUInt16($groupBytes, 6 + 14 * $i + 12)
+        $srcEntry = 6 + 16 * $i
+        $srcBytes = [BitConverter]::ToUInt32($icoBytes, $srcEntry + 8)
+        $srcOffset = [BitConverter]::ToUInt32($icoBytes, $srcEntry + 12)
+        if ($srcBytes -eq 0 -or $srcOffset + $srcBytes -gt $icoBytes.Length) { throw "Source icon frame $i is malformed (offset $srcOffset, bytes $srcBytes)." }
+        $srcFrame = [byte[]]::new([int]$srcBytes); [Array]::Copy($icoBytes, [int]$srcOffset, $srcFrame, 0, [int]$srcBytes)
+        $sourceFrameSha = [BitConverter]::ToString($sha.ComputeHash($srcFrame)).Replace('-', '').ToLowerInvariant()
+        $frameInfo = $native::FindResourceW($module, [IntPtr]::new($nId), [IntPtr]::new(3))
+        if ($frameInfo -eq [IntPtr]::Zero) { $iconFailed++; Write-Output "resource RT_ICON $nId (icon frame $i) MISSING"; continue }
+        $frameSize = [int]$native::SizeofResource($module, $frameInfo)
+        $framePtr = $native::LockResource($native::LoadResource($module, $frameInfo))
+        if ($frameSize -le 0 -or $framePtr -eq [IntPtr]::Zero) { $iconFailed++; Write-Output "resource RT_ICON $nId (icon frame $i) unreadable"; continue }
+        $frameBytes = [byte[]]::new($frameSize); [Runtime.InteropServices.Marshal]::Copy($framePtr, $frameBytes, 0, $frameSize)
+        $embeddedFrameSha = [BitConverter]::ToString($sha.ComputeHash($frameBytes)).Replace('-', '').ToLowerInvariant()
+        if ($embeddedFrameSha -ceq $sourceFrameSha) { Write-Output "resource RT_ICON $nId (icon frame $i) ok sha256=$embeddedFrameSha" }
+        else { $iconFailed++; Write-Output "resource RT_ICON $nId (icon frame $i) MISMATCH embedded=$embeddedFrameSha source=$sourceFrameSha" }
+    }
+    if ($iconFailed -ne 0) { throw "$iconFailed icon frame(s) did not match the source icon." }
+    Write-Output "resource RT_GROUP_ICON 1 (app icon) ok frames=$groupCount bytes=$iconSize"
     if ($failed -ne 0) { throw "$failed embedded resource(s) did not match their inputs." }
     Write-Output 'all embedded resources match their inputs'
 } finally { $sha.Dispose(); [void]$native::FreeLibrary($module) }

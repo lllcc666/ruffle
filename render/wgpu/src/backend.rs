@@ -682,6 +682,15 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         })
     }
 
+    fn set_background_memory_mode(&mut self, enabled: bool) {
+        self.texture_pool.set_background_mode(enabled);
+        self.offscreen_texture_pool.set_background_mode(enabled);
+        self.offscreen_buffer_pool.set_background_mode(enabled);
+        self.descriptors.deferred_destroys.set_background_mode(enabled);
+        self.descriptors.deferred_destroy_buffers.set_background_mode(enabled);
+        tracing::info!("background memory mode: enabled={enabled}");
+    }
+
     fn take_submit_cpu_us(&mut self) -> u64 {
         crate::take_submit_cpu_us(&self.submit_cpu_us)
     }

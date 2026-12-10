@@ -1,5 +1,6 @@
 #include "../shell_multiclients.h"
 #include "../shell_avatar.h"
+#include "../shell_bgstate.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -66,7 +68,7 @@ struct TestClient {
         const DWORD tmo = timeoutMs;
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tmo), sizeof(tmo));
         std::vector<char> buf(65536);
-        while (true) {
+        for (;;) {
             size_t used = 0;
             const ParseResult pr = TryParsePacket(reinterpret_cast<const uint8_t*>(rx.data()), rx.size(), out, used);
             if (pr == ParseResult::Ok) { std::cout << "  [diag] recv cmd=" << out.cmd << " pid=" << out.pid << " len=" << out.payload.size() << "\n"; rx.erase(0, used); return true; }
@@ -269,10 +271,10 @@ int main() {
 
         server.SetClientActiveState(b.mappedPid, true);
         CHECK(a.RecvUntil(pkt, kCmdDeactivate), "A receives DEACTIVATE");
-        CHECK(b.RecvUntil(pkt, kCmdActivate), "B receives ACTIVATE");
+        CHECK(!b.RecvPacket(pkt, 400), "B ACTIVATE deduped (already active, no flood)");
         server.SetClientActiveState(b.mappedPid, false);
         CHECK(a.RecvUntil(pkt, kCmdActivate), "A receives ACTIVATE on restore");
-        CHECK(b.RecvUntil(pkt, kCmdActivate), "B receives ACTIVATE on restore");
+        CHECK(!b.RecvPacket(pkt, 400), "B ACTIVATE deduped on restore (only frozen windows wake)");
 
         b.Close();
         CHECK(a.RecvUntil(pkt, kCmdRemoveClosedClient) && pkt.payload.size() == 4 &&
@@ -287,6 +289,440 @@ int main() {
         a.Close();
         server.Stop();
         CHECK(!server.Listening(), "server stopped");
+    }
+
+    // --- 124/125 structured parse (diagnostic only, wire passthrough unchanged) ---
+    {
+        std::vector<uint8_t> crystal(12, 0);
+        auto put32 = [&](size_t off, uint32_t v) { crystal[off] = v & 0xFF; crystal[off + 1] = (v >> 8) & 0xFF; crystal[off + 2] = (v >> 16) & 0xFF; crystal[off + 3] = (v >> 24) & 0xFF; };
+        put32(0, 2001); put32(4, 9001); crystal[8] = 1; crystal[9] = 2; crystal[10] = 3; crystal[11] = 4;
+        CrystalSyncInfo ci;
+        CHECK(TryParseCrystalSync(crystal, ci) && ci.teamId == 2001 && ci.crystalId == 9001 && ci.wind == 1 && ci.earth == 2 && ci.water == 3 && ci.fire == 4, "124 structured parse 12B team/crystal/attr");
+        const auto ciOpt = TryParseCrystalSync(crystal);
+        CHECK(ciOpt && ciOpt->crystalId == 9001, "124 structured parse optional");
+        const std::vector<uint8_t> shortCrystal(11, 0);
+        CrystalSyncInfo ci2;
+        CHECK(!TryParseCrystalSync(shortCrystal, ci2) && !TryParseCrystalSync(shortCrystal), "124 structured parse rejects 11B");
+        std::vector<uint8_t> card(8, 0);
+        auto put32c = [&](size_t off, uint32_t v) { card[off] = v & 0xFF; card[off + 1] = (v >> 8) & 0xFF; card[off + 2] = (v >> 16) & 0xFF; card[off + 3] = (v >> 24) & 0xFF; };
+        put32c(0, 2001); put32c(4, 777);
+        ChangeCardSyncInfo ki;
+        CHECK(TryParseChangeCardSync(card, ki) && ki.teamId == 2001 && ki.cardId == 777 && !ki.isCancel, "125 structured parse 8B team/card");
+        put32c(4, kChangeBodyCardCancelId);
+        CHECK(TryParseChangeCardSync(card, ki) && ki.isCancel, "125 CANCEL=100 recognized");
+        const std::vector<uint8_t> shortCard(7, 0);
+        CHECK(!TryParseChangeCardSync(shortCard, ki) && !TryParseChangeCardSync(shortCard), "125 structured parse rejects 7B");
+        const volatile int v118 = kCmdSetPanelToLeft, v126 = kCmdSaveSharedObjects, v127 = kCmdGetSharedObjects;
+        const volatile int v128 = kCmdSaveSingleSharedObject, v129 = kCmdRemoveSingleSharedObject, v130 = kCmdSetQuickLoginServerId;
+        const volatile uint32_t vCancel = kChangeBodyCardCancelId;
+        CHECK(v118 == 118 && v126 == 126 && v127 == 127 && v128 == 128 && v129 == 129 && v130 == 130 && vCancel == 100, "command constants 118/126-130/CANCEL=100");
+    }
+
+    // --- sync events / host triggers / bgCpuSave dedupe+wake / log desensitization ---
+    {
+        const fs::path logDir = fs::temp_directory_path() / "mh-multiclients-test2";
+        std::error_code ec;
+        fs::remove_all(logDir, ec);
+        fs::create_directories(logDir, ec);
+        const fs::path logPath = logDir / "multiclients.log";
+        { std::ofstream pre(logPath, std::ios::binary | std::ios::trunc); pre << std::string(2 * 1024 * 1024 + 1, 'x'); }
+        MultiClientsServer server2;
+        server2.SetLogPath(logPath);
+        std::mutex evMutex;
+        std::vector<SyncEvent> events;
+        server2.SetSyncEventCallback([&](const SyncEvent& ev) {
+            std::lock_guard<std::mutex> lock(evMutex);
+            events.push_back(ev);
+        });
+        auto markEvents = [&]() {
+            std::lock_guard<std::mutex> lock(evMutex);
+            return events.size();
+        };
+        auto waitEventFrom = [&](size_t from, SyncKind kind, bool allowed, bool hostTriggered, DWORD timeoutMs) -> SyncEvent {
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            while (GetTickCount64() < deadline) {
+                {
+                    std::lock_guard<std::mutex> lock(evMutex);
+                    for (size_t i = from; i < events.size(); ++i) {
+                        const SyncEvent& ev = events[i];
+                        if (ev.kind == kind && ev.allowed == allowed && ev.hostTriggered == hostTriggered) return ev;
+                    }
+                }
+                Sleep(10);
+            }
+            return SyncEvent{};
+        };
+        auto crystalPayload = [](uint32_t teamId, uint32_t crystalId, uint8_t w, uint8_t e, uint8_t wa, uint8_t f) {
+            std::string p;
+            AppendU32LE(p, teamId); AppendU32LE(p, crystalId);
+            p.push_back(static_cast<char>(w)); p.push_back(static_cast<char>(e)); p.push_back(static_cast<char>(wa)); p.push_back(static_cast<char>(f));
+            return p;
+        };
+        auto cardPayload = [](uint32_t teamId, uint32_t cardId) {
+            std::string p;
+            AppendU32LE(p, teamId); AppendU32LE(p, cardId);
+            return p;
+        };
+        std::string err2;
+        CHECK(server2.Start("127.0.0.1", 0, err2), "server2 starts");
+        const uint16_t port2 = server2.BoundPort();
+        Packet pkt;
+        auto handshake = [&](TestClient& tc, const char* name) {
+            Packet p;
+            const bool ok = tc.Connect(port2) && tc.SendPacket(0, kCmdGetPid, "") && tc.RecvPacket(p) && tc.RecvPacket(p) && p.cmd == kCmdGetPid;
+            tc.mappedPid = p.pid;
+            CHECK(ok && tc.mappedPid != 0, name);
+        };
+        auto drainQuiet = [&](TestClient& tc) {
+            Packet p;
+            while (tc.RecvPacket(p, 150)) {}
+        };
+        TestClient c, d, e;
+        handshake(c, "C handshake");
+        handshake(d, "D handshake");
+        CHECK(c.mappedPid != d.mappedPid, "C/D distinct pids");
+        CHECK(fs::exists(fs::path(logPath.string() + ".prev")), "multiclients.log rotation keeps .prev over 2MiB");
+        const std::string infoC1 = UserInfoPayload(c.mappedPid, 2001, "GammaSecretNick", 50, 1, 0xAABBCCDD, 1);
+        CHECK(c.SendPacket(c.mappedPid, kCmdSendUserInfo, infoC1), "C sends userinfo loginState=1");
+        CHECK(c.RecvUntil(pkt, kCmdGetUserInfoList), "C drains userinfo broadcast");
+        const std::string infoD0 = UserInfoPayload(d.mappedPid, 2002, "DeltaSecretNick", 60, 2, 0x11223344, 0);
+        CHECK(d.SendPacket(d.mappedPid, kCmdSendUserInfo, infoD0), "D sends userinfo loginState=0");
+        CHECK(d.RecvUntil(pkt, kCmdGetUserInfoList), "D drains userinfo broadcast");
+
+        const std::string cry1 = crystalPayload(2001, 9001, 1, 2, 3, 4);
+        size_t mark = markEvents();
+        CHECK(c.SendPacket(c.mappedPid, kCmdTeamChangeAttr, cry1), "C sends 124 structured");
+        CHECK(d.RecvUntil(pkt, kCmdTeamChangeAttr) && pkt.payload == cry1, "D receives 124 verbatim");
+        {
+            SyncEvent ev = waitEventFrom(mark, SyncKind::Crystal, true, false, 3000);
+            CHECK(ev.deliveredCount == 1 && ev.notEnteredMapCount == 1 && ev.itemId == 9001 && ev.wind == 1 && ev.fire == 4, "124 event notEnteredMapCount=1 when peer loginState=0");
+        }
+        {
+            const ServerSnapshot s2 = server2.GetSnapshot();
+            CHECK(s2.syncCrystalForwarded >= 1 && s2.hasLastCrystal && s2.enteredMapCount == 1, "snapshot crystal forwarded/cache/enteredMap=1");
+        }
+
+        server2.SetSyncOptions(false, true);
+        const std::string cry2 = crystalPayload(2001, 9002, 5, 6, 7, 8);
+        mark = markEvents();
+        { Packet drain; while (d.RecvPacket(drain, 150)) {} }
+        CHECK(c.SendPacket(c.mappedPid, kCmdTeamChangeAttr, cry2), "C sends 124 (sync off)");
+        CHECK(!d.RecvPacket(pkt, 400), "124 blocked when syncCrystal off");
+        {
+            SyncEvent ev = waitEventFrom(mark, SyncKind::Crystal, false, false, 3000);
+            CHECK(!ev.allowed && ev.totalPeers == 1, "124 blocked event reported");
+        }
+        CHECK(server2.GetSnapshot().syncCrystalBlocked >= 1, "snapshot crystal blocked counter");
+        server2.SetSyncOptions(true, true);
+
+        const std::string infoD1 = UserInfoPayload(d.mappedPid, 2002, "DeltaSecretNick", 60, 2, 0x11223344, 1);
+        CHECK(d.SendPacket(d.mappedPid, kCmdSendUserInfo, infoD1), "D sends userinfo loginState=1");
+        CHECK(d.RecvUntil(pkt, kCmdGetUserInfoList), "D drains userinfo broadcast 2");
+        CHECK(server2.GetSnapshot().enteredMapCount == 2, "snapshot enteredMapCount=2 after D enters map");
+        const std::string cry3 = crystalPayload(2001, 9003, 9, 10, 11, 12);
+        mark = markEvents();
+        CHECK(c.SendPacket(c.mappedPid, kCmdTeamChangeAttr, cry3), "C sends 124 structured third");
+        CHECK(d.RecvUntil(pkt, kCmdTeamChangeAttr) && pkt.payload == cry3, "D receives third 124 verbatim");
+        {
+            SyncEvent ev = waitEventFrom(mark, SyncKind::Crystal, true, false, 3000);
+            CHECK(ev.deliveredCount == 1 && ev.notEnteredMapCount == 0 && ev.itemId == 9003, "124 event notEnteredMapCount=0 when peer entered map");
+        }
+        {
+            const std::string shortCry = cry3.substr(0, 11);
+            CHECK(c.SendPacket(c.mappedPid, kCmdTeamChangeAttr, shortCry), "C sends 11B crystal payload");
+            CHECK(d.RecvUntil(pkt, kCmdTeamChangeAttr) && pkt.payload == shortCry, "11B crystal payload still forwarded verbatim");
+        }
+
+        const std::string card1 = cardPayload(2001, 777);
+        mark = markEvents();
+        CHECK(c.SendPacket(c.mappedPid, kCmdTeamUseChangeCard, card1), "C sends 125 structured");
+        CHECK(d.RecvUntil(pkt, kCmdTeamUseChangeCard) && pkt.payload == card1, "D receives 125 verbatim 8B");
+        {
+            SyncEvent ev = waitEventFrom(mark, SyncKind::ChangeCard, true, false, 3000);
+            CHECK(ev.itemId == 777 && !ev.isCancel && ev.deliveredCount == 1, "125 event cardId/cancel=false");
+        }
+
+        {
+            const TriggerResult cancel = server2.TriggerCancelChangeCard(c.mappedPid);
+            CHECK(cancel.ok && cancel.delivered == 1 && cancel.sent == 1, "TriggerCancelChangeCard delivered");
+            CHECK(d.RecvUntil(pkt, kCmdTeamUseChangeCard) && pkt.payload.size() == 8 &&
+                  ReadU32LE(reinterpret_cast<const uint8_t*>(pkt.payload.data())) == 2001 &&
+                  ReadU32LE(reinterpret_cast<const uint8_t*>(pkt.payload.data() + 4)) == 100, "cancel payload is teamID+100");
+            const TriggerResult rsCancel = server2.TriggerResyncLastChangeCard(c.mappedPid);
+            CHECK(rsCancel.ok && rsCancel.delivered == 1, "resync after cancel ok");
+            CHECK(d.RecvUntil(pkt, kCmdTeamUseChangeCard) && pkt.payload.size() == 8 &&
+                  ReadU32LE(reinterpret_cast<const uint8_t*>(pkt.payload.data() + 4)) == 100, "resync after cancel replays CANCEL(100) not old card");
+            CHECK(c.SendPacket(c.mappedPid, kCmdTeamUseChangeCard, card1) && d.RecvUntil(pkt, kCmdTeamUseChangeCard) && pkt.payload == card1, "C resends card 777 to restore cache");
+        }
+        handshake(e, "E handshake");
+        {
+            const TriggerResult rej = server2.TriggerCancelChangeCard(e.mappedPid);
+            CHECK(!rej.ok && rej.delivered == 0, "TriggerCancelChangeCard rejects not-logged window");
+        }
+        e.Close();
+
+        d.Close();
+        {
+            const ULONGLONG deadline = GetTickCount64() + 3000;
+            bool dropped = false;
+            while (GetTickCount64() < deadline) {
+                const ServerSnapshot s3 = server2.GetSnapshot();
+                dropped = true;
+                for (const auto& cl : s3.clients) if (cl.pid == d.mappedPid) dropped = false;
+                if (dropped) break;
+                Sleep(20);
+            }
+            CHECK(dropped, "server drops closed D");
+        }
+        TestClient f;
+        handshake(f, "F handshake");
+        const std::string infoF = UserInfoPayload(f.mappedPid, 2003, "FoxtrotSecretNick", 40, 3, 0x01020304, 1);
+        CHECK(f.SendPacket(f.mappedPid, kCmdSendUserInfo, infoF), "F sends userinfo");
+        CHECK(f.RecvUntil(pkt, kCmdGetUserInfoList), "F drains userinfo broadcast");
+        {
+            const TriggerResult rs = server2.TriggerResyncLastCrystal(c.mappedPid);
+            CHECK(rs.ok && rs.delivered >= 1, "TriggerResyncLastCrystal ok");
+            CHECK(f.RecvUntil(pkt, kCmdTeamChangeAttr) && pkt.payload == cry3, "resync crystal replays latest cached payload verbatim");
+        }
+        {
+            const TriggerResult rs = server2.TriggerResyncLastChangeCard(c.mappedPid);
+            CHECK(rs.ok && rs.delivered >= 1, "TriggerResyncLastChangeCard ok");
+            CHECK(f.RecvUntil(pkt, kCmdTeamUseChangeCard) && pkt.payload == card1, "resync change card replays cached 777 payload");
+        }
+
+        {
+            MultiClientsServer server3;
+            const TriggerResult rs1 = server3.TriggerResyncLastCrystal(12345);
+            CHECK(!rs1.ok && rs1.message.find("尚未记录") != std::string::npos, "resync crystal without cache rejected with hint");
+            const TriggerResult rs2 = server3.TriggerResyncLastChangeCard(12345);
+            CHECK(!rs2.ok && rs2.message.find("尚未记录") != std::string::npos, "resync change card without cache rejected with hint");
+            const TriggerResult cc = server3.TriggerCancelChangeCard(12345);
+            CHECK(!cc.ok, "cancel change card unknown window rejected");
+        }
+        {
+            MultiClientsServer server4;
+            std::string err4;
+            CHECK(server4.Start("127.0.0.1", 0, err4), "server4 starts");
+            const uint16_t taken = server4.BoundPort();
+            MultiClientsServer server5;
+            std::string err5;
+            CHECK(!server5.Start("127.0.0.1", taken, err5), "server5 bind conflict fails while server4 listening");
+            server4.Stop();
+            CHECK(server5.Start("127.0.0.1", taken, err5), "server5 bind succeeds after server4 stops");
+            server5.Stop();
+            CHECK(server4.Start("127.0.0.1", 0, err4), "server4 restart after stop succeeds");
+            server4.Stop();
+        }
+
+        drainQuiet(c);
+        drainQuiet(f);
+        server2.SetClientActiveState(f.mappedPid, true);
+        CHECK(c.RecvUntil(pkt, kCmdDeactivate), "C deactivated when F active");
+        CHECK(!f.RecvPacket(pkt, 400), "F ACTIVATE deduped (already active)");
+        server2.SetClientActiveState(f.mappedPid, true);
+        CHECK(!c.RecvPacket(pkt, 400), "repeat SetClientActiveState does not flood C with 113");
+        CHECK(c.SendPacket(c.mappedPid, kCmdRestoredFromDeactivate, ""), "C sends 114 restored");
+        Sleep(300);
+        server2.SetClientActiveState(c.mappedPid, true);
+        CHECK(!c.RecvPacket(pkt, 400), "114 cleared frozen flag: no redundant 112 to C");
+        CHECK(f.RecvUntil(pkt, kCmdDeactivate), "F deactivated when C active again");
+        server2.SetClientActiveState(f.mappedPid, true);
+        CHECK(c.RecvUntil(pkt, kCmdDeactivate), "C frozen again when F active");
+        f.Close();
+        {
+            const ULONGLONG deadline = GetTickCount64() + 3000;
+            bool sole = false;
+            while (GetTickCount64() < deadline) {
+                const ServerSnapshot s4 = server2.GetSnapshot();
+                sole = s4.clients.size() == 1 && s4.clients[0].pid == c.mappedPid;
+                if (sole) break;
+                Sleep(20);
+            }
+            CHECK(sole, "only C remains after F closes");
+        }
+        CHECK(c.RecvUntil(pkt, kCmdActivate), "sole remaining C auto-woken by peer disconnect alone (112)");
+        server2.SetClientActiveState(c.mappedPid, true);
+        CHECK(!c.RecvPacket(pkt, 400), "manual wake after auto-wake deduped (no second 112)");
+
+        c.Close();
+        server2.Stop();
+        {
+            std::ifstream in(logPath, std::ios::binary);
+            const std::string logText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(logText.find("event=sync124") != std::string::npos && logText.find("event=sync125") != std::string::npos, "log records 124/125");
+            CHECK(logText.find("loginState=1") != std::string::npos && logText.find("loginState=0") != std::string::npos, "log records loginState values");
+            CHECK(logText.find("event=cmd114") != std::string::npos, "log records 114");
+            CHECK(logText.find("GammaSecretNick") == std::string::npos && logText.find("DeltaSecretNick") == std::string::npos && logText.find("FoxtrotSecretNick") == std::string::npos, "log does not leak nicks");
+            CHECK(logText.find("userID=2001") == std::string::npos && logText.find("teamId=2001") == std::string::npos, "log does not leak userID/teamId");
+            CHECK(logText.find("cardId=777") != std::string::npos && logText.find("crystalId=9003") != std::string::npos, "log records crystalId/cardId diagnostics");
+        }
+        fs::remove_all(logDir, ec);
+    }
+
+    // --- shell_bgstate pure state machine ---
+    {
+        using namespace shell_bgstate;
+        auto applyPrio = [](BgSyncState& st, BgPriorityAction p) {
+            if (p == BgPriorityAction::SetLow) st.memPriorityLow = true;
+            else if (p == BgPriorityAction::SetNormal) st.memPriorityLow = false;
+        };
+        const BgSessionInput full{true, 2, false, true, false};
+        CHECK(ComputeWantBackground(full), "bg want: all conditions -> background");
+        BgSessionInput one = full; one.optBgCpuSave = false;
+        CHECK(!ComputeWantBackground(one), "bg want: option off -> foreground");
+        one = full; one.liveCount = 1;
+        CHECK(!ComputeWantBackground(one), "bg want: single live -> foreground");
+        one = full; one.isActive = true;
+        CHECK(!ComputeWantBackground(one), "bg want: active -> foreground");
+        one = full; one.hasProcess = false;
+        CHECK(!ComputeWantBackground(one), "bg want: no process -> foreground");
+        one = full; one.stopping = true;
+        CHECK(!ComputeWantBackground(one), "bg want: stopping -> foreground");
+        const volatile int bgBudget = kBgReconcileMaxRetries;
+        CHECK(bgBudget == 12, "bg reconcile budget is 12 ticks (3s)");
+
+        // Suspend: message first, LOW priority only after the ack.
+        BgSyncState st;
+        BgSyncPlan plan = PlanBgSync(st, true, true, false);
+        CHECK(plan.msg == BgMessageAction::SendSuspend && plan.prio == BgPriorityAction::Keep && !st.memPriorityLow, "bg suspend: first plan sends, LOW deferred");
+        RecordBgPostResult(st, true, true, false);
+        CHECK(!st.confirmed && st.lastSentValid && st.lastSentBg, "bg suspend: post records send, not confirmation");
+        BgAckResult ack = ApplyBgAck(st, true);
+        applyPrio(st, ack.prio);
+        CHECK(ack.confirmedChanged && ack.prio == BgPriorityAction::SetLow && st.memPriorityLow && !ack.needImmediateResend, "bg suspend: ack(bg) applies LOW");
+        CHECK(!st.NeedsReconcile(), "bg suspend: aligned after ack");
+        plan = PlanBgSync(st, true, true, false);
+        CHECK(plan.msg == BgMessageAction::None && plan.prio == BgPriorityAction::Keep, "bg suspend: steady state sends nothing");
+
+        // Wake: priority releases immediately, ack aligns.
+        plan = PlanBgSync(st, false, true, false);
+        applyPrio(st, plan.prio);
+        CHECK(plan.prio == BgPriorityAction::SetNormal && plan.msg == BgMessageAction::SendWake && !st.memPriorityLow, "bg wake: NORMAL immediately + SendWake");
+        RecordBgPostResult(st, false, true, false);
+        ack = ApplyBgAck(st, false);
+        CHECK(ack.confirmedChanged && ack.prio == BgPriorityAction::Keep && !st.NeedsReconcile(), "bg wake: ack(fg) aligns without extra priority action");
+
+        // Wake post failure never clears confirmed; retry tick resends.
+        BgSyncState w;
+        w.desired = true; w.confirmed = true; w.lastSentValid = true; w.lastSentBg = true; w.memPriorityLow = true;
+        plan = PlanBgSync(w, false, true, false);
+        CHECK(plan.msg == BgMessageAction::SendWake, "bg wake-fail: initial wake planned");
+        RecordBgPostResult(w, false, false, false);
+        CHECK(w.confirmed && w.lastSentBg && w.NeedsReconcile(), "bg wake-fail: confirmed/lastSent untouched, still needs reconcile");
+        plan = PlanBgSync(w, false, true, true);
+        CHECK(plan.msg == BgMessageAction::SendWake, "bg wake-fail: retry tick resends wake");
+        RecordBgPostResult(w, false, true, true);
+        ack = ApplyBgAck(w, false);
+        CHECK(ack.confirmedChanged && !w.confirmed && !w.NeedsReconcile(), "bg wake-fail: converges on ack");
+
+        // No valid child on a retry tick: nothing sent, bounded retry spent.
+        BgSyncState n;
+        n.desired = true;
+        plan = PlanBgSync(n, true, false, true);
+        CHECK(plan.msg == BgMessageAction::None && n.retryCount == 1 && n.NeedsReconcile(), "bg no-child: retry tick spends one retry, no send");
+
+        // Suspend post failure: LOW not applied early, send not recorded.
+        BgSyncState sf;
+        plan = PlanBgSync(sf, true, true, false);
+        RecordBgPostResult(sf, true, false, false);
+        CHECK(!sf.memPriorityLow && !sf.lastSentValid && sf.NeedsReconcile(), "bg suspend-fail: LOW not applied, send not recorded");
+
+        // Late ack(bg) after desired flipped back to foreground.
+        BgSyncState late;
+        late.desired = false; late.confirmed = true; late.lastSentValid = true; late.lastSentBg = false;
+        ack = ApplyBgAck(late, true);
+        CHECK(!ack.confirmedChanged && ack.needImmediateResend && ack.prio == BgPriorityAction::Keep && !late.memPriorityLow, "bg late-ack: no LOW set, immediate resend requested");
+        late.lastSentValid = false; // host forgets the stale send before corrective push
+        plan = PlanBgSync(late, false, true, false);
+        CHECK(plan.msg == BgMessageAction::SendWake, "bg late-ack: corrective wake emitted");
+
+        // Retry cap bounds the loop; Reset restores defaults.
+        BgSyncState cap;
+        cap.desired = true;
+        for (int i = 0; i < kBgReconcileMaxRetries + 3; ++i) (void)PlanBgSync(cap, true, false, true);
+        CHECK(cap.retryCount == kBgReconcileMaxRetries && !cap.NeedsReconcile(), "bg retry cap: bounded, NeedsReconcile false at cap");
+        cap.Reset();
+        CHECK(!cap.desired && !cap.confirmed && !cap.lastSentValid && cap.retryCount == 0 && !cap.NeedsReconcile(), "bg reset: defaults restored");
+    }
+
+    // --- bgstate protocol hardening: dual-key pid match, cmd103 resolution, 115/116 ---
+    {
+        const fs::path logDir3 = fs::temp_directory_path() / "mh-multiclients-test3";
+        std::error_code ec3;
+        fs::remove_all(logDir3, ec3);
+        fs::create_directories(logDir3, ec3);
+        MultiClientsServer server3;
+        server3.SetLogPath(logDir3 / "multiclients.log");
+        std::string err3;
+        CHECK(server3.Start("127.0.0.1", 0, err3), "server3 starts");
+        const uint16_t port3 = server3.BoundPort();
+        Packet pkt3;
+        auto handshake3 = [&](TestClient& tc, const char* name) {
+            Packet p;
+            const bool ok = tc.Connect(port3) && tc.SendPacket(0, kCmdGetPid, "") && tc.RecvPacket(p) && tc.RecvPacket(p) && p.cmd == kCmdGetPid;
+            tc.mappedPid = p.pid;
+            CHECK(ok && tc.mappedPid != 0, name);
+        };
+        auto drainQuiet3 = [&](TestClient& tc) { Packet p; while (tc.RecvPacket(p, 150)) {} };
+        auto waitAction3 = [&](HostAction::Type type, HostAction& out, DWORD timeoutMs) {
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            while (GetTickCount64() < deadline) {
+                for (const auto& a : server3.DrainHostActions()) {
+                    if (a.type == type) { out = a; return true; }
+                }
+                Sleep(10);
+            }
+            return false;
+        };
+        TestClient g, h;
+        handshake3(g, "G handshake");
+        handshake3(h, "H handshake");
+        const uint32_t hRealPid = 777001; // < kSyntheticPidBase: stands in for a real process pid
+        CHECK(h.SendPacket(h.mappedPid, kCmdSendUserInfo, UserInfoPayload(hRealPid, 3001, "HotelNick", 20, 1, 0, 1)), "H sends userinfo with real-range info.pid");
+        CHECK(h.RecvUntil(pkt3, kCmdGetUserInfoList), "H drains userinfo broadcast");
+        drainQuiet3(g);
+        drainQuiet3(h);
+        // Dual-key: active identified by info.pid while the conn pid is synthetic.
+        server3.SetClientActiveState(hRealPid, true);
+        CHECK(g.RecvUntil(pkt3, kCmdDeactivate), "dual-key match: peer G deactivated when H active via info.pid");
+        drainQuiet3(h);
+        CHECK(!h.RecvPacket(pkt3, 300), "dual-key match: active H not deactivated");
+        // Total mismatch wakes everyone deactivated (G here).
+        server3.SetClientActiveState(555001, true);
+        CHECK(g.RecvUntil(pkt3, kCmdActivate), "total mismatch: deactivated G woken");
+        drainQuiet3(g);
+        drainQuiet3(h);
+        // cmd103 carrying H's conn pid resolves to the real pid via info.pid.
+        std::string p103;
+        AppendU32LE(p103, h.mappedPid);
+        CHECK(g.SendPacket(g.mappedPid, kCmdChangeClientWindow, p103), "G sends cmd103 target=H conn pid");
+        {
+            HostAction a;
+            const bool got = waitAction3(HostAction::Type::ChangeWindow, a, 3000);
+            CHECK(got && a.targetPid == hRealPid, "cmd103 resolves synthetic target to real info.pid");
+        }
+        // cmd103 short payload falls back to the header pid.
+        CHECK(g.SendPacket(g.mappedPid, kCmdChangeClientWindow, std::string("\x01\x02", 2)), "G sends cmd103 short payload");
+        {
+            HostAction a;
+            const bool got = waitAction3(HostAction::Type::ChangeWindow, a, 3000);
+            CHECK(got && a.targetPid == g.mappedPid, "cmd103 short payload falls back to header pid");
+        }
+        CHECK(g.SendPacket(g.mappedPid, kCmdSwitchToNext, ""), "G sends cmd115");
+        {
+            HostAction a;
+            const bool got = waitAction3(HostAction::Type::SwitchToNext, a, 3000);
+            CHECK(got, "cmd115 yields SwitchToNext action");
+        }
+        CHECK(g.SendPacket(g.mappedPid, kCmdSwitchToLast, ""), "G sends cmd116");
+        {
+            HostAction a;
+            const bool got = waitAction3(HostAction::Type::SwitchToLast, a, 3000);
+            CHECK(got, "cmd116 yields SwitchToLast action");
+        }
+        g.Close();
+        h.Close();
+        server3.Stop();
     }
 
     // --- shell_avatar strip processing ---
@@ -460,6 +896,30 @@ int main() {
             bom << "\xEF\xBB\xBF" << afterRm;
         }
         CHECK(store.GetUsersJson() == afterRm, "UsersJsonStore strips UTF-8 BOM");
+        {
+            const fs::path corruptDir = base / L"corrupt";
+            fs::create_directories(corruptDir, tec);
+            const fs::path corruptPath = corruptDir / L"Users.json";
+            const std::string corruptText = "{not-json,,";
+            { std::ofstream bad(corruptPath, std::ios::binary | std::ios::trunc); bad << corruptText; }
+            shell_users::UsersJsonStore corruptStore;
+            corruptStore.SetPath(corruptPath);
+            CHECK(!corruptStore.SaveUsersJson(full), "UsersJsonStore corrupt existing rejects SaveUsersJson");
+            CHECK(!corruptStore.UpsertSingleUserJson("{\"id\":1001}"), "UsersJsonStore corrupt existing rejects upsert");
+            CHECK(!corruptStore.RemoveSingleUser(1001), "UsersJsonStore corrupt existing rejects remove");
+            {
+                std::ifstream afterBad(corruptPath, std::ios::binary);
+                const std::string kept((std::istreambuf_iterator<char>(afterBad)), std::istreambuf_iterator<char>());
+                CHECK(kept == corruptText, "UsersJsonStore corrupt original preserved");
+            }
+            CHECK(fs::exists(fs::path(corruptPath.wstring() + L".corrupt.bak")), "UsersJsonStore corrupt backup kept");
+            { std::ofstream empty(corruptPath, std::ios::binary | std::ios::trunc); }
+            CHECK(corruptStore.SaveUsersJson(full), "UsersJsonStore empty existing allows save");
+            { std::ofstream emptyArr(corruptPath, std::ios::binary | std::ios::trunc); emptyArr << "[]"; }
+            CHECK(corruptStore.SaveUsersJson(full), "UsersJsonStore empty-array existing allows save");
+            { std::ofstream wsOnly(corruptPath, std::ios::binary | std::ios::trunc); wsOnly << "   \r\n  "; }
+            CHECK(corruptStore.SaveUsersJson(full), "UsersJsonStore whitespace-only existing allows save");
+        }
         MultiClientsServer server2;
         server2.SetUsersJsonPath(usersPath);
         std::string err2;
@@ -505,6 +965,84 @@ int main() {
               fs::exists(primary / L"localhost" / L"other_game.sol", tec),
               "ClearLegacyRuffleLoginSaves removes slot dirs and login sols only");
         fs::remove_all(base, tec);
+    }
+    // --- pendingLeaderPid timeout + WriteLog flush-on-return + sender-disconnect cache cleanup ---
+    {
+        const fs::path tDir = fs::temp_directory_path() / "mh-pending-leader-test";
+        std::error_code tec2;
+        fs::remove_all(tDir, tec2);
+        fs::create_directories(tDir, tec2);
+        const fs::path tLog = tDir / "multiclients.log";
+        MultiClientsServer serverT;
+        serverT.SetLogPath(tLog);
+        serverT.SetPendingLeaderTimeout(std::chrono::milliseconds(50));
+        std::string terr;
+        CHECK(serverT.Start("127.0.0.1", 0, terr), "pending-leader server starts");
+        {
+            std::ifstream in(tLog, std::ios::binary);
+            const std::string startText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(startText.find("event=start") != std::string::npos, "WriteLog flushed to disk by Start return");
+        }
+        const uint16_t tPort = serverT.BoundPort();
+        Packet pkt;
+        auto handshakeT = [&](TestClient& tc, const char* name) {
+            Packet p;
+            const bool ok = tc.Connect(tPort) && tc.SendPacket(0, kCmdGetPid, "") && tc.RecvPacket(p) && tc.RecvPacket(p) && p.cmd == kCmdGetPid;
+            tc.mappedPid = p.pid;
+            CHECK(ok && tc.mappedPid != 0, name);
+        };
+        TestClient leader, member;
+        handshakeT(leader, "pending leader handshake");
+        handshakeT(member, "pending member handshake");
+        CHECK(leader.SendPacket(leader.mappedPid, kCmdSendUserInfo, UserInfoPayload(leader.mappedPid, 3001, "LeaderT", 10, 1, 0x010203, 1)), "leaderT sends userinfo");
+        CHECK(leader.RecvUntil(pkt, kCmdGetUserInfoList), "leaderT drains broadcast");
+        CHECK(member.SendPacket(member.mappedPid, kCmdSendUserInfo, UserInfoPayload(member.mappedPid, 3002, "MemberT", 10, 1, 0x010203, 1)), "memberT sends userinfo");
+        CHECK(member.RecvUntil(pkt, kCmdGetUserInfoList), "memberT drains broadcast");
+        const TriggerResult quick1 = serverT.TriggerQuickTeam(leader.mappedPid);
+        CHECK(quick1.sent == 1, "TriggerQuickTeam(pending) sent=1");
+        CHECK(leader.RecvUntil(pkt, kCmdSignTeam), "leaderT receives SIGN_TEAM (pending)");
+        Sleep(90);
+        { Packet drain; while (member.RecvPacket(drain, 150)) {} }
+        CHECK(leader.SendPacket(leader.mappedPid, kCmdSignTeam, ""), "leaderT confirms SIGN_TEAM late");
+        CHECK(!member.RecvPacket(pkt, 400), "expired pendingLeader does not join team");
+        const TriggerResult quick2 = serverT.TriggerQuickTeam(leader.mappedPid);
+        CHECK(quick2.sent == 1, "TriggerQuickTeam(fresh) sent=1");
+        CHECK(leader.RecvUntil(pkt, kCmdSignTeam), "leaderT receives SIGN_TEAM (fresh)");
+        CHECK(leader.SendPacket(leader.mappedPid, kCmdSignTeam, ""), "leaderT confirms SIGN_TEAM fresh");
+        CHECK(member.RecvUntil(pkt, kCmdJoinTeam), "fresh pendingLeader joins team");
+        const TriggerResult escT = serverT.TriggerFastEscape(leader.mappedPid, false);
+        CHECK(escT.sent == 2, "pending-leader block fast escape sent=2");
+        {
+            std::ifstream in(tLog, std::ios::binary);
+            const std::string logText((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            CHECK(logText.find("event=cmd123") != std::string::npos, "WriteLog flushed by TriggerFastEscape return");
+        }
+        CHECK(leader.RecvUntil(pkt, kCmdFastEscape), "leaderT drains fast escape");
+        CHECK(member.RecvUntil(pkt, kCmdFastEscape), "memberT drains fast escape");
+        {
+            std::string cry;
+            AppendU32LE(cry, 3001); AppendU32LE(cry, 4242);
+            cry.push_back(static_cast<char>(1)); cry.push_back(static_cast<char>(2)); cry.push_back(static_cast<char>(3)); cry.push_back(static_cast<char>(4));
+            CHECK(leader.SendPacket(leader.mappedPid, kCmdTeamChangeAttr, cry), "leaderT sends crystal");
+            CHECK(member.RecvUntil(pkt, kCmdTeamChangeAttr) && pkt.payload == cry, "memberT receives crystal");
+        }
+        leader.Close();
+        {
+            const ULONGLONG deadline = GetTickCount64() + 3000;
+            bool dropped = false;
+            while (GetTickCount64() < deadline) {
+                dropped = true;
+                for (const auto& cl : serverT.GetSnapshot().clients) if (cl.pid == leader.mappedPid) dropped = false;
+                if (dropped) break;
+                Sleep(20);
+            }
+            CHECK(dropped, "server drops closed leaderT");
+        }
+        const TriggerResult rsGone = serverT.TriggerResyncLastCrystal(member.mappedPid);
+        CHECK(!rsGone.ok && rsGone.message.find("尚未记录") != std::string::npos, "sender disconnect clears cached crystal");
+        member.Close();
+        serverT.Stop();
+        fs::remove_all(tDir, tec2);
     }
     std::cout << "passed=" << g_pass << " failed=" << g_fail << "\n";
     WSACleanup();

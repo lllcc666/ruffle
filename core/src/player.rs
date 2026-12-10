@@ -377,6 +377,7 @@ where
     collect_gc_step(arena, 8_000.0).0
 }
 
+
 /// Timings accumulated during ticks until the next render. Categories can overlap.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct SlowFrameBreakdown {
@@ -763,7 +764,7 @@ mod cold_bitmap_cache_frames_tests {
 
 #[cfg(test)]
 mod gc_pacing_tests {
-    use super::{collect_gc_incrementally, next_profile_window, DiagnosticWindow, GcPressure, MemoryLedger, PlayerBuilder, SlowFrameBreakdown};
+    use super::{collect_gc_incrementally, next_profile_window, DiagnosticWindow, FloatDuration, GcPressure, MemoryLedger, PlayerBuilder, RunState, SlowFrameBreakdown};
     use crate::backend::ui::{PrivateVmBreakdown, ProcessMemoryStats};
     use crate::library::EvictionRejectStats;
     use ruffle_render::backend::RenderMemoryStats;
@@ -808,6 +809,37 @@ mod gc_pacing_tests {
         player.maintenance.end_tick();
     }
 
+    #[test]
+    fn background_memory_mode_injects_debt_repaid_by_incremental_gc_and_tick_advances() {
+        let player = PlayerBuilder::new().build();
+        let mut player = player.lock().unwrap();
+        player.set_background_memory_mode(true);
+        assert!(player.background_memory_mode());
+        let debt_before = player.gc_arena.borrow().metrics().allocation_debt();
+        assert!(debt_before > 0.0, "gentle GC debt should be injected");
+        // Idempotent: re-setting the same mode is a no-op.
+        player.set_background_memory_mode(true);
+        assert!(player.background_memory_mode());
+        // The normal tick path keeps advancing frame by frame (no 0-FPS
+        // special tick) and the existing budgeted incremental GC repays
+        // the injected debt across those frames.
+        player.run_state = RunState::Playing;
+        let mut progressed = false;
+        for _ in 0..300 {
+            player.tick(FloatDuration::from_millis(34.0));
+            assert!(!player.maintenance.in_tick);
+            let debt_now = player.gc_arena.borrow().metrics().allocation_debt();
+            if player.gc_cycles > 0 || debt_now < debt_before {
+                progressed = true;
+                break;
+            }
+        }
+        assert!(progressed, "incremental GC should repay injected debt on tick frames");
+        player.set_background_memory_mode(false);
+        assert!(!player.background_memory_mode());
+        player.set_background_memory_mode(false);
+        assert!(!player.background_memory_mode());
+    }
     #[test]
     fn tick_timings_accumulate_until_render() {
         let player = PlayerBuilder::new().build();
@@ -1121,6 +1153,7 @@ pub struct Player {
     last_pressure_gc: Option<Instant>,
     maintenance_next: u8,
     library_sweep_requested: bool,
+    background_memory_mode: bool,
     resource_frame: u64,
     bitmap_budget_bytes: u64,
     cold_resource_frames: u64,
@@ -1405,6 +1438,35 @@ impl Player {
         self.maintenance.end_tick();
     }
 
+    /// Switch renderer/GC/bitmap-cache bounds for host backgrounding.
+    ///
+    /// The frame loop keeps running at the normal rate (no 0-FPS mode):
+    /// entering background forwards the mode to the renderer so idle GPU
+    /// pools drain through ordinary per-frame maintenance, injects one
+    /// gentle GC debt cycle (same formula as `sample_gc_pressure`) that
+    /// the existing budgeted incremental GC repays frame by frame, and
+    /// enables bounded release of effectively-invisible bitmap caches in
+    /// `run_maintenance_step`. Leaving background restores foreground
+    /// bounds exactly. No-op when the mode is unchanged.
+    pub fn set_background_memory_mode(&mut self, enabled: bool) {
+        if self.background_memory_mode == enabled {
+            return;
+        }
+        self.background_memory_mode = enabled;
+        self.renderer.set_background_memory_mode(enabled);
+        if enabled {
+            let arena = self.gc_arena.borrow();
+            if arena.collection_phase() == gc_arena::arena::CollectionPhase::Sleeping {
+                let metrics = arena.metrics();
+                let target = metrics.total_gc_count().max(256) as f64 * 2.0;
+                metrics.adjust_debt((target - metrics.allocation_debt()).max(0.0));
+            }
+        }
+    }
+
+    pub fn background_memory_mode(&self) -> bool {
+        self.background_memory_mode
+    }
     fn accumulate_tick_timing(&mut self, elapsed: Duration, frames: u32) {
         self.frame_update_elapsed += elapsed;
         self.frame_update_count = self.frame_update_count.saturating_add(frames);
@@ -3456,6 +3518,7 @@ impl Player {
                 let max_items = if under_pressure { 64 } else { 16 };
                 let bitmap_cache_max_items = if under_pressure { 16 } else { 8 };
                 let frame = self.resource_frame;
+                let background_memory_mode = self.background_memory_mode;
                 let (shapes, bitmaps, evicted_caches) = self.enter_arena_mut(|mc, root, _player| {
                     let (shapes, bitmaps) = root
                         .library
@@ -3480,7 +3543,15 @@ impl Player {
                             let Some(base) = weak.upgrade(mc) else {
                                 continue;
                             };
-                            match base.evict_cold_bitmap_cache(mc, min_frame) {
+                            let mut result = if background_memory_mode {
+                                base.evict_background_invisible_bitmap_cache(mc)
+                            } else {
+                                crate::display_object::BitmapCacheEvictResult::Keep
+                            };
+                            if result == crate::display_object::BitmapCacheEvictResult::Keep {
+                                result = base.evict_cold_bitmap_cache(mc, min_frame);
+                            }
+                            match result {
                                 crate::display_object::BitmapCacheEvictResult::NoCache => {}
                                 crate::display_object::BitmapCacheEvictResult::Keep => {
                                     root.bitmap_cache_registry.push_back(weak)
@@ -4184,6 +4255,7 @@ impl PlayerBuilder {
                 last_pressure_gc: None,
                 maintenance_next: 0,
                 library_sweep_requested: false,
+                background_memory_mode: false,
                 resource_frame: 0,
                 bitmap_budget_bytes: positive_u64_env("MOLEHERO_BITMAP_BUDGET_MB", 192).saturating_mul(1024 * 1024),
                 cold_resource_frames: positive_u64_env("MOLEHERO_COLD_RESOURCE_FRAMES", 1800),

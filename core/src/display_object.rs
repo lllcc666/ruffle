@@ -893,6 +893,51 @@ impl<'gc> DisplayObjectBase<'gc> {
         }
     }
 
+    /// Background-only release: when this object is effectively invisible
+    /// (itself or an ancestor hidden, with no mask ancestor whose subtree
+    /// renders regardless of visibility, and not a clipping/mask node
+    /// itself) and it holds a non-empty cache built before this frame,
+    /// clear the texture and mark dirty so a later visible render rebuilds
+    /// it losslessly. Returns `Keep` otherwise so the caller can fall back
+    /// to the normal cold-window eviction. Bounded by the caller's scan cap.
+    pub(crate) fn evict_background_invisible_bitmap_cache(
+        &self,
+        _mc: &Mutation<'gc>,
+    ) -> BitmapCacheEvictResult {
+        if self.clip_depth() > 0 {
+            return BitmapCacheEvictResult::Keep;
+        }
+        let mut effectively_invisible = !self.visible();
+        let mut ancestor = self.parent();
+        while let Some(parent_obj) = ancestor {
+            if parent_obj.clip_depth() > 0 && parent_obj.allow_as_mask() {
+                return BitmapCacheEvictResult::Keep;
+            }
+            if !parent_obj.visible() {
+                effectively_invisible = true;
+            }
+            ancestor = parent_obj.parent();
+        }
+        if !effectively_invisible {
+            return BitmapCacheEvictResult::Keep;
+        }
+        let mut cache_ref = self.bitmap_cache_mut();
+        match cache_ref.as_mut() {
+            Some(cache) => {
+                let now = crate::bitmap::bitmap_data::cpu_bitmap_frame();
+                if cache.bitmap.is_none() || cache.last_used_frame >= now {
+                    BitmapCacheEvictResult::Keep
+                } else {
+                    cache.clear();
+                    cache.make_dirty();
+                    cache.tracked = false;
+                    BitmapCacheEvictResult::Evicted
+                }
+            }
+            None => BitmapCacheEvictResult::NoCache,
+        }
+    }
+
     /// Invalidates a cached bitmap, if it exists.
     /// This may only be called once per frame - the first call will return true, regardless of
     /// if there was a cache.

@@ -18,7 +18,7 @@ use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex}
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use swf::GradientSpread;
 pub use wgpu;
@@ -168,6 +168,7 @@ impl Deref for TrackedDeferredTexture {
 #[derive(Debug)]
 pub struct DeferredDestroyQueue<T = TrackedDeferredTexture> {
     frame: AtomicU64,
+    background_mode: AtomicBool,
     retired: Mutex<Vec<RetiredResource<T>>>,
     reusable: Mutex<Vec<ReusableEntry<T>>>,
 }
@@ -176,6 +177,7 @@ impl<T> Default for DeferredDestroyQueue<T> {
     fn default() -> Self {
         Self {
             frame: AtomicU64::new(0),
+            background_mode: AtomicBool::new(false),
             retired: Mutex::new(Vec::new()),
             reusable: Mutex::new(Vec::new()),
         }
@@ -195,6 +197,17 @@ impl<T> DeferredDestroyQueue<T> {
     /// Advances the frame index; called once per submitted frame.
     pub fn advance_frame(&self) -> u64 {
         self.frame.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Background bounds: the reusable-empty pool retains nothing and
+    /// `promote_reusable` evicts every pooled entry (after the usual
+    /// safety delay) for the caller to destroy non-blockingly.
+    pub fn set_background_mode(&self, enabled: bool) {
+        self.background_mode.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn background_mode(&self) -> bool {
+        self.background_mode.load(Ordering::Relaxed)
     }
 
     /// Queues a resource for destruction after the safety delay.
@@ -297,7 +310,10 @@ impl<T> DeferredDestroyQueue<T> {
             }
         }
 
-        while pool.len() > MAX_REUSABLE_EMPTY_TEXTURES || reusable_bytes(&pool) > MAX_REUSABLE_EMPTY_BYTES {
+        let background = self.background_mode.load(Ordering::Relaxed);
+        let max_textures = if background { 0 } else { MAX_REUSABLE_EMPTY_TEXTURES };
+        let max_bytes = if background { 0 } else { MAX_REUSABLE_EMPTY_BYTES };
+        while pool.len() > max_textures || reusable_bytes(&pool) > max_bytes {
             let Some(oldest) = pool
                 .iter()
                 .enumerate()
@@ -313,6 +329,9 @@ impl<T> DeferredDestroyQueue<T> {
 
     /// Takes a pooled empty texture matching `(width, height)` exactly.
     pub fn take_reusable_empty(&self, width: u32, height: u32) -> Option<T> {
+        if self.background_mode.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut pool = self
             .reusable
             .lock()
@@ -864,6 +883,41 @@ mod accounting_tests {
         assert_eq!(queue.take_ready(DEFERRED_DESTROY_FRAMES), vec![2]);
     }
 
+    #[test]
+    fn background_mode_retains_no_reusable_and_evicts_existing_after_delay() {
+        let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();
+        queue.retire_reusable(3, 16, 16, 1024);
+        queue.advance_frame();
+        queue.advance_frame();
+        queue.advance_frame();
+        assert!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES).is_empty());
+        assert_eq!(queue.reusable_len(), 1);
+        // Background: nothing is handed out and the next promotion
+        // evicts the pooled entry for non-blocking destruction.
+        queue.set_background_mode(true);
+        assert!(queue.background_mode());
+        assert_eq!(queue.take_reusable_empty(16, 16), None);
+        assert_eq!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES), vec![3]);
+        assert_eq!(queue.reusable_len(), 0);
+        // New retirements still wait out the safety delay, then evict.
+        queue.retire_reusable(4, 8, 8, 256);
+        queue.advance_frame();
+        queue.advance_frame();
+        assert!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES).is_empty());
+        queue.advance_frame();
+        assert_eq!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES), vec![4]);
+        assert_eq!(queue.reusable_len(), 0);
+        // Foreground restores retention and reuse.
+        queue.set_background_mode(false);
+        assert!(!queue.background_mode());
+        queue.retire_reusable(5, 8, 8, 256);
+        queue.advance_frame();
+        queue.advance_frame();
+        queue.advance_frame();
+        assert!(queue.promote_reusable(DEFERRED_DESTROY_FRAMES).is_empty());
+        assert_eq!(queue.reusable_len(), 1);
+        assert_eq!(queue.take_reusable_empty(8, 8), Some(5));
+    }
     #[test]
     fn reusable_empty_waits_three_frames_and_matches_size() {
         let queue: DeferredDestroyQueue<u32> = DeferredDestroyQueue::new();

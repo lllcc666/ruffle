@@ -136,7 +136,7 @@ inline bool ScanValue(const std::string& s, size_t& i, int depth) {
         ++i;
         SkipWs(s, i);
         if (i < s.size() && s[i] == '}') { ++i; return true; }
-        while (true) {
+        for (;;) {
             SkipWs(s, i);
             if (!ScanString(s, i)) return false;
             SkipWs(s, i);
@@ -153,7 +153,7 @@ inline bool ScanValue(const std::string& s, size_t& i, int depth) {
         ++i;
         SkipWs(s, i);
         if (i < s.size() && s[i] == ']') { ++i; return true; }
-        while (true) {
+        for (;;) {
             if (!ScanValue(s, i, depth + 1)) return false;
             SkipWs(s, i);
             if (i < s.size() && s[i] == ',') { ++i; continue; }
@@ -179,7 +179,7 @@ inline bool ParseTopArray(const std::string& s, std::vector<std::pair<size_t, si
         SkipWs(s, i);
         return i == s.size();
     }
-    while (true) {
+    for (;;) {
         SkipWs(s, i);
         const size_t b = i;
         if (!ScanValue(s, i, 0)) return false;
@@ -220,7 +220,7 @@ inline bool TopMembers(const std::string& obj, std::vector<Member>& out) {
     ++i;
     SkipWs(obj, i);
     if (i < obj.size() && obj[i] == '}') return true;
-    while (true) {
+    for (;;) {
         SkipWs(obj, i);
         const size_t ks = i;
         if (!ScanString(obj, i)) return false;
@@ -318,6 +318,7 @@ public:
         if (path_.empty()) return false;
         const std::string text = detail::Trimmed(jsonArray);
         if (!detail::IsTopArray(text)) return false;
+        if (IsExistingCorruptLocked()) return false;
         return WriteAtomicLocked(text);
     }
 
@@ -326,6 +327,7 @@ public:
         if (path_.empty()) return false;
         const std::string obj = detail::Trimmed(jsonObj);
         if (!detail::IsTopObject(obj)) return false;
+        if (IsExistingCorruptLocked()) return false;
         std::vector<std::string> elems = ReadElementsLocked();
         const std::string newId = detail::ExtractId(obj);
         std::string inserted = obj;
@@ -358,6 +360,7 @@ public:
     bool RemoveSingleUser(uint32_t userID) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (path_.empty()) return false;
+        if (IsExistingCorruptLocked()) return false;
         std::vector<std::string> elems = ReadElementsLocked();
         std::vector<std::string> kept;
         for (const std::string& elem : elems) {
@@ -381,6 +384,23 @@ private:
         if (!detail::ParseTopArray(text, spans)) return elems;
         for (const auto& sp : spans) elems.push_back(text.substr(sp.first, sp.second - sp.first));
         return elems;
+    }
+
+    // Existing but non-empty invalid JSON must never be overwritten:
+    // back it up to <Users.json>.corrupt.bak (best effort) and refuse.
+    // Missing or purely empty files are not corrupt and may be written.
+    bool IsExistingCorruptLocked() const {
+        if (path_.empty()) return false;
+        std::error_code ec;
+        if (!std::filesystem::exists(path_, ec) || ec) return false;
+        const std::string text = ReadNormalizedLocked();
+        if (text.empty()) return false;
+        std::vector<std::pair<size_t, size_t>> spans;
+        if (detail::ParseTopArray(text, spans)) return false;
+        const std::filesystem::path backup(path_.wstring() + L".corrupt.bak");
+        std::error_code bec;
+        std::filesystem::copy_file(path_, backup, std::filesystem::copy_options::overwrite_existing, bec);
+        return true;
     }
 
     bool WriteAtomicLocked(const std::string& content) {

@@ -141,6 +141,10 @@ pub struct GuiController {
     // Note that `window.get_inner_size` can change at any point on x11, even between two lines of code.
     // Use this instead.
     size: PhysicalSize<u32>,
+    /// Host background memory mode: skip swapchain acquire/present (and
+    /// egui rendering) for the hidden window. Offscreen movie rendering
+    /// is unaffected and keeps running at the normal frame rate.
+    background_present_suppressed: bool,
     /// If this is set, we should not render the main menu.
     no_gui: bool,
     theme_controller: ThemeController,
@@ -269,6 +273,7 @@ impl GuiController {
             surface_drawable,
             movie_view_renderer,
             size,
+            background_present_suppressed: false,
             no_gui,
             theme_controller,
             #[cfg(feature = "tracy_images")]
@@ -307,6 +312,17 @@ impl GuiController {
         }
         self.size = size;
         self.reconfigure_surface();
+    }
+
+    /// Host background memory mode: suppress only swapchain present.
+
+    /// Offscreen movie rendering continues at the normal frame rate, so
+    /// returning to the foreground presents the already-current frame.
+    pub fn set_background_memory_mode(&mut self, enabled: bool) {
+        self.background_present_suppressed = enabled;
+        if !enabled {
+            self.repaint_after = Duration::ZERO;
+        }
     }
 
     /// Next delayed validation retry, for event-loop wake scheduling.
@@ -424,6 +440,7 @@ impl GuiController {
     }
 
     pub fn render(&mut self, mut player: Option<MutexGuard<Player>>) {
+        if self.background_present_suppressed { return; }
         if !self.surface_recovery.can_acquire(Instant::now(), self.surface_drawable) { return; }
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
@@ -648,6 +665,7 @@ impl GuiController {
     }
 
     pub fn needs_render(&self) -> bool {
+        if self.background_present_suppressed { return false; }
         let now = Instant::now();
         if !self.surface_recovery.can_acquire(now, self.surface_drawable) { return false; }
         self.surface_recovery.retry_at.is_some() || now.duration_since(self.last_update) >= self.repaint_after

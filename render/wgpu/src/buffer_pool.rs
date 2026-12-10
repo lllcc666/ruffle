@@ -94,6 +94,9 @@ const MAX_IDLE_READBACK_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TEXTURE_KEYS: usize = 512;
 const MAX_GLOBALS_KEYS: usize = 128;
 const MAX_IDLE_FRAMES: u64 = 90;
+/// Background idle lifetime in frames: never below the deferred-destroy
+/// safety delay, so per-frame draining stays use-after-destroy safe.
+pub(crate) const BACKGROUND_MAX_IDLE_FRAMES: u64 = crate::DEFERRED_DESTROY_FRAMES;
 /// Readback buffers are short-lived; age them out faster than textures.
 pub(crate) const MAX_READBACK_IDLE_FRAMES: u64 = 30;
 /// Vulkan idle-cache bounds: 16 MiB of idle logical bytes, aged out at 30 frames.
@@ -131,6 +134,15 @@ impl TexturePoolLimits {
         Self {
             max_idle_bytes: VULKAN_MAX_IDLE_TEXTURE_BYTES,
             max_idle_frames: VULKAN_MAX_IDLE_FRAMES,
+        }
+    }
+
+    /// Background bounds: retain no idle bytes, age idle entries out at
+    /// the deferred-destroy safety delay (3 frames, never lower).
+    pub(crate) const fn background() -> Self {
+        Self {
+            max_idle_bytes: 0,
+            max_idle_frames: BACKGROUND_MAX_IDLE_FRAMES,
         }
     }
 }
@@ -206,10 +218,11 @@ fn evict_idle_textures(
         let Some(idle) = available.pop() else { break };
         let age = frame.wrapping_sub(idle.returned_at);
         let bytes = charge.bytes_for(&idle.item);
-        if age >= 2 {
-            // Idle for at least two frames: no in-flight command can still
-            // reference the texture, so release the DX12 allocation explicitly
-            // instead of leaving the committed heap to the process exit.
+        if age >= crate::DEFERRED_DESTROY_FRAMES {
+            // Idle past the deferred-destroy safety delay: no in-flight
+            // command can still reference the texture, so release the DX12
+            // allocation explicitly instead of leaving the committed heap
+            // to the process exit.
             idle.item.0.0.destroy();
         } else {
             evicted.push(idle.item);
@@ -253,6 +266,12 @@ fn trim_idle_bytes<Type>(
             break;
         }
         let Some((age, pool_index, index)) = oldest else { break };
+        // Oldest-first selection: if even the oldest idle entry is below
+        // the deferred-destroy safety delay, every entry is younger, so
+        // leave them all for a later frame instead of destroying early.
+        if age < crate::DEFERRED_DESTROY_FRAMES {
+            break;
+        }
         let pool = &pools[pool_index];
         let Some(mut available) = lock_cache(&pool.available.available, enabled) else {
             break;
@@ -263,11 +282,8 @@ fn trim_idle_bytes<Type>(
             .budget
             .as_ref()
             .and_then(|charge| charge.bytes_for(&item));
-        if age >= 2 {
-            destroy(&item.0);
-        } else {
-            expired.push(item);
-        }
+        destroy(&item.0);
+        expired.push(item);
         if !bytes.is_some_and(|bytes| subtract_charge(&mut shared.cached_bytes, bytes, enabled)) {
             disable_cache(enabled, "invalid cached texture charge");
             break;
@@ -290,6 +306,7 @@ pub struct TexturePool {
     limits: TexturePoolLimits,
     enabled: Arc<AtomicBool>,
     active: Arc<ActiveCounters>,
+    background_mode: Arc<AtomicBool>,
     streamed_surfaces: u64,
     streamed_segments: u64,
 }
@@ -331,6 +348,27 @@ impl TexturePool {
         self.limits
     }
 
+    /// Enable or disable background idle bounds for this pool (and every
+    /// pool sharing its flag via with_shared_budget). Foreground keeps
+    /// the configured limits untouched; background retains no idle bytes
+    /// and ages entries out at the 3-frame safety delay.
+    pub fn set_background_mode(&self, enabled: bool) {
+        self.background_mode.store(enabled, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_mode(&self) -> bool {
+        self.background_mode.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn effective_limits(&self) -> TexturePoolLimits {
+        if self.background_mode.load(Ordering::Relaxed) {
+            TexturePoolLimits::background()
+        } else {
+            self.limits
+        }
+    }
+
     fn with_budget_and_limits(
         budget: Arc<Mutex<TextureCacheBudget>>,
         limits: TexturePoolLimits,
@@ -344,6 +382,7 @@ impl TexturePool {
             limits,
             enabled: Arc::new(AtomicBool::new(true)),
             active: Arc::new(ActiveCounters::default()),
+            background_mode: Arc::new(AtomicBool::new(false)),
             streamed_surfaces: 0,
             streamed_segments: 0,
         }
@@ -377,6 +416,7 @@ impl TexturePool {
             limits: self.limits,
             enabled: Arc::clone(&self.enabled),
             active: Arc::clone(&self.active),
+            background_mode: Arc::clone(&self.background_mode),
             streamed_surfaces: 0,
             streamed_segments: 0,
         }
@@ -395,7 +435,8 @@ impl TexturePool {
             guard.iter().map(|(_, pool)| Arc::clone(pool)).collect()
         };
         let mut expired = Vec::new();
-        let idle_frames = self.limits.max_idle_frames;
+        let effective_limits = self.effective_limits();
+        let idle_frames = effective_limits.max_idle_frames;
         for pool in &pools {
             for ((texture, _view), _description) in pool.available.advance_frame(idle_frames) {
                 // These entries left the pool only because they sat idle for at
@@ -408,7 +449,7 @@ impl TexturePool {
             &pools,
             &self.budget,
             &self.enabled,
-            self.limits.max_idle_bytes,
+            effective_limits.max_idle_bytes,
             &mut expired,
             |(texture, _view): &(wgpu::Texture, wgpu::TextureView)| texture.destroy(),
         );
@@ -419,6 +460,7 @@ impl TexturePool {
         }
         drop(expired);
     }
+
 
     pub(crate) fn note_streamed_surface(&mut self, segments: usize) {
         self.streamed_surfaces += 1;
@@ -645,6 +687,8 @@ impl<T> PoolInner<T> {
         entries.into_iter().map(|entry| entry.item).collect()
     }
 
+
+
     fn advance_frame(&self, max_idle_frames: u64) -> Vec<T> {
         let frame = self.frame.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let mut expired = self.with_available(|available, mut budget| {
@@ -744,6 +788,7 @@ pub struct BufferPool<Type, Description: BufferDescription> {
     destroy: Option<fn(&Type)>,
     /// Frames an idle entry may stay cached before it is destroyed.
     idle_frames: u64,
+    background_mode: Arc<AtomicBool>,
 }
 
 impl<Type, Description: BufferDescription> Debug for BufferPool<Type, Description> {
@@ -765,6 +810,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             active: None,
             destroy: None,
             idle_frames: MAX_IDLE_FRAMES,
+            background_mode: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -799,6 +845,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             active: None,
             destroy: None,
             idle_frames: MAX_IDLE_FRAMES,
+            background_mode: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -828,6 +875,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             active: Some(Arc::new(ActiveCounters::default())),
             destroy: None,
             idle_frames: MAX_IDLE_FRAMES,
+            background_mode: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -838,13 +886,39 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
         self
     }
 
+    /// Enable or disable background idle bounds. Background retains no
+    /// idle bytes and ages entries out at the 3-frame safety delay;
+    /// foreground restores the configured idle lifetime/byte cap.
+    pub fn set_background_mode(&self, enabled: bool) {
+        self.background_mode.store(enabled, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_mode(&self) -> bool {
+        self.background_mode.load(Ordering::Relaxed)
+    }
+
+    fn effective_idle_bounds(&self) -> (u64, u64) {
+        if self.background_mode.load(Ordering::Relaxed) {
+            (0, BACKGROUND_MAX_IDLE_FRAMES)
+        } else {
+            (MAX_IDLE_READBACK_BYTES, self.idle_frames)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn effective_idle_bounds_for_test(&self) -> (u64, u64) {
+        self.effective_idle_bounds()
+    }
+
     pub(crate) fn active_bytes(&self) -> u64 {
         self.active.as_ref().map_or(0, |active| active.bytes.load(Ordering::Relaxed))
     }
 
     pub(crate) fn advance_frame(&self) {
+        let (max_idle_bytes, idle_frames) = self.effective_idle_bounds();
         let mut expired = Vec::new();
-        for item in self.available.advance_frame(self.idle_frames) {
+        for item in self.available.advance_frame(idle_frames) {
             if let Some(destroy) = self.destroy {
                 destroy(&item.0);
             } else {
@@ -854,19 +928,20 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
         let _ = self.available.with_available(|available, budget| {
             if let Some((shared, charge)) = budget {
                 let frame = self.available.frame.load(Ordering::Relaxed);
-                while shared.cached_bytes > MAX_IDLE_READBACK_BYTES {
+                while shared.cached_bytes > max_idle_bytes {
                     let Some((index, _)) = available.iter().enumerate()
                         .max_by_key(|(_, idle)| frame.wrapping_sub(idle.returned_at))
                     else { break };
                     let age = frame.wrapping_sub(available[index].returned_at);
+                    // Oldest-first selection: below the safety delay every
+                    // remaining entry is younger still; stop trimming here.
+                    if age < crate::DEFERRED_DESTROY_FRAMES {
+                        break;
+                    }
                     let item = available.remove(index).item;
                     let bytes = charge.bytes_for(&item);
-                    if age >= 2 {
-                        if let Some(destroy) = self.destroy {
-                            destroy(&item.0);
-                        } else {
-                            expired.push(item);
-                        }
+                    if let Some(destroy) = self.destroy {
+                        destroy(&item.0);
                     } else {
                         expired.push(item);
                     }
@@ -882,6 +957,7 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
         }
         drop(expired);
     }
+
 
     pub(crate) fn memory_stats(&self) -> (u64, u64) {
         self.available.budget.as_ref().and_then(|budget| {
@@ -1140,6 +1216,98 @@ mod tests {
     }
 
     #[test]
+    fn background_mode_drains_idle_within_safety_frames_and_preserves_borrowed() {
+        let budget = budget(1024);
+        let pool = pool(&budget, Some(8));
+        assert_eq!(
+            pool.effective_idle_bounds_for_test(),
+            (MAX_IDLE_READBACK_BYTES, MAX_IDLE_FRAMES)
+        );
+        let borrowed = pool.take_with(AlwaysCompatible, |_| 1usize);
+        let idle_a = pool.take_with(AlwaysCompatible, |_| 2usize);
+        let idle_b = pool.take_with(AlwaysCompatible, |_| 3usize);
+        drop(idle_a);
+        drop(idle_b);
+        assert_eq!(cached(&budget), 16);
+        pool.set_background_mode(true);
+        assert!(pool.background_mode());
+        let (idle_bytes, idle_frames) = pool.effective_idle_bounds_for_test();
+        assert_eq!(idle_bytes, 0);
+        assert_eq!(idle_frames, BACKGROUND_MAX_IDLE_FRAMES);
+        assert!(idle_frames >= crate::DEFERRED_DESTROY_FRAMES);
+        // Normal per-frame advance drains everything idle within the
+        // safety delay; the borrowed entry is never touched.
+        for _ in 0..crate::DEFERRED_DESTROY_FRAMES {
+            pool.advance_frame();
+        }
+        assert_eq!(cached(&budget), 0);
+        assert_eq!(*borrowed, 1);
+        drop(borrowed);
+        assert_eq!(cached(&budget), 8);
+        for _ in 0..crate::DEFERRED_DESTROY_FRAMES {
+            pool.advance_frame();
+        }
+        assert_eq!(cached(&budget), 0);
+        // Foreground restores the original idle lifetime/byte cap.
+        pool.set_background_mode(false);
+        assert!(!pool.background_mode());
+        assert_eq!(
+            pool.effective_idle_bounds_for_test(),
+            (MAX_IDLE_READBACK_BYTES, MAX_IDLE_FRAMES)
+        );
+    }
+
+    #[test]
+    fn background_trim_retains_entries_below_safety_age_and_drains_at_safety_age() {
+        let budget = budget(1024);
+        let pool = pool(&budget, Some(8));
+        pool.set_background_mode(true);
+        let (idle_bytes, idle_frames) = pool.effective_idle_bounds_for_test();
+        assert_eq!(idle_bytes, 0);
+        assert_eq!(idle_frames, BACKGROUND_MAX_IDLE_FRAMES);
+        assert_eq!(BACKGROUND_MAX_IDLE_FRAMES, crate::DEFERRED_DESTROY_FRAMES);
+        let item = pool.take_with(AlwaysCompatible, |_| 7usize);
+        drop(item);
+        // Just returned (age 0): retained despite the zero byte cap.
+        assert_eq!(cached(&budget), 8);
+        assert_eq!(pool.available.available.lock().unwrap().len(), 1);
+        // Age 1: still below the safety delay, never removed/destroyed.
+        pool.advance_frame();
+        assert_eq!(cached(&budget), 8);
+        assert_eq!(pool.available.available.lock().unwrap().len(), 1);
+        // Age 2: still below the safety delay.
+        pool.advance_frame();
+        assert_eq!(cached(&budget), 8);
+        assert_eq!(pool.available.available.lock().unwrap().len(), 1);
+        // Age 3 == DEFERRED_DESTROY_FRAMES: safe to drain now.
+        pool.advance_frame();
+        assert_eq!(cached(&budget), 0);
+        assert_eq!(pool.available.available.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn texture_pool_background_bounds_zero_bytes_safe_frames_and_shared() {
+        let first = TexturePool::new();
+        let second = first.with_shared_budget();
+        assert_eq!(first.effective_limits(), TexturePoolLimits::default());
+        first.set_background_mode(true);
+        assert!(first.background_mode());
+        assert!(second.background_mode());
+        let effective = second.effective_limits();
+        assert_eq!(effective.max_idle_bytes, 0);
+        assert_eq!(effective.max_idle_frames, BACKGROUND_MAX_IDLE_FRAMES);
+        assert!(effective.max_idle_frames >= crate::DEFERRED_DESTROY_FRAMES);
+        first.set_background_mode(false);
+        assert!(!second.background_mode());
+        assert_eq!(second.effective_limits(), TexturePoolLimits::default());
+        let vulkan = TexturePool::new_with_limits(TexturePoolLimits::vulkan());
+        vulkan.set_background_mode(true);
+        assert_eq!(vulkan.effective_limits().max_idle_bytes, 0);
+        assert_eq!(vulkan.effective_limits().max_idle_frames, BACKGROUND_MAX_IDLE_FRAMES);
+        vulkan.set_background_mode(false);
+        assert_eq!(vulkan.effective_limits(), TexturePoolLimits::vulkan());
+    }
+    #[test]
     fn active_bytes_include_unreserved_discard_and_outlive_pool() {
         let pool = BufferPool::new_bounded(Box::new(|_, _| 0u64), 10, |(bytes, _): &(u64, AlwaysCompatible)| *bytes);
         let counters = Arc::clone(pool.active.as_ref().unwrap());
@@ -1366,6 +1534,13 @@ mod tests {
         let oversized_idle = pool.take_with(AlwaysCompatible, |_| 6 * 1024 * 1024);
         drop(oversized_idle);
         assert_eq!(pool.cached_bytes(), 6 * 1024 * 1024);
+        // Ages 1 and 2 are below the deferred-destroy safety delay: the
+        // oversized idle entry is retained, never destroyed early.
+        pool.advance_frame();
+        assert_eq!(pool.cached_bytes(), 6 * 1024 * 1024);
+        pool.advance_frame();
+        assert_eq!(pool.cached_bytes(), 6 * 1024 * 1024);
+        // Age 3 == DEFERRED_DESTROY_FRAMES: safe to trim over the cap.
         pool.advance_frame();
         assert_eq!(pool.cached_bytes(), 0);
         let retained = pool.take_with(AlwaysCompatible, |_| 3 * 1024 * 1024);
@@ -1496,6 +1671,13 @@ mod tests {
             .collect();
         drop(held);
         assert_eq!(cached(&budget), 32 * 1024 * 1024);
+
+        // Trimming respects the deferred-destroy safety delay: age the
+        // idle entries to the safety boundary first (still below the
+        // 30-frame expiry bound, so advancing alone expires nothing).
+        for _ in 0..crate::DEFERRED_DESTROY_FRAMES {
+            let _ = shared_pool.available.advance_frame(limits.max_idle_frames);
+        }
 
         let mut expired = Vec::new();
         trim_idle_bytes(

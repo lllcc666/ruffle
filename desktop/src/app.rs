@@ -18,7 +18,8 @@ use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::target::{RegionCaptureCallback, SwapChainTarget};
 use std::any::Any;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use winit::event::{ElementState, Ime, KeyEvent, Modifiers, StartCause, WindowEvent};
@@ -51,10 +52,95 @@ fn molehero_parent_window() -> Option<winit::raw_window_handle::RawWindowHandle>
 const MOLEHERO_CAPTURE_RIGHT_STRIP: u32 = 0x8000 + 0x432;
 #[cfg(target_os = "windows")]
 const MOLEHERO_RIGHT_STRIP_CAPTURED: u32 = 0x8000 + 0x433;
+#[cfg(target_os = "windows")]
+const MOLEHERO_SET_BACKGROUND: u32 = 0x8000 + 0x434;
+#[cfg(target_os = "windows")]
+const MOLEHERO_BACKGROUND_APPLIED: u32 = 0x8000 + 0x435;
+
+/// Whether the offscreen movie may render this pass. Background memory
+/// mode never blocks this: the normal-rate loop keeps submitting frames
+/// into the full-size MovieView so GPU pools drain via per-frame upkeep.
+fn should_render_movie(minimized: bool, occluded: bool, needs_render: bool) -> bool {
+    !minimized && !occluded && needs_render
+}
+
+/// Whether a hidden window may present to the swapchain. Background
+/// memory mode suppresses only this present step.
+fn should_request_present(background_memory_mode: bool, minimized: bool, occluded: bool) -> bool {
+    !background_memory_mode && !minimized && !occluded
+}
+
+/// Delay between entering background and the one-shot working-set trim.
+const BG_WS_TRIM_DELAY: Duration = Duration::from_secs(3);
+
+fn ws_trim_due(now: Instant, trim_at: Option<Instant>) -> bool {
+    trim_at.is_some_and(|at| now >= at)
+}
+
+/// Event-loop wake time from the normal frame deadline / surface retry.
+fn next_wake_time(frame_time: Option<Instant>, retry: Option<Instant>) -> Option<Instant> {
+    match (frame_time, retry) {
+        (Some(frame), Some(retry)) => Some(frame.min(retry)),
+        (frame, retry) => frame.or(retry),
+    }
+}
+
+/// Trim this process's working set (Windows): `-1/-1` asks the OS to
+/// release every page that can be paged out. Called once, 3 seconds
+/// after entering host background (see `bg_ws_trim_at`), only if the
+/// window is still backgrounded - never periodically.
+#[cfg(target_os = "windows")]
+fn trim_process_working_set() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetProcessWorkingSetSizeEx(
+            process: *mut std::ffi::c_void,
+            minimum: usize,
+            maximum: usize,
+            flags: u32,
+        ) -> i32;
+    }
+    unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_process_working_set() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn molehero_process_memory_bytes() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    (ok != 0).then_some((counters.PrivateUsage as u64, counters.WorkingSetSize as u64))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn molehero_process_memory_bytes() -> Option<(u64, u64)> {
+    None
+}
+
 
 #[cfg(target_os = "windows")]
 fn molehero_host_hwnd() -> Option<isize> {
     std::env::var("MOLEHERO_PARENT_HWND").ok()?.parse::<isize>().ok().filter(|v| *v != 0)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn molehero_host_hwnd() -> Option<isize> {
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -76,6 +162,81 @@ fn molehero_post_right_strip_captured(host: isize, success: bool) {
             if success { 1 } else { 0 },
         );
     }
+}
+
+/// Latched host-background requests that could not be delivered as user
+/// events yet (event-loop proxy not filled, send failure, or window not
+/// created yet). Encoded in a single atomic byte so the Win32 message
+/// hook (window thread) can leave the latest request for `App` to
+/// consume once `main_window` exists; latest write wins.
+const PENDING_HOOK_BG_NONE: u8 = 0;
+const PENDING_HOOK_BG_FOREGROUND: u8 = 1;
+const PENDING_HOOK_BG_BACKGROUND: u8 = 2;
+
+fn encode_pending_hook_bg(enabled: bool) -> u8 {
+    if enabled {
+        PENDING_HOOK_BG_BACKGROUND
+    } else {
+        PENDING_HOOK_BG_FOREGROUND
+    }
+}
+
+fn decode_pending_hook_bg(value: u8) -> Option<bool> {
+    match value {
+        PENDING_HOOK_BG_FOREGROUND => Some(false),
+        PENDING_HOOK_BG_BACKGROUND => Some(true),
+        _ => None,
+    }
+}
+
+fn store_pending_hook_bg(slot: &AtomicU8, enabled: bool) {
+    slot.store(encode_pending_hook_bg(enabled), Ordering::SeqCst);
+}
+
+fn take_pending_hook_bg(slot: &AtomicU8) -> Option<bool> {
+    decode_pending_hook_bg(slot.swap(PENDING_HOOK_BG_NONE, Ordering::SeqCst))
+}
+
+/// Merge the two startup latches: a successfully delivered user event is
+/// newer than a hook-side latch left over from a failed send, so it wins.
+fn resolve_pending_background(
+    hook_pending: Option<bool>,
+    event_pending: Option<bool>,
+) -> Option<bool> {
+    event_pending.or(hook_pending)
+}
+
+fn background_applied_lparam(applied: bool) -> isize {
+    if applied { 1 } else { 0 }
+}
+
+/// Acknowledge an applied background-mode switch to the host main window,
+/// mirroring `molehero_post_right_strip_captured`: the target is the
+/// parent of the viewport STATIC (`MOLEHERO_PARENT_HWND`), with the
+/// viewport itself as fallback. `wParam` carries this process's pid so
+/// the host can map the receipt to its session unambiguously.
+#[cfg(target_os = "windows")]
+fn molehero_post_background_applied(host: isize, applied: bool) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PostMessageW(hwnd: *mut std::ffi::c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetParent(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    unsafe {
+        let parent = GetParent(host as *mut std::ffi::c_void);
+        let target = if parent.is_null() { host } else { parent as isize };
+        PostMessageW(
+            target as *mut std::ffi::c_void,
+            MOLEHERO_BACKGROUND_APPLIED,
+            std::process::id() as usize,
+            background_applied_lparam(applied),
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn molehero_post_background_applied(host: isize, applied: bool) {
+    let _ = (host, background_applied_lparam(applied));
 }
 
 #[cfg(target_os = "windows")]
@@ -146,6 +307,12 @@ struct MainWindow {
     loaded: LoadingState,
     time: Instant,
     next_frame_time: Option<Instant>,
+    /// Host background memory mode: the normal-rate loop keeps running
+    /// and rendering offscreen; only swapchain present is suppressed and
+    /// GPU idle bounds are tightened (see `set_background_memory_mode`).
+    background_memory_mode: bool,
+    /// Delayed one-shot working-set trim, only while staying backgrounded.
+    bg_ws_trim_at: Option<Instant>,
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
 }
 
@@ -169,7 +336,7 @@ impl MainWindow {
             // Don't render when nobody can see the result: while minimized, the
             // surface also keeps the size it had before, as `GuiController::resize`
             // refuses to reconfigure it to a zero size.
-            if !self.minimized && !self.occluded {
+            if should_request_present(self.background_memory_mode, self.minimized, self.occluded) {
                 self.gui.render(self.player.get());
             }
 
@@ -497,6 +664,11 @@ impl MainWindow {
         // Core loop
         // [NA] This used to be called `MainEventsCleared`, but I think the behaviour is different now.
         // We should look at changing our tick to happen somewhere else if we see any behavioural problems.
+        if ws_trim_due(Instant::now(), self.bg_ws_trim_at) {
+            self.bg_ws_trim_at = None;
+            let trimmed = trim_process_working_set();
+            tracing::info!("host background: delayed working-set trim={trimmed}");
+        }
         if matches!(self.loaded, LoadingState::Loaded) {
             let new_time = Instant::now();
             let dt = FloatDuration::from_std(new_time.duration_since(self.time));
@@ -533,6 +705,57 @@ impl MainWindow {
         self.render_movie_if_needed();
     }
 
+    /// Host-driven foreground/background memory switch (see
+    /// `RuffleEvent::HostBackground`).
+    ///
+    /// The frame loop always runs at the normal rate. Entering background
+    /// suppresses only swapchain present, forwards the mode to the player
+    /// renderer (tightened GPU idle bounds, gentle incremental GC debt,
+    /// invisible-subtree cache release) and arms a single 3-second-delayed
+    /// working-set trim. Leaving background cancels the pending trim,
+    /// restores foreground bounds and immediately presents the already
+    /// current full-size MovieView frame.
+    fn set_background_memory_mode(&mut self, enabled: bool) {
+        if self.background_memory_mode == enabled {
+            // No state transition (so no pool/GC/trim/redraw side effects),
+            // but still acknowledge the currently effective state: the
+            // previous receipt may have been lost, and the host must not
+            // wait forever for a confirmation of this mode.
+            if let Some(host) = molehero_host_hwnd() {
+                molehero_post_background_applied(host, self.background_memory_mode);
+            }
+            return;
+        }
+        let mib = |bytes: u64| format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0));
+        let (private, working_set) = match molehero_process_memory_bytes() {
+            Some((private, working_set)) => (mib(private), mib(working_set)),
+            None => ("unavailable".to_string(), "unavailable".to_string()),
+        };
+        if enabled {
+            self.background_memory_mode = true;
+            self.gui.set_background_memory_mode(true);
+            if let Some(mut player) = self.player.get() {
+                player.set_background_memory_mode(true);
+            }
+            self.bg_ws_trim_at = Some(Instant::now() + BG_WS_TRIM_DELAY);
+            if let Some(host) = molehero_host_hwnd() {
+                molehero_post_background_applied(host, self.background_memory_mode);
+            }
+            tracing::info!("host background memory mode on: process_private={private} process_ws={working_set}");
+            return;
+        }
+        self.background_memory_mode = false;
+        self.bg_ws_trim_at = None;
+        self.gui.set_background_memory_mode(false);
+        if let Some(mut player) = self.player.get() {
+            player.set_background_memory_mode(false);
+        }
+        tracing::info!("host foreground memory mode off: process_private={private} process_ws={working_set}");
+        self.gui.window().request_redraw();
+        if let Some(host) = molehero_host_hwnd() {
+            molehero_post_background_applied(host, self.background_memory_mode);
+        }
+    }
     #[cfg(target_os = "windows")]
     fn capture_right_strip(&mut self) {
         let Some(host) = molehero_host_hwnd() else { return; };
@@ -543,6 +766,7 @@ impl MainWindow {
             return;
         };
         let path = std::path::PathBuf::from(path_os);
+
         let Some(mut player) = self.player.get() else {
             molehero_post_right_strip_captured(host, false);
             return;
@@ -597,16 +821,19 @@ impl MainWindow {
     #[cfg(not(target_os = "windows"))]
     fn capture_right_strip(&mut self) {}
     fn render_movie_if_needed(&self) {
+        // Segment 1: offscreen MovieView rendering runs in both modes so
+        // per-frame pool maintenance keeps draining in the background.
         let mut player = self.player.get();
         let player_needs_render = player.as_ref().is_some_and(|p| p.needs_render());
-        if player_needs_render
-            && !self.minimized
-            && !self.occluded
+        if should_render_movie(self.minimized, self.occluded, player_needs_render)
             && let Some(player) = player.as_deref_mut()
         {
             player.render();
         }
-        if !self.minimized && !self.occluded && (player_needs_render || self.gui.needs_render()) {
+        // Segment 2: presenting to the hidden swapchain is background-only gated.
+        if should_request_present(self.background_memory_mode, self.minimized, self.occluded)
+            && (player_needs_render || self.gui.needs_render())
+        {
             self.gui.window().request_redraw();
         }
     }
@@ -620,6 +847,11 @@ pub struct App {
     event_loop_proxy: EventLoopProxy<RuffleEvent>,
     preferences: GlobalPreferences,
     font_database: fontdb::Database,
+    /// Background requests latched by the Win32 message hook before the
+    /// proxy could deliver them; consumed once `main_window` exists.
+    pending_hook_bg: Arc<AtomicU8>,
+    /// `HostBackground` user events received before `main_window` existed.
+    pending_host_background: Option<bool>,
 }
 
 /// Enters the tokio runtime context.
@@ -643,6 +875,7 @@ impl App {
                 }
             }
         } else { None };
+        let pending_hook_bg = Arc::new(AtomicU8::new(0));
         #[cfg(target_os = "windows")]
         let capture_event_proxy: Arc<std::sync::Mutex<Option<EventLoopProxy<RuffleEvent>>>> =
             Arc::new(std::sync::Mutex::new(None));
@@ -656,12 +889,34 @@ impl App {
 
             let parent = parent.hwnd.get();
             let hook_proxy = capture_event_proxy.clone();
+            let hook_pending_bg = Arc::clone(&pending_hook_bg);
             builder.with_msg_hook(move |message| {
                 // Winit supplies a valid MSG pointer only for this callback. The host
                 // keeps its parent HWND alive until this child process has exited.
                 // Apply the host's resize on the window-owning thread without blocking it.
                 let message = unsafe { &*message.cast::<MSG>() };
-                if message.message == MOLEHERO_CAPTURE_RIGHT_STRIP {
+                if message.message == MOLEHERO_SET_BACKGROUND {
+                    if unsafe { GetParent(message.hwnd) } as isize != parent {
+                        return false;
+                    }
+                    let enabled = message.wParam != 0;
+                    let delivered = match hook_proxy.lock() {
+                        Ok(slot) => match slot.as_ref() {
+                            Some(proxy) => proxy
+                                .send_event(RuffleEvent::HostBackground(enabled))
+                                .is_ok(),
+                            None => false,
+                        },
+                        Err(_) => false,
+                    };
+                    if !delivered {
+                        store_pending_hook_bg(&hook_pending_bg, enabled);
+                        tracing::warn!(
+                            "host background request before event loop ready; latched enabled={enabled}"
+                        );
+                    }
+                    return true;
+                }                if message.message == MOLEHERO_CAPTURE_RIGHT_STRIP {
                     if unsafe { GetParent(message.hwnd) } as isize != parent {
                         return false;
                     }
@@ -703,6 +958,12 @@ impl App {
         if let Ok(mut slot) = capture_event_proxy.lock() {
             *slot = Some(event_loop.create_proxy());
         }
+        #[cfg(target_os = "windows")]
+        if let Some(pending) = decode_pending_hook_bg(pending_hook_bg.load(Ordering::SeqCst)) {
+            // Left in the slot for consumption once `main_window` exists in
+            // `new_events` (Init); only surfaced here for diagnostics.
+            tracing::debug!("host background request latched before window creation: {pending}");
+        }
 
         let mut font_database = fontdb::Database::default();
         font_database.load_system_fonts();
@@ -724,6 +985,8 @@ impl App {
                 event_loop_proxy,
                 font_database,
                 preferences,
+                pending_hook_bg,
+                pending_host_background: None,
             },
             event_loop,
         ))
@@ -879,8 +1142,20 @@ impl ApplicationHandler<RuffleEvent> for App {
                 modifiers: Modifiers::default(),
                 time: Instant::now(),
                 next_frame_time: None,
+                background_memory_mode: false,
+                bg_ws_trim_at: None,
                 event_loop_proxy,
             });
+            // Apply any host background request latched before the window
+            // existed (hook send failure or racing user event); the later
+            // user-event state wins over the earlier hook latch.
+            let hook_pending = take_pending_hook_bg(&self.pending_hook_bg);
+            let event_pending = self.pending_host_background.take();
+            if let Some(pending) = resolve_pending_background(hook_pending, event_pending)
+                && let Some(main_window) = &mut self.main_window
+            {
+                main_window.set_background_memory_mode(pending);
+            }
         }
     }
 
@@ -888,6 +1163,15 @@ impl ApplicationHandler<RuffleEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: RuffleEvent) {
         enter_runtime!(self);
+
+        // A host background switch can race window creation: latch it
+        // instead of dropping it in the `main_window: None` match below.
+        if self.main_window.is_none()
+            && let RuffleEvent::HostBackground(enabled) = &event
+        {
+            self.pending_host_background = Some(*enabled);
+            return;
+        }
 
         match (&mut self.main_window, event) {
             (Some(main_window), RuffleEvent::TaskPoll(task)) => main_window.player.poll(task),
@@ -986,6 +1270,10 @@ impl ApplicationHandler<RuffleEvent> for App {
                 }
             }
 
+            (Some(main_window), RuffleEvent::HostBackground(background)) => {
+                main_window.set_background_memory_mode(background);
+            }
+
             (Some(main_window), RuffleEvent::HostCaptureRightStrip) => {
                 main_window.capture_right_strip();
             }
@@ -1023,9 +1311,12 @@ impl ApplicationHandler<RuffleEvent> for App {
             // Note: the control flow might be set to `ControlFlow::WaitUntil` with a
             // timestamp in the past! Take that into consideration when changing this code.
             let retry = main_window.gui.next_surface_retry().filter(|time| *time > Instant::now());
-            let next = match (main_window.next_frame_time, retry) {
-                (Some(frame), Some(retry)) => Some(frame.min(retry)),
-                (frame, retry) => frame.or(retry),
+            // Wake at the delayed working-set trim even when no frame or
+            // surface retry is pending (e.g. not yet Playing).
+            let ws_trim = main_window.bg_ws_trim_at.filter(|time| *time > Instant::now());
+            let next = match (next_wake_time(main_window.next_frame_time, retry), ws_trim) {
+                (Some(next), Some(trim)) => Some(next.min(trim)),
+                (next, trim) => next.or(trim),
             };
             event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
         }
@@ -1051,4 +1342,106 @@ enum LoadingState {
     Loading,
     WaitingForResize,
     Loaded,
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::{
+        AtomicU8, BG_WS_TRIM_DELAY, background_applied_lparam, decode_pending_hook_bg,
+        encode_pending_hook_bg, next_wake_time, resolve_pending_background, should_render_movie,
+        should_request_present, store_pending_hook_bg, take_pending_hook_bg, ws_trim_due,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn ws_trim_fires_once_after_delay_and_cancels_on_foreground() {
+        let now = Instant::now();
+        let trim_at = now + BG_WS_TRIM_DELAY;
+        assert_eq!(BG_WS_TRIM_DELAY, Duration::from_secs(3));
+        assert!(!ws_trim_due(now, Some(trim_at)));
+        assert!(!ws_trim_due(now, None));
+        assert!(ws_trim_due(trim_at, Some(trim_at)));
+        assert!(ws_trim_due(trim_at + Duration::from_secs(1), Some(trim_at)));
+        // Foreground within the window clears the deadline: never fires.
+        assert!(!ws_trim_due(trim_at + Duration::from_secs(1), None));
+    }
+
+    #[test]
+    fn background_keeps_rendering_but_suppresses_present() {
+        // Background: offscreen rendering keeps running at the normal
+        // rate; only the hidden swapchain present is skipped.
+        assert!(should_render_movie(false, false, true));
+        assert!(!should_request_present(true, false, false));
+        // Foreground: both render and present run.
+        assert!(should_render_movie(false, false, true));
+        assert!(should_request_present(false, false, false));
+        // Pre-existing gates are unchanged.
+        assert!(!should_render_movie(true, false, true));
+        assert!(!should_render_movie(false, true, true));
+        assert!(!should_render_movie(false, false, false));
+        assert!(!should_request_present(false, true, false));
+        assert!(!should_request_present(false, false, true));
+    }
+
+    #[test]
+    fn wake_uses_normal_frame_deadline() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(500);
+        assert_eq!(next_wake_time(Some(now), Some(later)), Some(now));
+        assert_eq!(next_wake_time(Some(later), Some(now)), Some(now));
+        assert_eq!(next_wake_time(None, Some(later)), Some(later));
+        assert_eq!(next_wake_time(Some(now), None), Some(now));
+        assert_eq!(next_wake_time(None, None), None);
+    }
+
+    #[test]
+    fn pending_hook_bg_codec_round_trips() {
+        assert_eq!(encode_pending_hook_bg(false), 1);
+        assert_eq!(encode_pending_hook_bg(true), 2);
+        assert_eq!(decode_pending_hook_bg(0), None);
+        assert_eq!(decode_pending_hook_bg(1), Some(false));
+        assert_eq!(decode_pending_hook_bg(2), Some(true));
+        assert_eq!(decode_pending_hook_bg(3), None);
+        assert_eq!(decode_pending_hook_bg(u8::MAX), None);
+    }
+
+    #[test]
+    fn pending_hook_bg_take_consumes_and_latest_write_wins() {
+        let slot = AtomicU8::new(0);
+        assert_eq!(take_pending_hook_bg(&slot), None);
+        store_pending_hook_bg(&slot, true);
+        assert_eq!(take_pending_hook_bg(&slot), Some(true));
+        // Consumed: a second take sees the empty slot.
+        assert_eq!(take_pending_hook_bg(&slot), None);
+        store_pending_hook_bg(&slot, false);
+        store_pending_hook_bg(&slot, true);
+        assert_eq!(take_pending_hook_bg(&slot), Some(true));
+        store_pending_hook_bg(&slot, true);
+        store_pending_hook_bg(&slot, false);
+        assert_eq!(take_pending_hook_bg(&slot), Some(false));
+        assert_eq!(take_pending_hook_bg(&slot), None);
+    }
+
+    #[test]
+    fn resolve_pending_background_prefers_latest_user_event() {
+        assert_eq!(resolve_pending_background(None, None), None);
+        assert_eq!(resolve_pending_background(Some(true), None), Some(true));
+        assert_eq!(resolve_pending_background(Some(false), None), Some(false));
+        assert_eq!(resolve_pending_background(None, Some(true)), Some(true));
+        assert_eq!(resolve_pending_background(None, Some(false)), Some(false));
+        assert_eq!(
+            resolve_pending_background(Some(true), Some(false)),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_pending_background(Some(false), Some(true)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn background_applied_lparam_encodes_applied_state() {
+        assert_eq!(background_applied_lparam(true), 1);
+        assert_eq!(background_applied_lparam(false), 0);
+    }
 }

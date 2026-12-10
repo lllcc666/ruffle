@@ -21,7 +21,7 @@ foreach ($part in @('env', 'logs', 'build', 'deliver', 'test', 'report', 'gc', '
     . $path
 }
 
-Export-ModuleMember -Function Import-MhDevEnv, Get-MhSha256, Get-Sha256, Test-MhRuntimeReuse,
+Export-ModuleMember -Function Import-MhDevEnv, Get-MhSha256, Test-MhRuntimeReuse,
     Test-MhCmakeReuse, Get-MhBuildFingerprint, Get-MhLogs, Invoke-MhLocalBuild, Invoke-MhNativeBuild,
     Invoke-MhDesktopDelivery, Install-MhActionsBuild, Test-MhEmbeddedResources, Get-MhDoctor,
     Invoke-MhTests, Invoke-MhHostTests, Get-MhChangedTestGroups, Test-MhDocsOnlyChange, Invoke-MhReport, Invoke-MhGc, Get-MhGcPlan,

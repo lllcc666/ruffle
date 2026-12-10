@@ -24,7 +24,7 @@ pwsh -NoProfile -File tools/mh.ps1 deliver -LocalBuild -RunTests -DeliverName 'm
 | 头像文字侵扰 | 101 回传置空 `userNick`（`StripNickForPanelEcho`），宿主快照/UI 保留真昵称；头像 x_rel=96 三层防线（预清区/连通域/硬切面同边界） | FEAT-R12/R14 |
 | 末条底框 | `innerB` 中心外扫硬钳 `<= barY+53`，绝不吞入末条下方棕底框；羊皮纸底色逐行采样，面板背景≠条内背景 | FEAT-R14 |
 | 头像来源守卫 | 仅 `loginState == ENTERED_MAP(1)` 的来源会话可写头像；非来源窗口不得覆写已有签名匹配头像（防 1 号白板覆盖）；缓存目录版本递增隔离（当前 `avatars-v7`） | FEAT-R13/R14 |
-| 定时器 | ID `< kTimerBase(100)`：97 音频轮询 / 98 头像采集 / 99 侧栏动画；新增必须 <100 且登记于此 | FEAT-R14 |
+| 定时器 | ID `< kTimerBase(100)`：95 省运存对账（250ms，脏时启停）/ 96 冻结期视口补发 / 97 音频轮询 / 98 头像采集 / 99 侧栏动画；新增必须 <100 且登记于此 | FEAT-R14 |
 | 运行时复用 | `a54c10a1…`（FEAT-R7）为当前复用运行时；Rust 运行时源码改动必须 `-LocalBuild` 并登记新 SHA | FEAT-R7 |
 | 账号存储 | 126-129 无损保 `pwd` 写盘（原子写/BOM 容忍）；空路径安全禁用，离线测试只许临时目录，严禁触碰真实 `%APPDATA%` | FEAT-R13 |
 | 清理铁律 | 永不删共享缓存（四大固定路径）、`saves/SharedObjects/config/views`、`runtime/native`、`artifacts/MoleHeroDesktop.exe`、最新交付 EXE | gc 白名单 |

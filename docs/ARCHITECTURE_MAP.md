@@ -33,16 +33,19 @@
 
 | 文件 | 职责 |
 |---|---|
-| `molehero_client.cpp` | C++20 WebView2 宿主：窗口/会话/输入、子进程启动、头像采集管线、WASAPI 静音同步、全部定时器（97 音频 / 98 头像 / 99 侧栏） |
+| `molehero_client.cpp` | C++20 WebView2 宿主：窗口/会话/输入、子进程启动、头像采集管线、WASAPI 静音同步、全部定时器（95 省运存对账 / 97 音频 / 98 头像 / 99 侧栏）、后台降运存模式消息 `WM_APP+0x434`（`kSetBackgroundMode`，后台保持正常 30 FPS）+ 回执 `WM_APP+0x435`（`kBackgroundModeApplied`，`wParam=pid`、`lParam=已应用模式`，含幂等重发回执）与 `ProcessMemoryPriority` 协同（`ApplyProcessMemoryPriority` 经 `SetProcessInformation` 设 `MEMORY_PRIORITY_LOW`/`MEMORY_PRIORITY_NORMAL`；`ApplyBgCpuState` 唯一收口：先唤醒再显示、挂载/切换/移除均同步；侧栏几何经 `shell_sidebar.h` 纯函数与 `wasZoomed_`/防截断 bypass 同步；`SendState()` 会话级头像门控（`lastSentAvatarBySession_` + `avatarUnchanged` + 静默 `resendAvatar`，`SendJson` 成功后才提交缓存）） |
 | `shell_paths.h` | 路径隔离与 `--graphics auto` 解析透传（`shell_paths_test` 覆盖） |
 | `shell_navigation.h` | 导航守卫：一次性首屏 `NavigateToString` 与消息 origin 白名单 |
 | `shell_viewport.h` | 视口与 DPR 换算、离线夹具共用解析 |
-| `shell_multiclients.h` | 本机 MultiClients TCP 协议服务端（127.0.0.1，10 字节帧头）：会话状态、规范条序 117、101 置空昵称回传、面板移屏 |
+| `shell_sidebar.h` | 侧栏几何唯一真源：`kSidebarDeltaW/kExpandedClientW/kCollapsedClientW`（1350−1010=340 静态断言）、`RectWithinDeadZone`、`ComputeSidebarTransition`/`ComputeRestoreFromZoomTarget` 纯函数（宿主与导航夹具共用；`wasZoomed_` 最大化还原同步与防截断 `SetWindowPosBypassClamp` 在宿主内） |
+| `shell_multiclients.h` | 本机 MultiClients TCP 协议服务端（127.0.0.1，10 字节帧头）：会话状态、规范条序 117、101 置空昵称回传、面板移屏、124/125 同步统计与最近载荷补发、112–114 后台冻结去重唤醒、脱敏诊断日志 `multiclients.log` |
 | `shell_avatar.h` | 右侧条带头像处理：几何自标定、逐行底色洪泛、空间连通域、线性去色溢、x_rel=96 三层防线、末条底框硬钳 |
 | `shell_users_store.h` | 原版 `%APPDATA%\RecMoleHero\Users.json` 无损 JSON 存储（原子写、BOM 容忍、pwd 合并保留）+ 一次性旧登录存档清理 |
 | `shell_audio.h` | WASAPI 按子进程 PID 静音：仅当前活动窗口发声，后台窗口自动静音 |
+| `shell_bgstate.h` | 后台省运存状态机纯逻辑：期望/已确认双态、发送记录、回执折叠、有界重试对账（宿主与 `shell_multiclients_test` 共用） |
 | `ui/index.html` | 内嵌 Fluent UI（990×560 视口、侧栏滑移、设置面板含「仅当前窗口播放声音」开关） |
-| `tests/` | 三套离线夹具：`shell_paths_test`、`webview2_navigation_fixture`、`shell_multiclients_test`（124 项协议/头像/账号存储断言） |
+| `assets/molehero.ico` | 摩尔勇士 7 帧主题图标（16–256 PNG-in-ICO、ID 1）：经 `client_embedded.rc` 以 `1 ICON` 内嵌，窗口类加载大/小图标供任务栏/标题栏/Alt-Tab；交付时逐帧 SHA-256 校验 |
+| `tests/` | 三套离线夹具：`shell_paths_test`、`webview2_navigation_fixture`（含 Layer A 全 DPI/窗宽侧栏几何属性测试 + Layer B 真实 WebView2 侧栏收起/展开端到端像素一致测试，含 R1-a 还原格与逐边 ≤1px 断言）、`shell_multiclients_test`（269 项协议/头像/账号存储/省运存状态机断言，多开套件运行时通过） |
 - `desktop/src/gui/controller.rs` — 桌面 GUI 控制与图形后端选择衔接
 - `render/wgpu/src/clap.rs` — `--graphics` 参数解析：Vulkan 优先，全链路回退 DX12/GL
 
@@ -52,6 +55,16 @@
 - `desktop/src/gui/movie.rs` — GUI 侧条带捕获受理
 - `desktop/src/custom_event.rs` — `HostCaptureRightStrip` 事件定义
 - `desktop/src/app.rs` — `with_msg_hook` 父窗口校验与事件转发、捕获实现
+
+**后台降运存桥（R21：保持正常 30 FPS 与全尺寸 `MovieView`，仅非阻塞降运存）**（宿主 `WM_APP+0x434`：`wParam=1` 后台模式（正常 30 FPS，仅跳过隐藏窗口 swapchain 上屏）+ 运存回收、`0` 前台恢复；宿主 `ApplyBgCpuState` 经 `SetProcessInformation` 动态 `ProcessMemoryPriority`（`MEMORY_PRIORITY_LOW`/`MEMORY_PRIORITY_NORMAL`）协同，112/113 冗余同步。R19 的后台 0 FPS / 1×1 `MovieView` / 阻塞 `poll(Wait)` / EcoQoS 路线已废除，见交接单 §3 第 6 条；其后健壮性加固：`WM_APP+0x435` 双向回执（幂等重发均回执当前生效态）、Ruffle 启动期无锁原子挂起槽 + `main_window` 就绪补应用、宿主 `shell_bgstate.h` 纯状态机（唤醒先恢复 NORMAL 且投递失败/child 失效绝不清已确认态、压制等回执再落 LOW）+ 95 号 250ms 有界对账（12 次上限）与 child 自愈、快速切号迟到回执立即纠偏）：
+- `render/wgpu/src/backend.rs` — `RenderBackend::set_background_memory_mode`：非阻塞 GPU 池收紧（严守 `age>=3` 安全延迟，禁止阻塞式 `device.poll(Wait)`）
+- `core/src/player.rs` — `Player::set_background_memory_mode`：温和增量 GC 债务注入，后台仍正常 tick，socket/定时器保活防 124/125/心跳掉线；前台恢复无黑闪
+- `core/src/display_object.rs` — `DisplayObject::evict_background_invisible_bitmap_cache`：后台不可见子树 `BitmapCache` 有界释放与 mask 豁免
+- `desktop/src/gui/controller.rs` — `GuiController::set_background_memory_mode`：桌面侧降运存模式衔接（全尺寸 `MovieView`，不收缩至 1×1）
+- `desktop/src/app.rs` — `bg_ws_trim_at`：进入后台 3 秒延迟一次性工作集裁剪（`trim_process_working_set` 经 `SetProcessWorkingSetSizeEx`）
+- `desktop/src/app.rs` — 0x435 回执与启动期缓冲：`HostBackground` 每次处理（含幂等重发）均回执当前生效态（经 `GetParent(viewport)` 发往宿主主窗口，`wParam=pid`、`lParam=模式`）；`main_window` 未就绪时期望态存入无锁原子挂起槽，就绪后补应用，杜绝静默丢消息
+- `launcher/client/molehero_client.cpp` — `ApplyProcessMemoryPriority`：宿主 `ProcessMemoryPriority` LOW/NORMAL（`MEMORY_PRIORITY_LOW`/`MEMORY_PRIORITY_NORMAL`），不降 CPU 优先级、不降频
+- 单测规模：`core 218`、`wgpu 61+2i`、`desktop 82`、`multiclients 269`
 
 **本机 MultiClients TCP 协议速查**（服务端 = 宿主 `shell_multiclients.h`，面向原版 Client.swf / Login.swf）：
 
@@ -63,10 +76,22 @@
 | 104 | 宿主→面板 | RemoveClosedClient：角色掉线通知，随后广播 117 |
 | 117 | 宿主→面板 | RearrangeClientList：`uint8 count + count×uint32 LE pid` 规范条序 |
 | 119 | 宿主→面板 | PanelToRight：将原版面板移至离屏裁剪区供头像采集 |
+| 112 | 宿主→面板 | Activate：窗口恢复活动（bgCpuSave 时仅状态变化才发，去重防洪泛） |
+| 113 | 宿主→面板 | Deactivate：非活动窗口冻结（单连接/无活动窗口时宿主必唤醒 112） |
+| 114 | 面板→宿主 | RestoredFromDeactivate：面板自恢复通知，宿主清除冻结标记 |
+| 118 | 宿主→面板 | SetPanelToLeft：面板移左命令号（与 119 对称，枚举预留） |
+| 120 | 面板→宿主 | SignTeam：队长建队请求 |
+| 121 | 宿主→面板 | JoinTeam：通知队员入队（载荷为队长 userID） |
+| 122 | 面板→宿主 | InviteTeamMember：命令号（枚举预留） |
+| 123 | 宿主→面板 | FastEscape：快速逃跑（载荷为目标 userID） |
+| 124 | 面板→宿主 | TeamChangeAttr：换水晶同步（线载荷 12B：u32 teamID + u32 crystalID + wind/earth/water/fire 各 u8，加 10B 帧头共 22B），宿主按设置向其他窗口逐字节透传并统计/缓存最近载荷供补发 |
+| 125 | 面板→宿主 | TeamUseChangeCard：变身卡同步（8 字节 teamID+cardID，cardID=100 为取消变身） |
 | 126 | 面板→宿主 | SaveSharedObjects：整表保存 Users.json |
 | 127 | 面板→宿主 | GetSharedObjects：读取 Users.json（uint32 LE 长度 + UTF-8） |
 | 128 | 面板→宿主 | SaveSingleSharedObjects：单条 upsert（保留旧 pwd） |
 | 129 | 面板→宿主 | RemoveSingleSharedObjects：按 userID 删除单条 |
+| 130 | 面板→宿主 | SetQuickLoginServerId：命令号（枚举预留） |
+| 131 | 宿主→面板 | ProtocolVersion：协议版本 2（uint32 LE） |
 
 
 ### 2.2 内存观测、堆统计与日志台账
@@ -110,8 +135,8 @@
 - `tools/mh/report.ps1` — 一键跨轮报告（`-Last` / `-Timeline` / `-Session` / `-Baseline` / `-Json`）
 - `tools/mh/test.ps1` — 分组与增量测试（`-Changed` 可加 `-TouchChanged`；`-Scripts` 跑脚本回归）
 - `tools/mh/build.ps1` — 本机构建与复用判定（`-CheckReuse` 只报告不编译）
-- `tools/mh/deliver.ps1` — 独立文件名交付（`-LocalBuild -DeliverName -RunTests`），绝不覆盖已有 EXE
-- `tools/mh/env.ps1` — 开发环境注入（VS x64、JDK、固定 Rust/Cargo 路径）
+- `tools/mh/deliver.ps1` — 独立文件名交付（`-LocalBuild -DeliverName -RunTests`），绝不覆盖已有 EXE；6 输入 `RC_TOUCHED` 增量机制：嵌入资源变更自动感知，免 `-Clean` 增量交付逐帧校验（含 1003 新 UI）
+- `tools/mh/env.ps1` — 开发环境注入（VS x64、JDK、固定 Rust/Cargo 路径；共用 `Get-MhProp`/`Get-MhVsInstallPath` 供各 mh 子脚本去重复用）
 - `tools/mh/gc.ps1` — 安全清理与交付 EXE 轮转（`-Keep` / `-PinExe`，绝不触碰原版游戏文件）
 - `tools/tests/test-mh.ps1` — 工具链脚本回归（另有 `test-frame-diagnostics.ps1`、`test-client-resources.ps1`）
 

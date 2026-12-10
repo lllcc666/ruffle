@@ -93,10 +93,8 @@ $env:SOURCE_DATE_EPOCH = (& git.exe -C $repo show -s --format=%ct HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot read commit time.' }
 $target = 'x86_64-pc-windows-msvc'
 $toolchain = "1.99.0-$target"
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-$vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual Studio 2022 C++ tools not found.' }
-& (Join-Path ($vs | Select-Object -First 1) 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+$vs = Get-MhVsInstallPath
+& (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
 if (-not ((& rustup.exe toolchain list) -match [regex]::Escape($toolchain))) {
     & rustup.exe toolchain install $toolchain --profile minimal
     if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
@@ -152,11 +150,12 @@ function Test-MhCmakeReuse([string]$BuildDir, [string]$RuntimeDir, [string]$Runt
         $rcPath = Join-Path $BuildDir 'client_embedded.rc'
         if (!(Test-Path -LiteralPath $rcPath -PathType Leaf)) { return $false }
         $firstLine = [IO.File]::ReadLines($rcPath) | Select-Object -First 1
-        if ($firstLine -notmatch '^// sha256: ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64})') { return $false }
-        $recordedLicense = $Matches[2]; $recordedUi = $Matches[3]
+        if ($firstLine -notmatch '^// sha256: ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64})') { return $false }
+        $recordedLicense = $Matches[2]; $recordedUi = $Matches[3]; $recordedIco = $Matches[6]
         $licenseNow = Get-MhSha256 (Join-Path $Source 'RUFFLE-LICENSE.md')
         $uiNow = Get-MhSha256 (Join-Path $Source 'ui/index.html')
-        if ($licenseNow -cne $recordedLicense -or $uiNow -cne $recordedUi) { return $false }
+        $icoNow = Get-MhSha256 (Join-Path $Source 'assets/molehero.ico')
+        if ($licenseNow -cne $recordedLicense -or $uiNow -cne $recordedUi -or $icoNow -cne $recordedIco) { return $false }
         $cmakeLists = Join-Path $Source 'CMakeLists.txt'
         if ((Get-Item -LiteralPath $cmakeLists).LastWriteTimeUtc -gt (Get-Item -LiteralPath $cache).LastWriteTimeUtc) { return $false }
     } catch { return $false }
@@ -189,7 +188,6 @@ if (-not $RunId -and (-not $Commit -or -not $ArtifactPath)) { throw 'Specify eit
 Add-Type -AssemblyName System.IO.Compression.FileSystem, System.Net.Http
 $exeName = 'ruffle-molehero-native-v0.8.0-win64.exe'; $manifestName = 'provenance.json'; $maxExeBytes = 256MB; $maxManifestBytes = 64KB
 function Assert-NoReparse([string]$p) { if ((Test-Path -LiteralPath $p) -and ([IO.File]::GetAttributes($p) -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device)) -ne 0) { throw "Reparse points/devices disallowed: $p" } }
-function Get-Sha256([string]$p) { Get-MhSha256 $p }
 
 $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..')); Assert-NoReparse $project
 $downloadedZip = $null
@@ -230,7 +228,7 @@ try {
                 }
             } finally { $out.Dispose() }
             if ($art.PSObject.Properties['digest'] -and $art.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-                if ((Get-Sha256 $downloadedZip) -cne $Matches[1].ToLowerInvariant()) { throw 'Downloaded artifact ZIP SHA-256 mismatch.' }
+                if ((Get-MhSha256 $downloadedZip) -cne $Matches[1].ToLowerInvariant()) { throw 'Downloaded artifact ZIP SHA-256 mismatch.' }
             }
             $ArtifactPath = $downloadedZip
         } finally { $gh.Dispose(); $dl.Dispose() }
@@ -259,7 +257,7 @@ try {
             $sec = $br.ReadUInt16(); $fs.Position = [long]$pe + 20; $opt = $br.ReadUInt16(); $ch = $br.ReadUInt16(); $mag = $br.ReadUInt16()
             if ($sec -lt 1 -or $sec -gt 96 -or $opt -lt 112 -or ([long]$pe + 24 + $opt + 40 * $sec) -gt $len -or ($ch -band 0x2002) -ne 0x0002 -or $mag -ne 0x020B) { throw 'Expected a PE32+ executable image.' }
         } finally { $fs.Dispose() }
-        if ((Get-Sha256 $p) -cne $exp) { throw 'Executable SHA-256 does not match provenance.' }
+        if ((Get-MhSha256 $p) -cne $exp) { throw 'Executable SHA-256 does not match provenance.' }
     }
     $source = [IO.Path]::GetFullPath($ArtifactPath, $PWD.ProviderPath); Assert-NoReparse $source; if (-not (Test-Path -LiteralPath $source)) { throw "Artifact not found: $source" }
     $kindRoot = [IO.Path]::Combine($project, 'runtime', 'native'); $dest = [IO.Path]::Combine($kindRoot, $commit)
@@ -298,7 +296,7 @@ try {
             try { [IO.Directory]::Move($stage, $dest); $stage = $null } catch [IO.IOException] { if (-not (Test-Path -LiteralPath $dest -PathType Container)) { throw } }
         }
         if ($null -ne $stage) {
-            if ((Get-Sha256 $stagedExe) -cne (Get-Sha256 ([IO.Path]::Combine($dest, $exeName))) -or (Get-Sha256 $stagedMan) -cne (Get-Sha256 ([IO.Path]::Combine($dest, $manifestName)))) {
+            if ((Get-MhSha256 $stagedExe) -cne (Get-MhSha256 ([IO.Path]::Combine($dest, $exeName))) -or (Get-MhSha256 $stagedMan) -cne (Get-MhSha256 ([IO.Path]::Combine($dest, $manifestName)))) {
                 throw "Refusing to overwrite an installation with different bytes: $dest"
             }
             $status = 'AlreadyInstalled'

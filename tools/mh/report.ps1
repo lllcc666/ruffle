@@ -49,13 +49,6 @@ function Get-MhFieldValue([string]$Line, [string]$Name) {
     return $null
 }
 
-function Get-MhProp($Obj, [string]$Name) {
-    if ($null -eq $Obj) { return $null }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -eq $prop) { return $null }
-    return $prop.Value
-}
-
 function ConvertTo-MhDouble($Value) {
     if ($null -eq $Value) { return $null }
     if ($Value -is [double] -or $Value -is [decimal] -or $Value -is [long] -or $Value -is [int]) { return [double]$Value }
@@ -108,14 +101,14 @@ function Invoke-MhReport {
                 } catch { $stageTable = [ordered]@{} }
             }
             $memRaw = Get-MhProp $sess 'memory'
-            $mem = if ($null -eq $memRaw) { @() } else { @($memRaw) }
+            $mem = @(); if ($null -ne $memRaw) { $mem = @($memRaw) }
             $memDelta = Get-MhProp $sess 'memory_delta'
             $firstFields = if ($mem.Count) { Get-MhProp $mem[0] 'fields' } else { $null }
             $lastFields = if ($mem.Count) { Get-MhProp $mem[$mem.Count - 1] 'fields' } else { $null }
             $gpuRaw = Get-MhProp $sess 'gpu_live'
-            $gpuArr = if ($null -eq $gpuRaw) { @() } else { @($gpuRaw) }
+            $gpuArr = @(); if ($null -ne $gpuRaw) { $gpuArr = @($gpuRaw) }
             $vmRaw = Get-MhProp $sess 'private_vm'
-            $vmArr = if ($null -eq $vmRaw) { @() } else { @($vmRaw) }
+            $vmArr = @(); if ($null -ne $vmRaw) { $vmArr = @($vmRaw) }
             $gpuLastS = if ($gpuArr.Count) { $gpuArr[$gpuArr.Count - 1] } else { $null }
             $vmLastS = if ($vmArr.Count) { $vmArr[$vmArr.Count - 1] } else { $null }
             $gbObj = Get-MhProp $sess 'graphics_backend'
@@ -167,6 +160,7 @@ function Invoke-MhReport {
         foreach ($rrow in $rows) {
             Write-Output ('{0} dur={1} backend={2} priv={3}->{4} ws={5}->{6} <1M={7} 16-64M={8} total_al={9} empty={10} shape_cpu={11} evict={12}/{13} evicted={14}/{15}/{16} render_total={17}/{18}/{19}/{20} avm2={21}/{22} gc={23}/{24} slow={25}({26}/s)' -f $rrow.runtime_sha256_short, (& $fmtN $rrow.duration_seconds 1), (& $fmtS $rrow.graphics_backend), (& $fmtN $rrow.private_first_mib 1), (& $fmtN $rrow.private_last_mib 1), (& $fmtN $rrow.ws_first_mib 1), (& $fmtN $rrow.ws_last_mib 1), (& $fmtN $rrow.lt1m_mib 1), (& $fmtN $rrow.b16_64m_mib 1), (& $fmtN $rrow.gpu_total_al_mib 1), (& $fmtN $rrow.gpu_empty 0), (& $fmtN $rrow.shape_cpu_bytes 0), (& $fmtN $rrow.evict_scans 0), (& $fmtN $rrow.evict_rej_shared 0), (& $fmtN $rrow.evicted_shapes 0), (& $fmtN $rrow.evicted_bitmaps 0), (& $fmtN $rrow.evicted_caches 0), (& $fmtN $rrow.render_total_mean_ms 3), (& $fmtN $rrow.render_total_p95_ms 3), (& $fmtN $rrow.render_total_p99_ms 3), (& $fmtN $rrow.render_total_max_ms 3), (& $fmtN $rrow.avm2_frame_mean_ms 3), (& $fmtN $rrow.avm2_frame_p95_ms 3), (& $fmtN $rrow.gc_step_mean_ms 3), (& $fmtN $rrow.gc_step_p95_ms 3), $rrow.slow_count, (& $fmtN $rrow.slow_per_second 4))
         }
+        if ($Timeline) { Invoke-MhReport -Session 1 -AlignSeconds $AlignSeconds -Timeline }
         return
     }
     $sessions = @(Get-MhLogs -Json -Session $Session | ConvertFrom-Json)

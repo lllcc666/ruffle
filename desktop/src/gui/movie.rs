@@ -246,6 +246,7 @@ impl MovieView {
         *slot = Some(RegionCaptureRequest { x, y, width, height, callback });
         true
     }
+
     pub fn render(
         &self,
         renderer: &MovieViewRenderer,

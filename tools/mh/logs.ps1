@@ -259,6 +259,21 @@ function Number($v) {
     }
     return $null
 }
+$multiLogPath = Join-Path $root 'multiclients.log'
+$multiclientsSummary = $null
+if (Test-Path -LiteralPath $multiLogPath -PathType Leaf) {
+    $multiLines = @()
+    try { $multiLines = @(Get-Content -LiteralPath $multiLogPath -Encoding UTF8 -ErrorAction Stop) } catch { $multiLines = @() }
+    $countWhere = { param($needle) @($multiLines | Where-Object { $_.Contains($needle) }).Count }
+    $multiclientsSummary = [pscustomobject]@{
+        path=$multiLogPath; lines=$multiLines.Count
+        crystal_forwarded=(& $countWhere 'event=sync124 allowed=1')
+        crystal_blocked=(& $countWhere 'event=sync124 allowed=0')
+        change_card_forwarded=(& $countWhere 'event=sync125 allowed=1')
+        change_card_blocked=(& $countWhere 'event=sync125 allowed=0')
+        last=@($multiLines | Select-Object -Last 5 | ForEach-Object { Hide-Secrets ([string]$_) })
+    }
+}
 $results = foreach ($s in $selected) {
     $delta = @{}
     $memorySamples = @($s.memory | Sort-Object time)
@@ -277,7 +292,7 @@ $results = foreach ($s in $selected) {
     if ($s.graphics_backend.preferred -or $s.graphics_backend.fallback -or $s.graphics_backend.api -or $s.graphics_backend.surface_format) {
         $backendObj = [pscustomobject]@{ preferred=$s.graphics_backend.preferred; fallback=$s.graphics_backend.fallback; api=$s.graphics_backend.api; surface_format=$s.graphics_backend.surface_format }
     }
-    [pscustomobject]@{
+    $resultRow = [pscustomobject]@{
         runtime_sha256=$s.runtime_sha256; host=$s.host; start=$s.start.ToString('o')
         end=if ($s.end) { $s.end.ToString('o') } else { $null }; end_inferred=$s.end_inferred; exit_code=$s.exit_code
         panic_count=$s.panic_count; panic_without_timestamp=$unknownPanics; ambiguous_lines=$s.ambiguous_lines
@@ -286,6 +301,8 @@ $results = foreach ($s in $selected) {
         slow_count=$s.slow.Count; slow_max_ms=$max; slow_top10=@($s.slow | Sort-Object total -Descending | Select-Object -First 10)
         error_count=$errorCount; error_templates=$errorRows
     }
+    if ($null -ne $multiclientsSummary) { $resultRow | Add-Member -NotePropertyName multiclients -NotePropertyValue $multiclientsSummary }
+    $resultRow
 }
 if ($Json) { ConvertTo-Json -InputObject @($results) -Depth 12 } else {
     foreach ($r in $results) {
@@ -309,6 +326,11 @@ if ($Json) { ConvertTo-Json -InputObject @($results) -Depth 12 } else {
         foreach ($row in $r.slow_top10) { Write-Output $row.line }
         Write-Output ("error_count={0}" -f $r.error_count)
         foreach ($row in $r.error_templates) { Write-Output ("{0} x {1}" -f $row.count,$row.template) }
+        if ($r.PSObject.Properties.Name -contains 'multiclients' -and $null -ne $r.multiclients) {
+            $mc = $r.multiclients
+            Write-Output ("multiclients: lines={0} crystal_forwarded={1} crystal_blocked={2} change_card_forwarded={3} change_card_blocked={4}" -f $mc.lines,$mc.crystal_forwarded,$mc.crystal_blocked,$mc.change_card_forwarded,$mc.change_card_blocked)
+            foreach ($mcLine in $mc.last) { Write-Output ("multiclients: {0}" -f $mcLine) }
+        }
     }
 }
 }

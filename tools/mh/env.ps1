@@ -12,14 +12,27 @@ function Get-MhSha256([Parameter(Mandatory)][string]$Path) {
     finally { $hasher.Dispose(); $stream.Dispose() }
 }
 
+function Get-MhProp($Obj, [string]$Name) {
+    if ($null -eq $Obj) { return $null }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
+function Get-MhVsInstallPath {
+    $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (![IO.File]::Exists($vswhere)) { throw 'vswhere.exe was not found.' }
+    $vs = @(& $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+    if (!$? -or !$vs.Count) { throw 'Visual Studio 2022 C++ Build Tools not found.' }
+    return $vs[0]
+}
+
 function Import-MhDevEnv {
     [CmdletBinding()]
     param([switch]$Refresh, [string]$CacheDirectory)
     if (!$IsWindows) { throw 'The development environment requires Windows.' }
     $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
-    if (![IO.File]::Exists($vswhere)) { throw 'vswhere.exe was not found.' }
-    $vs = @(& $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-    if (!$? -or !$vs.Count) { throw 'Visual Studio 2022 C++ Build Tools not found.' }
+    $vs = @(Get-MhVsInstallPath)
     $vcvars = Join-Path $vs[0] 'VC/Auxiliary/Build/vcvars64.bat'
     if (![IO.File]::Exists($vcvars)) { throw "Missing vcvars64.bat: $vcvars" }
     $cacheDirectory = if ($CacheDirectory) { [IO.Path]::GetFullPath($CacheDirectory) } else { Join-Path $script:Repo 'build' }

@@ -31,6 +31,10 @@ int wmain(int argc, wchar_t** argv) {
     check(shell_paths::IsExpectedProfile(fut.c_str(), fut), "uncreated profile accepted");
     check(!shell_paths::IsExpectedProfile((root / L"other-profile").c_str(), fut), "different uncreated profile rejected");
     check(!shell_paths::IsExpectedProfile(nullptr, fut), "null profile rejected");
+    check(!shell_paths::SameOrInside(L"C:\\game\\Client.swf", L""), "SameOrInside empty parent rejected");
+    check(!shell_paths::SameOrInside(L"", L"C:\\game"), "SameOrInside empty path rejected");
+    check(shell_paths::SameOrInside(L"C:\\game\\sub", L"C:\\game"), "SameOrInside child accepted");
+    check(!shell_paths::SameOrInside(L"C:\\game-other", L"C:\\game"), "SameOrInside sibling prefix rejected");
 
     struct Case { const char* name; fs::path sel, st, sv; bool exp; };
     const Case cases[] = {
